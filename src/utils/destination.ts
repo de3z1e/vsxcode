@@ -47,18 +47,16 @@ export function productDirForDestination(dest: DestinationType): string {
 }
 
 /**
- * The `-sdk`/`-destination` tokens for an xcodebuild invocation. macOS is
- * destination-only (passing `-sdk` alongside the macOS destination conflicts);
- * iOS passes both an SDK and a UDID-pinned destination.
+ * The destination tokens for an xcodebuild invocation. Never `-sdk`: it overrides SDKROOT on every target, package
+ * macros included, and a macro built for the simulator can't run on the Mac.
  */
 export function xcodebuildDestinationFlags(config: BuildTaskConfig): string[] {
     const dest = getDestinationType(config);
     if (dest === 'mac') {
         return [`-destination 'platform=macOS'`, '-allowProvisioningUpdates'];
     }
-    const sdk = dest === 'device' ? 'iphoneos' : 'iphonesimulator';
     const udid = config.simulatorUdid || config.simulatorDevice;
-    const flags = [`-sdk ${sdk}`, `-destination "id=${udid}"`];
+    const flags = [`-destination "id=${udid}"`];
     if (dest === 'device') {
         flags.push('-allowProvisioningUpdates');
     }
