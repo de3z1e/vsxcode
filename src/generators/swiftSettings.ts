@@ -1,4 +1,4 @@
-import type { BuildSettings, SwiftSettingsInput } from '../types/interfaces';
+import type { BuildSettings, SwiftFlagModel, SwiftSettingsInput } from '../types/interfaces';
 import type { SwiftSettingFlagRow } from '../types/swiftSettingFlags';
 import {
     SWIFT_SETTING_FLAG_ROWS,
@@ -30,17 +30,20 @@ export function effectiveSwiftMajor(
     return parseInt(version.split('.')[0], 10);
 }
 
-/** Never the toolchain fallback — that would declare a language mode the project never asked for. */
-function resolveSwiftLanguageMode(swiftVersion: string | undefined): string | undefined {
+/**
+ * The language version as Xcode hands it to `-swift-version`: `5.0` is `5`. Never the toolchain fallback — that would
+ * declare a language mode the project never asked for.
+ */
+function resolveLanguageVersion(swiftVersion: string | undefined): string | undefined {
     if (!swiftVersion) {
         return undefined;
     }
-    // 4.2 is its own mode; truncating to the major would silently compile as .v4.
+    // 4.2 is its own mode; truncating to the major would silently compile as 4.
     if (swiftVersion.startsWith('4.2')) {
-        return '.v4_2';
+        return '4.2';
     }
     const major = parseInt(swiftVersion.split('.')[0], 10);
-    return isNaN(major) ? undefined : `.v${major}`;
+    return isNaN(major) ? undefined : String(major);
 }
 
 function escapeSwiftString(value: string): string {
@@ -129,6 +132,63 @@ function flagsForRow(row: SwiftSettingFlagRow, value: string): string[][] {
     return row.otherwise && row.otherwise.length > 0 ? [row.otherwise] : [];
 }
 
+/** The Swift flags the settings ask for, as plain values; `$(…)` references are taken as given, never evaluated here. */
+export function swiftFlagModel({
+    projectSettings,
+    targetSettings,
+    fallbackSwiftVersion,
+    logger
+}: Pick<SwiftSettingsInput, 'projectSettings' | 'targetSettings' | 'fallbackSwiftVersion' | 'logger'>): SwiftFlagModel {
+    const conditions = mergeWithInherited(
+        projectSettings?.swiftActiveCompilationConditions,
+        targetSettings?.swiftActiveCompilationConditions
+    ).filter((condition) => condition !== '$(inherited)' && condition.length > 0);
+
+    const otherFlags = mergeWithInherited(projectSettings?.otherSwiftFlags, targetSettings?.otherSwiftFlags)
+        .filter((flag) => flag !== '$(inherited)' && flag.length > 0);
+
+    // ── Table-driven settings, in declaration order so output is deterministic ──
+    const tableFlags: string[][] = [];
+    const swiftMajor = effectiveSwiftMajor(targetSettings, projectSettings, fallbackSwiftVersion);
+    const umbrellaValue = resolveRawSetting(projectSettings, targetSettings, APPROACHABLE_CONCURRENCY_SETTING);
+    const umbrellaOn = (umbrellaValue || 'NO').toUpperCase() === 'YES';
+
+    for (const row of SWIFT_SETTING_FLAG_ROWS) {
+        // Xcode consults these only below language mode 6, which already implies them.
+        if (row.v45Only && !(swiftMajor < 6)) {
+            continue;
+        }
+
+        if (row.listFlag) {
+            for (const item of listItemsForRow(row, projectSettings, targetSettings)) {
+                tableFlags.push([row.listFlag, item]);
+            }
+            continue;
+        }
+
+        const explicit = resolveRawSetting(projectSettings, targetSettings, row.setting);
+        if (explicit !== undefined && explicit.includes('$(')) {
+            logger?.(`[swiftSettings] ${row.setting} left unresolved ("${explicit}") — skipped`);
+            continue;
+        }
+
+        // Table defaults are pre-resolved, so an absent setting still lands on Xcode's value.
+        const value = explicit ?? (row.umbrella && umbrellaOn ? 'YES' : row.defaultValue);
+        if (value.length === 0) {
+            continue;
+        }
+
+        tableFlags.push(...flagsForRow(row, value));
+    }
+
+    return {
+        languageVersion: resolveLanguageVersion(resolveSwiftVersion(targetSettings, projectSettings)),
+        conditions,
+        otherFlags,
+        tableFlags
+    };
+}
+
 export function generateSwiftSettings({
     projectSettings,
     targetSettings,
@@ -139,26 +199,19 @@ export function generateSwiftSettings({
     reportedSettings = new Set<string>()
 }: SwiftSettingsInput): string[] {
     const settings: string[] = [];
+    const model = swiftFlagModel({ projectSettings, targetSettings, fallbackSwiftVersion, logger });
 
-    const swiftLanguageMode = resolveSwiftLanguageMode(resolveSwiftVersion(targetSettings, projectSettings));
-    if (swiftLanguageMode) {
-        settings.push(`.swiftLanguageMode(${swiftLanguageMode})`);
+    if (model.languageVersion) {
+        settings.push(`.swiftLanguageMode(${model.languageVersion === '4.2' ? '.v4_2' : `.v${model.languageVersion}`})`);
     }
 
-    const projectConditions = projectSettings?.swiftActiveCompilationConditions;
-    const targetConditions = targetSettings?.swiftActiveCompilationConditions;
-    const mergedConditions = mergeWithInherited(projectConditions, targetConditions);
-
-    const filteredConditions = mergedConditions.filter(
-        (c) => c !== '$(inherited)' && c !== 'DEBUG' && c.length > 0
-    );
-
-    for (const condition of filteredConditions) {
-        settings.push(`.define("${condition}")`);
+    for (const condition of model.conditions) {
+        if (condition !== 'DEBUG') {
+            settings.push(`.define("${condition}")`);
+        }
     }
 
-    const hasDebugCondition = mergedConditions.includes('DEBUG');
-    if (hasDebugCondition && configurationName === 'Debug') {
+    if (model.conditions.includes('DEBUG') && configurationName === 'Debug') {
         settings.push(`.define("DEBUG", .when(configuration: .debug))`);
     }
 
@@ -177,55 +230,16 @@ export function generateSwiftSettings({
         }
     }
 
-    const projectFlags = projectSettings?.otherSwiftFlags;
-    const targetFlags = targetSettings?.otherSwiftFlags;
-    const mergedFlags = mergeWithInherited(projectFlags, targetFlags);
-    const filteredFlags = mergedFlags.filter(
-        (f) => f !== '$(inherited)' && f.length > 0
-    );
-    if (filteredFlags.length > 0) {
-        settings.push(unsafeFlags(filteredFlags));
+    if (model.otherFlags.length > 0) {
+        settings.push(unsafeFlags(model.otherFlags));
     }
 
-    // ── Table-driven settings, in declaration order so output is deterministic ──
-    const swiftMajor = effectiveSwiftMajor(targetSettings, projectSettings, fallbackSwiftVersion);
-    const umbrellaValue = resolveRawSetting(projectSettings, targetSettings, APPROACHABLE_CONCURRENCY_SETTING);
-    const umbrellaOn = (umbrellaValue || 'NO').toUpperCase() === 'YES';
-    const handled = new Set<string>([APPROACHABLE_CONCURRENCY_SETTING]);
-
-    for (const row of SWIFT_SETTING_FLAG_ROWS) {
-        handled.add(row.setting);
-
-        // Xcode consults these only below language mode 6, which already implies them.
-        if (row.v45Only && !(swiftMajor < 6)) {
-            continue;
-        }
-
-        if (row.listFlag) {
-            for (const item of listItemsForRow(row, projectSettings, targetSettings)) {
-                settings.push(flagsToSwiftSetting([row.listFlag, item], toolsVersion));
-            }
-            continue;
-        }
-
-        const explicit = resolveRawSetting(projectSettings, targetSettings, row.setting);
-        if (explicit !== undefined && explicit.includes('$(')) {
-            logger?.(`[swiftSettings] ${row.setting} left unresolved ("${explicit}") — skipped`);
-            continue;
-        }
-
-        // Table defaults are pre-resolved, so an absent setting still lands on Xcode's value.
-        const value = explicit ?? (row.umbrella && umbrellaOn ? 'YES' : row.defaultValue);
-        if (value.length === 0) {
-            continue;
-        }
-
-        for (const group of flagsForRow(row, value)) {
-            settings.push(flagsToSwiftSetting(group, toolsVersion));
-        }
+    for (const group of model.tableFlags) {
+        settings.push(flagsToSwiftSetting(group, toolsVersion));
     }
 
     if (logger) {
+        const handled = new Set<string>([APPROACHABLE_CONCURRENCY_SETTING, ...SWIFT_SETTING_FLAG_ROWS.map((row) => row.setting)]);
         for (const source of [projectSettings, targetSettings]) {
             for (const key of Object.keys(source?.raw ?? {})) {
                 if (!key.startsWith('SWIFT_') || handled.has(key) || KNOWN_IGNORED_SWIFT_SETTINGS.has(key)) {

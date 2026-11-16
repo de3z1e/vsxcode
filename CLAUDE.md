@@ -129,6 +129,25 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   no `SDKROOT` (the override reaches package macro targets and breaks them on the simulator); a control build
   with `-sdk iphonesimulator` put back must show the override. The first half needs no Xcode; the build needs a
   full Xcode 27 or later and a simulator on iOS 27 or later, and is reported as skipped under an older Xcode.
+- `npm run test:build-graph` — Check that the build graph (`src/buildServer/buildGraph.ts`) gives each target the
+  module name, Swift sources and compiler arguments Xcode itself uses. It builds for testing, with signing off: the
+  fixture in `scripts/fixtures/build-graph/` (an app, four frameworks, unit tests and a local package, in the JSON
+  format) for a simulator, for a generic iOS device and, through its multi-platform framework, for My Mac; the
+  SwiftUI fixture for a simulator and for My Mac; the flag-parity fixture at Swift 6.0 and 5.0. For every target of
+  the project Xcode compiled, its Swift driver line and file list must agree with the graph on the module name, the
+  source set, the semantic flags (flag parity's families plus `-parse-as-library` and `-enable-testing`), the SDK,
+  the triple and every search path, and `swiftc -typecheck` must pass with the graph's arguments; the fixture's
+  files don't compile when a file Xcode leaves out is added or a condition is missing. Then: Xcode's own conversion
+  of the fixture to a pbxproj must give the same graph; the module's list of folders that are one item to Xcode
+  must be the folder-like types of the selected Xcode's file-type specs plus three measured ones, and with a probe
+  folder of every type `xcodebuild -dumpPIF` must give the app target the graph's sources; Xcode's
+  `c99extidentifier`, asked through `-showBuildSettings` for a list of product names and for the edges of every
+  range of the character table (`src/utils/c99Identifier.ts`), must equal the module's; and
+  `generateSwiftSettings`' entries and log lines for every fixture target, for Debug and Release at three tools
+  versions, must equal `scripts/fixtures/build-graph/swift-settings.json`. `npm run test:build-graph -- --update`
+  rewrites that file and stops — review that diff. Requires a full Xcode 27.2 or later and a simulator on iOS 27 or
+  later; **re-run after every Xcode upgrade**. The checks share `scripts/lib/xcodebuild.js`: how a Swift driver
+  line is split and which flags count as semantic, the simulator pick, and the reader of Xcode's file-type specs.
 
 No test framework or linter is configured; the checks are plain Node scripts.
 
@@ -184,7 +203,8 @@ src/
 │   │                              writes it)
 │   ├── buildSettings.ts         — XCBuildConfiguration settings from the project index: typed fields plus every
 │   │                              string or list setting in `raw` (keys in code-point order, values as plutil
-│   │                              unquotes them), configuration lists, project/target settings, mergeWithInherited
+│   │                              unquotes them), configuration lists, project/target settings, mergeWithInherited;
+│   │                              settingsFromRaw (the typed fields rebuilt from a `raw` whose values were evaluated)
 │   ├── projectIndex.ts          — object index of a pbxproj read through plutil, or of a JSON project.xcproj lowered
 │   │                              by xcprojIndex.ts (`format` says which; memoized per contents); definition
 │   │                              order and text locators (locateObject, locateList, locateDictionary,
@@ -218,7 +238,10 @@ src/
 ├── generators/
 │   ├── packageSwift.ts          — Main Package.swift builder (platforms, products, deps, targets)
 │   ├── swiftSettings.ts         — swiftSettings entries from build settings: language mode, .define(),
-│   │                              .unsafeFlags(), and the flag-table translation; effectiveSwiftMajor
+│   │                              .unsafeFlags(), and the flag-table translation; effectiveSwiftMajor;
+│   │                              swiftFlagModel, the same flags as plain values (language version, conditions,
+│   │                              other flags, table flag groups), which the manifest entries and the build
+│   │                              graph's arguments are both rendered from
 │   ├── linkerSettings.ts        — .linkedFramework() from linked frameworks
 │   ├── resources.ts             — Resource entry formatting (.process/.copy)
 │   └── buildTasks.ts            — xcodebuild shell commands (build, build-install, run-and-debug)
@@ -262,6 +285,13 @@ src/
 │                                  structures; catch-up reconcile (add + refresh + remove); edits
 │                                  go through writers/projectEdit.ts, a JSON decline logged and
 │                                  never counted
+├── buildServer/
+│   └── buildGraph.ts            — what a build server answers for the project, from the project file alone: each
+│                                  native target's module name, Swift sources, dependencies and Swift compiler
+│                                  arguments for a destination, by Xcode's own rules (platform per target,
+│                                  synchronized folders and their exceptions, evaluated setting values, test
+│                                  and header search paths); OPAQUE_FOLDER_EXTENSIONS; not called yet (no
+│                                  vscode import)
 ├── providers/
 │   ├── taskProvider.ts          — vscode.TaskProvider for xcode-build task type (4 subtasks)
 │   ├── debugConfigProvider.ts   — vscode.DebugConfigurationProvider for lldb-dap attach configs
@@ -307,6 +337,10 @@ src/
     ├── agentGuide.ts            — The sidebar's agent prompt: the raw GitHub link to `docs/AGENT_README.md` at
     │                              the installed version's tag `v<version>`, and the one-line prompt around it
     │                              that names the selected project and scheme (no vscode import)
+    ├── c99Identifier.ts         — Xcode's `c99extidentifier` operator, which makes a module name of a product
+    │                              name: NFC, then `_` for every character outside ASCII letters, digits, `_` and
+    │                              the C99 table extracted from Xcode, and for a digit in first place (no vscode
+    │                              import)
     ├── sourceKitLSP.ts          — SourceKit-LSP arguments for an iOS destination: the iPhoneSimulator or iPhoneOS
     │                              SDK, triple and search paths; the workspace `swift.buildArguments` that carries
     │                              them ahead of the user's own; whether a stored value already matches (no vscode
@@ -335,6 +369,7 @@ src/
 - **Xcode version gating**: `utils/xcodeToolchain.ts` describes the selected Xcode once per developer directory (re-detected when `xcode-select -p` or the bundle's `version.plist` changes) and the simulator UI choice branches on its version; the other Xcode 27 differences key on their own signals (devicectl's `info.jsonVersion`, the compiler note's wording). Xcode 27 removed Simulator.app, so from major 27 the simulator is revealed by handing Device Hub's `devices://device/open?id=<udid>` URL to the selected bundle (`open -a <DeviceHub.app> <url>`, falling back to opening the bundle), and before that by opening `Simulator.app` under the developer directory — never `open -a Simulator`, which LaunchServices resolves to whichever Xcode registered last. The supported-language-mode probe accepts both compiler wordings (`-swift-version` up to Swift 6.3, `-language-mode` from 6.4). Older Xcodes keep their previous behaviour on every one of these paths
 - **Build destination flags**: on every Xcode, a build, build-install, build-for-testing or test command names its destination and nothing else: `-destination "id=<udid>"` for a simulator or a device, `-destination 'platform=macOS'` for My Mac (`xcodebuildDestinationFlags`). It never passes `-sdk`. That flag becomes an `SDKROOT` override on every target of the build, package macros included, so on the simulator a macro is built for iOS, can't run on the Mac, and the target using it fails with "external macro implementation type … could not be found". `-sdk` dated from the first build command, which named no destination; with one, the SDK, triple and product folder are the same without it, and DerivedData built with it is not rebuilt. Measured on Xcode 27.2; older Xcodes get the same commands without having been measured. Pinned by `npm run test:build-commands`
 - **SourceKit-LSP**: the destination's SDK arguments reach SourceKit-LSP through the workspace's `swift.buildArguments`, whose `-Xswiftc` pairs the Swift extension passes to the server, so the editor type-checks the side of `#if targetEnvironment(simulator)` that the build compiles: a simulator gets a block with the iPhoneSimulator SDK and `arm64-apple-ios<deployment>-simulator`, a physical device the iPhoneOS SDK and `arm64-apple-ios<deployment>`, and My Mac (or a project with no iOS platform) none, so SwiftPM's host SDK applies (`utils/sourceKitLSP.ts`). SwiftPM passes its host `-target` first and these after it; the later one wins. The block goes first and the user's own entries follow in their order. It is recognized by its shape (any destination, Xcode or deployment version), so only it is ever replaced, and while the workspace has no value the user setting is carried over, since a workspace value replaces it. Earlier versions used `swift.sourcekit-lsp.serverArguments` instead: every change to it raised the Swift extension's "requires the language server be restarted" prompt (2.16.7), and the extension's next release (vscode-swift `2b0ad5c`, #2369) makes it machine-scoped, so VS Code ignores workspace values and refuses to write them. The block is moved out of it while VS Code still shows the value; once that release hides it, the stale key stays, ignored. SourceKit-LSP reads its arguments only at launch, so a change is followed by `swift.restartLSPServer` (not awaited); an unchanged value (another simulator, another device) is neither rewritten nor restarted. The Swift extension also applies `swift.buildArguments` to its own `swift build`/`swift test`/debug builds, which reach only the generated package unless `swift.searchSubfoldersForPackages` is on. The generated test targets keep their simulator XCTest search paths whatever the destination: `import XCTest` resolves for the device triple with them first. Rejected, measured on Xcode 27.0 (Swift 6.4) with Swift extension 2.16.7 and its `main`: `swift.swiftSDK` with a Darwin triple (SwiftPM builds `arm64-apple-ios` for macOS under `swiftbuild` and against the macOS SDK under `native`), and `.sourcekit-lsp/config.json` (the Swift extension prompts on every change to it, and SourceKit-LSP asks the user to trust the workspace)
+- **Build graph**: `buildServer/buildGraph.ts` computes, from the project file alone, what a build server answers for each native target: module name, Swift sources, target and package dependencies, and Swift compiler arguments for a destination and a configuration. Nothing calls it yet. It follows Xcode's own rules rather than SwiftPM's conventions, each measured on Xcode 27.2 and held to the selected Xcode by `npm run test:build-graph`. A target is computed for the destination's platform when it supports it (`platformsSupported`), else for its own: a Mac-only target for macOS under an iOS destination, an iOS-only one for an iOS device under My Mac, each with its platform's SDK, triple and products folder (`Debug`, `Debug-iphonesimulator`, `Debug-iphoneos` under the products root). Sources are the Swift files of the Sources phases (by the file type the project records, else the `.swift` name), every `.swift` file of the synchronized folders the target owns minus the file paths its exception set lists, and the files other targets' folders list for it (an exception set means exclusion or inclusion by whether the target owns the folder; a folder name in a set changes nothing). Inside a synchronized folder, hidden files and folders count; a folder that is one item to Xcode (the folder-like extensions of its file-type specs, `.xctest`, `.lproj`, `.swiftpm`, any letter case, and only with a stem), a folder named `.git`, `.svn`, `.hg` or `CVS`, and a linked folder are not entered. The list is sorted, so both project formats give the same one. Setting values are evaluated the way Xcode evaluates them for the target before anything uses them: `$(NAME)` and `${NAME}` go through the names Xcode sets itself (`TARGET_NAME`, `SRCROOT`, `PROJECT_DIR`, `SDKROOT`, `BUILT_PRODUCTS_DIR`), then the target's settings, then the project's; a name defined nowhere is empty; a list item that is exactly one reference becomes the words of its value. The flag computation is `swiftFlagModel`, shared with `generateSwiftSettings`: the graph hands it evaluated settings, the manifest path the raw ones, so Package.swift is unchanged (pinned by the recorded `swift-settings.json`). The module name is `PRODUCT_MODULE_NAME`, else the product name through `c99extidentifier`. `-enable-testing` follows `ENABLE_TESTABILITY` (which forces the Swift setting) or `SWIFT_ENABLE_TESTABILITY`; `-parse-as-library` follows `SWIFT_LIBRARIES_ONLY` or a lone source that isn't `main.swift`; the deployment version is the setting's when it evaluates to a plain version, else the `DefaultDeploymentTarget` of the SDK's `SDKSettings.json`, whose test search paths test targets also get; `-F <products>/PackageFrameworks` goes to a target with a package product in a build phase and to the test bundle it hosts; header search paths resolve from the project folder, `<dir>/**` expanding level by level without Xcode's default excluded subfolders. Left to Xcode's own arguments, or as package mode has them: Objective-C and C arguments, bridging headers, `.xcconfig` contents and values only Xcode supplies (a deployment version set that way becomes the SDK's default: a valid triple that can hide an availability error), per-file platform filters, package targets, and targets for watchOS, tvOS or visionOS, which take the destination's platform
 - **swift-format**: Auto-detects binary, discovers workspace/project config files, format-on-save via DocumentFormattingEditProvider, webview UI for rule configuration in sidebar
 - **XCTest integration**: Discovers test targets from the project file, runs via xcodebuild, parses results (xcresulttool), xccov code coverage
 - **Diff view**: Shows current vs generated Package.swift before overwriting

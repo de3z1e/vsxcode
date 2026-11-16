@@ -33,6 +33,10 @@ function settingsOf(object: ProjectObject, configurationName: string): BuildSett
             }
         }
     }
+    return settingsFromRaw(raw, configurationName);
+}
+
+export function settingsFromRaw(raw: Record<string, string | string[]>, configurationName: string): BuildSettings {
     const settings: BuildSettings = { configurationName, targetId: null, raw };
     for (const [field, key, kind] of TYPED_FIELDS) {
         const value = raw[key];

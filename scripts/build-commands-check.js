@@ -21,7 +21,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFileSync, spawnSync } = require('child_process');
+const { spawnSync } = require('child_process');
 
 const REPO = path.resolve(__dirname, '..');
 const OUT = path.join(REPO, 'out');
@@ -32,6 +32,7 @@ const FIXTURE_MIN_XCODE_MAJOR = 27;
 const { xcodebuildDestinationFlags } = require(path.join(OUT, 'utils/destination.js'));
 const tasks = require(path.join(OUT, 'generators/buildTasks.js'));
 const { currentXcodeToolchain } = require(path.join(OUT, 'utils/xcodeToolchain.js'));
+const { compareVersions, pickSimulator } = require('./lib/xcodebuild.js');
 
 let failures = 0;
 function report(ok, label, detail) {
@@ -111,32 +112,6 @@ struct ContentView: View {
     }
 }
 `;
-
-function compareVersions(left, right) {
-    const a = String(left).split('.').map(Number);
-    const b = String(right).split('.').map(Number);
-    for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
-        const diff = (a[index] || 0) - (b[index] || 0);
-        if (diff !== 0) { return diff; }
-    }
-    return 0;
-}
-
-/** An available iPhone simulator on the newest iOS runtime that is at least `minimum`; the runtime's own version decides, not its identifier. */
-function pickSimulator(minimum) {
-    const listing = JSON.parse(execFileSync('xcrun', ['simctl', 'list', '-j'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }));
-    const runtimes = (listing.runtimes || [])
-        .filter((runtime) => runtime.isAvailable !== false && /^iOS\b/.test(runtime.name || '') && compareVersions(runtime.version, minimum) >= 0)
-        .sort((left, right) => compareVersions(right.version, left.version));
-    for (const runtime of runtimes) {
-        const device = (listing.devices?.[runtime.identifier] || [])
-            .find((entry) => entry.isAvailable !== false && /iPhone/.test(entry.name || ''));
-        if (device) {
-            return { udid: device.udid, name: device.name, version: runtime.version };
-        }
-    }
-    return undefined;
-}
 
 /** The command-line overrides of the newest build request in a DerivedData folder; undefined when no request was recorded. */
 function commandLineOverrides(derivedData) {

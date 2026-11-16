@@ -1,0 +1,1416 @@
+{
+ "build-graph / App / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"FEATURE_APP\")",
+   ".define(\"$(MY_CONDS)\")",
+   ".define(\"$(NOT_DEFINED_ANYWHERE)\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-DPROJECT_FLAG\", \"$(MY_FLAGS)\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": [
+   "[swiftSettings] SWIFT_STRICT_CONCURRENCY left unresolved (\"$(MY_LEVEL)\") — skipped"
+  ]
+ },
+ "build-graph / App / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"FEATURE_APP\")",
+   ".define(\"$(MY_CONDS)\")",
+   ".define(\"$(NOT_DEFINED_ANYWHERE)\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-DPROJECT_FLAG\", \"$(MY_FLAGS)\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": [
+   "[swiftSettings] SWIFT_STRICT_CONCURRENCY left unresolved (\"$(MY_LEVEL)\") — skipped"
+  ]
+ },
+ "build-graph / App / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"FEATURE_APP\")",
+   ".define(\"$(MY_CONDS)\")",
+   ".define(\"$(NOT_DEFINED_ANYWHERE)\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-DPROJECT_FLAG\", \"$(MY_FLAGS)\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": [
+   "[swiftSettings] SWIFT_STRICT_CONCURRENCY left unresolved (\"$(MY_LEVEL)\") — skipped"
+  ]
+ },
+ "build-graph / App / Release / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"FEATURE_APP\")",
+   ".define(\"$(MY_CONDS)\")",
+   ".define(\"$(NOT_DEFINED_ANYWHERE)\")",
+   ".unsafeFlags([\"-DPROJECT_FLAG\", \"$(MY_FLAGS)\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": [
+   "[swiftSettings] SWIFT_STRICT_CONCURRENCY left unresolved (\"$(MY_LEVEL)\") — skipped"
+  ]
+ },
+ "build-graph / App / Release / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"FEATURE_APP\")",
+   ".define(\"$(MY_CONDS)\")",
+   ".define(\"$(NOT_DEFINED_ANYWHERE)\")",
+   ".unsafeFlags([\"-DPROJECT_FLAG\", \"$(MY_FLAGS)\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": [
+   "[swiftSettings] SWIFT_STRICT_CONCURRENCY left unresolved (\"$(MY_LEVEL)\") — skipped"
+  ]
+ },
+ "build-graph / App / Release / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"FEATURE_APP\")",
+   ".define(\"$(MY_CONDS)\")",
+   ".define(\"$(NOT_DEFINED_ANYWHERE)\")",
+   ".unsafeFlags([\"-DPROJECT_FLAG\", \"$(MY_FLAGS)\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": [
+   "[swiftSettings] SWIFT_STRICT_CONCURRENCY left unresolved (\"$(MY_LEVEL)\") — skipped"
+  ]
+ },
+ "build-graph / Kit / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".define(\"$(MY_CONDS)\")",
+   ".define(\"KIT_$(SUFFIX)\")",
+   ".define(\"$(NOT_DEFINED_ANYWHERE)\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-DPROJECT_FLAG\", \"$(MY_FLAGS)\", \"-DLIST_$(SUFFIX)\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "build-graph / Kit / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".define(\"$(MY_CONDS)\")",
+   ".define(\"KIT_$(SUFFIX)\")",
+   ".define(\"$(NOT_DEFINED_ANYWHERE)\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-DPROJECT_FLAG\", \"$(MY_FLAGS)\", \"-DLIST_$(SUFFIX)\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "build-graph / Kit / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".define(\"$(MY_CONDS)\")",
+   ".define(\"KIT_$(SUFFIX)\")",
+   ".define(\"$(NOT_DEFINED_ANYWHERE)\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-DPROJECT_FLAG\", \"$(MY_FLAGS)\", \"-DLIST_$(SUFFIX)\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "build-graph / Kit / Release / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".define(\"$(MY_CONDS)\")",
+   ".define(\"KIT_$(SUFFIX)\")",
+   ".define(\"$(NOT_DEFINED_ANYWHERE)\")",
+   ".unsafeFlags([\"-DPROJECT_FLAG\", \"$(MY_FLAGS)\", \"-DLIST_$(SUFFIX)\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "build-graph / Kit / Release / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".define(\"$(MY_CONDS)\")",
+   ".define(\"KIT_$(SUFFIX)\")",
+   ".define(\"$(NOT_DEFINED_ANYWHERE)\")",
+   ".unsafeFlags([\"-DPROJECT_FLAG\", \"$(MY_FLAGS)\", \"-DLIST_$(SUFFIX)\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "build-graph / Kit / Release / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".define(\"$(MY_CONDS)\")",
+   ".define(\"KIT_$(SUFFIX)\")",
+   ".define(\"$(NOT_DEFINED_ANYWHERE)\")",
+   ".unsafeFlags([\"-DPROJECT_FLAG\", \"$(MY_FLAGS)\", \"-DLIST_$(SUFFIX)\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "build-graph / AppTests / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "build-graph / AppTests / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "build-graph / AppTests / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "build-graph / AppTests / Release / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "build-graph / AppTests / Release / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "build-graph / AppTests / Release / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "build-graph / Solo / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"${inherited}\")",
+   ".define(\"SOLO_COND\")",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": [
+   "[swiftSettings] SWIFT_UPCOMING_FEATURE_CONCISE_MAGIC_FILE left unresolved (\"$(inherited)\") — skipped"
+  ]
+ },
+ "build-graph / Solo / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"${inherited}\")",
+   ".define(\"SOLO_COND\")",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": [
+   "[swiftSettings] SWIFT_UPCOMING_FEATURE_CONCISE_MAGIC_FILE left unresolved (\"$(inherited)\") — skipped"
+  ]
+ },
+ "build-graph / Solo / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"${inherited}\")",
+   ".define(\"SOLO_COND\")",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": [
+   "[swiftSettings] SWIFT_UPCOMING_FEATURE_CONCISE_MAGIC_FILE left unresolved (\"$(inherited)\") — skipped"
+  ]
+ },
+ "build-graph / Solo / Release / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"${inherited}\")",
+   ".define(\"SOLO_COND\")",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": [
+   "[swiftSettings] SWIFT_UPCOMING_FEATURE_CONCISE_MAGIC_FILE left unresolved (\"$(inherited)\") — skipped"
+  ]
+ },
+ "build-graph / Solo / Release / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"${inherited}\")",
+   ".define(\"SOLO_COND\")",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": [
+   "[swiftSettings] SWIFT_UPCOMING_FEATURE_CONCISE_MAGIC_FILE left unresolved (\"$(inherited)\") — skipped"
+  ]
+ },
+ "build-graph / Solo / Release / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"${inherited}\")",
+   ".define(\"SOLO_COND\")",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": [
+   "[swiftSettings] SWIFT_UPCOMING_FEATURE_CONCISE_MAGIC_FILE left unresolved (\"$(inherited)\") — skipped"
+  ]
+ },
+ "build-graph / Both / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": [
+   "[swiftSettings] SWIFT_UPCOMING_FEATURE_EXISTENTIAL_ANY left unresolved (\"$(MY_YES)\") — skipped"
+  ]
+ },
+ "build-graph / Both / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": [
+   "[swiftSettings] SWIFT_UPCOMING_FEATURE_EXISTENTIAL_ANY left unresolved (\"$(MY_YES)\") — skipped"
+  ]
+ },
+ "build-graph / Both / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": [
+   "[swiftSettings] SWIFT_UPCOMING_FEATURE_EXISTENTIAL_ANY left unresolved (\"$(MY_YES)\") — skipped"
+  ]
+ },
+ "build-graph / Both / Release / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": [
+   "[swiftSettings] SWIFT_UPCOMING_FEATURE_EXISTENTIAL_ANY left unresolved (\"$(MY_YES)\") — skipped"
+  ]
+ },
+ "build-graph / Both / Release / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": [
+   "[swiftSettings] SWIFT_UPCOMING_FEATURE_EXISTENTIAL_ANY left unresolved (\"$(MY_YES)\") — skipped"
+  ]
+ },
+ "build-graph / Both / Release / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": [
+   "[swiftSettings] SWIFT_UPCOMING_FEATURE_EXISTENTIAL_ANY left unresolved (\"$(MY_YES)\") — skipped"
+  ]
+ },
+ "build-graph / MacOnly / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "build-graph / MacOnly / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "build-graph / MacOnly / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "build-graph / MacOnly / Release / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "build-graph / MacOnly / Release / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "build-graph / MacOnly / Release / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-DPROJECT_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@6.0 / FlagParityTarget / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".define(\"FEATURE_X\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-default-isolation=MainActor\"])",
+   ".unsafeFlags([\"-strict-memory-safety\"])",
+   ".interoperabilityMode(.Cxx)",
+   ".unsafeFlags([\"-Werror\", \"PreconcurrencyImport\"])",
+   ".enableUpcomingFeature(\"InternalImportsByDefault\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility:migrate\")",
+   ".enableUpcomingFeature(\"ExistentialAny:migrate\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@6.0 / FlagParityTarget / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".define(\"FEATURE_X\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".defaultIsolation(MainActor.self)",
+   ".strictMemorySafety()",
+   ".interoperabilityMode(.Cxx)",
+   ".treatWarning(\"PreconcurrencyImport\", as: .error)",
+   ".enableUpcomingFeature(\"InternalImportsByDefault\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility:migrate\")",
+   ".enableUpcomingFeature(\"ExistentialAny:migrate\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@6.0 / FlagParityTarget / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".define(\"FEATURE_X\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".defaultIsolation(MainActor.self)",
+   ".strictMemorySafety()",
+   ".interoperabilityMode(.Cxx)",
+   ".treatWarning(\"PreconcurrencyImport\", as: .error)",
+   ".enableUpcomingFeature(\"InternalImportsByDefault\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility:migrate\")",
+   ".enableUpcomingFeature(\"ExistentialAny:migrate\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@6.0 / FlagParityTarget / Release / tools 5.9": {
+  "settings": [
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@6.0 / FlagParityTarget / Release / tools 6.2": {
+  "settings": [
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@6.0 / FlagParityTarget / Release / tools 6.4": {
+  "settings": [
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@6.0 / FlagParityInherited / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".define(\"FEATURE_X\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-Werror\", \"PreconcurrencyImport\"])",
+   ".unsafeFlags([\"-Werror\", \"DeprecatedDeclaration\"])",
+   ".unsafeFlags([\"-Wwarning\", \"StrictMemorySafety\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@6.0 / FlagParityInherited / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".define(\"FEATURE_X\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".treatWarning(\"PreconcurrencyImport\", as: .error)",
+   ".treatWarning(\"DeprecatedDeclaration\", as: .error)",
+   ".treatWarning(\"StrictMemorySafety\", as: .warning)",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@6.0 / FlagParityInherited / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".define(\"FEATURE_X\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".treatWarning(\"PreconcurrencyImport\", as: .error)",
+   ".treatWarning(\"DeprecatedDeclaration\", as: .error)",
+   ".treatWarning(\"StrictMemorySafety\", as: .warning)",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@6.0 / FlagParityInherited / Release / tools 5.9": {
+  "settings": [
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@6.0 / FlagParityInherited / Release / tools 6.2": {
+  "settings": [
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@6.0 / FlagParityInherited / Release / tools 6.4": {
+  "settings": [
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@5.0 / FlagParityTarget / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"FEATURE_X\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-default-isolation=MainActor\"])",
+   ".unsafeFlags([\"-strict-concurrency=targeted\"])",
+   ".unsafeFlags([\"-strict-memory-safety\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".interoperabilityMode(.Cxx)",
+   ".unsafeFlags([\"-Werror\", \"PreconcurrencyImport\"])",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableUpcomingFeature(\"ForwardTrailingClosures\")",
+   ".enableUpcomingFeature(\"DeprecateApplicationMain\")",
+   ".enableUpcomingFeature(\"ImportObjcForwardDeclarations\")",
+   ".enableUpcomingFeature(\"IsolatedDefaultValues\")",
+   ".enableUpcomingFeature(\"GlobalConcurrency\")",
+   ".enableUpcomingFeature(\"ImplicitOpenExistentials\")",
+   ".enableUpcomingFeature(\"RegionBasedIsolation\")",
+   ".enableUpcomingFeature(\"DynamicActorIsolation\")",
+   ".enableUpcomingFeature(\"NonfrozenEnumExhaustivity\")",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"InternalImportsByDefault\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility:migrate\")",
+   ".enableUpcomingFeature(\"ExistentialAny:migrate\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@5.0 / FlagParityTarget / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"FEATURE_X\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".defaultIsolation(MainActor.self)",
+   ".unsafeFlags([\"-strict-concurrency=targeted\"])",
+   ".strictMemorySafety()",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".interoperabilityMode(.Cxx)",
+   ".treatWarning(\"PreconcurrencyImport\", as: .error)",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableUpcomingFeature(\"ForwardTrailingClosures\")",
+   ".enableUpcomingFeature(\"DeprecateApplicationMain\")",
+   ".enableUpcomingFeature(\"ImportObjcForwardDeclarations\")",
+   ".enableUpcomingFeature(\"IsolatedDefaultValues\")",
+   ".enableUpcomingFeature(\"GlobalConcurrency\")",
+   ".enableUpcomingFeature(\"ImplicitOpenExistentials\")",
+   ".enableUpcomingFeature(\"RegionBasedIsolation\")",
+   ".enableUpcomingFeature(\"DynamicActorIsolation\")",
+   ".enableUpcomingFeature(\"NonfrozenEnumExhaustivity\")",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"InternalImportsByDefault\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility:migrate\")",
+   ".enableUpcomingFeature(\"ExistentialAny:migrate\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@5.0 / FlagParityTarget / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"FEATURE_X\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".defaultIsolation(MainActor.self)",
+   ".unsafeFlags([\"-strict-concurrency=targeted\"])",
+   ".strictMemorySafety()",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".interoperabilityMode(.Cxx)",
+   ".treatWarning(\"PreconcurrencyImport\", as: .error)",
+   ".enableUpcomingFeature(\"ConciseMagicFile\")",
+   ".enableUpcomingFeature(\"ForwardTrailingClosures\")",
+   ".enableUpcomingFeature(\"DeprecateApplicationMain\")",
+   ".enableUpcomingFeature(\"ImportObjcForwardDeclarations\")",
+   ".enableUpcomingFeature(\"IsolatedDefaultValues\")",
+   ".enableUpcomingFeature(\"GlobalConcurrency\")",
+   ".enableUpcomingFeature(\"ImplicitOpenExistentials\")",
+   ".enableUpcomingFeature(\"RegionBasedIsolation\")",
+   ".enableUpcomingFeature(\"DynamicActorIsolation\")",
+   ".enableUpcomingFeature(\"NonfrozenEnumExhaustivity\")",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"InternalImportsByDefault\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility:migrate\")",
+   ".enableUpcomingFeature(\"ExistentialAny:migrate\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@5.0 / FlagParityTarget / Release / tools 5.9": {
+  "settings": [
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@5.0 / FlagParityTarget / Release / tools 6.2": {
+  "settings": [
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@5.0 / FlagParityTarget / Release / tools 6.4": {
+  "settings": [
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@5.0 / FlagParityInherited / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"FEATURE_X\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".unsafeFlags([\"-Werror\", \"PreconcurrencyImport\"])",
+   ".unsafeFlags([\"-Werror\", \"DeprecatedDeclaration\"])",
+   ".unsafeFlags([\"-Wwarning\", \"StrictMemorySafety\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@5.0 / FlagParityInherited / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"FEATURE_X\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".treatWarning(\"PreconcurrencyImport\", as: .error)",
+   ".treatWarning(\"DeprecatedDeclaration\", as: .error)",
+   ".treatWarning(\"StrictMemorySafety\", as: .warning)",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@5.0 / FlagParityInherited / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"FEATURE_X\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".treatWarning(\"PreconcurrencyImport\", as: .error)",
+   ".treatWarning(\"DeprecatedDeclaration\", as: .error)",
+   ".treatWarning(\"StrictMemorySafety\", as: .warning)",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@5.0 / FlagParityInherited / Release / tools 5.9": {
+  "settings": [
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@5.0 / FlagParityInherited / Release / tools 6.2": {
+  "settings": [
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "flag-parity@5.0 / FlagParityInherited / Release / tools 6.4": {
+  "settings": [
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/explicit-app.txt / SampleApp / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"\\\"-D\\\"\", \"\\\"SAMPLE_FLAG\"])",
+   ".unsafeFlags([\"-strict-concurrency=targeted\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/explicit-app.txt / SampleApp / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"\\\"-D\\\"\", \"\\\"SAMPLE_FLAG\"])",
+   ".unsafeFlags([\"-strict-concurrency=targeted\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/explicit-app.txt / SampleApp / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"\\\"-D\\\"\", \"\\\"SAMPLE_FLAG\"])",
+   ".unsafeFlags([\"-strict-concurrency=targeted\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/explicit-app.txt / SampleApp / Release / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"\\\"-D\\\"\", \"\\\"SAMPLE_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/explicit-app.txt / SampleApp / Release / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"\\\"-D\\\"\", \"\\\"SAMPLE_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/explicit-app.txt / SampleApp / Release / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"\\\"-D\\\"\", \"\\\"SAMPLE_FLAG\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/explicit-app.txt / SampleAppUITests / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/explicit-app.txt / SampleAppUITests / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/explicit-app.txt / SampleAppUITests / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/explicit-app.txt / SampleAppUITests / Release / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/explicit-app.txt / SampleAppUITests / Release / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/explicit-app.txt / SampleAppUITests / Release / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/explicit-app.txt / SampleAppTests / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/explicit-app.txt / SampleAppTests / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/explicit-app.txt / SampleAppTests / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/explicit-app.txt / SampleAppTests / Release / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/explicit-app.txt / SampleAppTests / Release / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/explicit-app.txt / SampleAppTests / Release / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/generated-ids.txt / SampleKit / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"SWIFT_PACKAGE\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/generated-ids.txt / SampleKit / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"SWIFT_PACKAGE\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/generated-ids.txt / SampleKit / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"SWIFT_PACKAGE\")",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/generated-ids.txt / SampleKit / Release / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"SWIFT_PACKAGE\")",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/generated-ids.txt / SampleKit / Release / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"SWIFT_PACKAGE\")",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/generated-ids.txt / SampleKit / Release / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"SWIFT_PACKAGE\")",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/no-build-files.txt / EmptyKit / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/no-build-files.txt / EmptyKit / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/no-build-files.txt / EmptyKit / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/no-build-files.txt / EmptyKit / Release / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/no-build-files.txt / EmptyKit / Release / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/no-build-files.txt / EmptyKit / Release / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/synchronized.txt / SyncApp / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".unsafeFlags([\"-default-isolation=MainActor\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/synchronized.txt / SyncApp / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".defaultIsolation(MainActor.self)",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/synchronized.txt / SyncApp / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".defaultIsolation(MainActor.self)",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/synchronized.txt / SyncApp / Release / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".unsafeFlags([\"-default-isolation=MainActor\"])",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/synchronized.txt / SyncApp / Release / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".defaultIsolation(MainActor.self)",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/synchronized.txt / SyncApp / Release / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v6)",
+   ".defaultIsolation(MainActor.self)",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-storyboard.txt / StoryboardSample / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-default-isolation=MainActor\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-storyboard.txt / StoryboardSample / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".defaultIsolation(MainActor.self)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-storyboard.txt / StoryboardSample / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".defaultIsolation(MainActor.self)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-storyboard.txt / StoryboardSample / Release / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-default-isolation=MainActor\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-storyboard.txt / StoryboardSample / Release / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".defaultIsolation(MainActor.self)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-storyboard.txt / StoryboardSample / Release / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".defaultIsolation(MainActor.self)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-storyboard.txt / StoryboardSampleTests / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-storyboard.txt / StoryboardSampleTests / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-storyboard.txt / StoryboardSampleTests / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-storyboard.txt / StoryboardSampleTests / Release / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-storyboard.txt / StoryboardSampleTests / Release / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-storyboard.txt / StoryboardSampleTests / Release / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-storyboard.txt / StoryboardSampleUITests / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-storyboard.txt / StoryboardSampleUITests / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-storyboard.txt / StoryboardSampleUITests / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-storyboard.txt / StoryboardSampleUITests / Release / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-storyboard.txt / StoryboardSampleUITests / Release / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-storyboard.txt / StoryboardSampleUITests / Release / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-swiftui.txt / SwiftUISample / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-default-isolation=MainActor\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-swiftui.txt / SwiftUISample / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".defaultIsolation(MainActor.self)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-swiftui.txt / SwiftUISample / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".defaultIsolation(MainActor.self)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-swiftui.txt / SwiftUISample / Release / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-default-isolation=MainActor\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-swiftui.txt / SwiftUISample / Release / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".defaultIsolation(MainActor.self)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "pbxproj/xcode27-swiftui.txt / SwiftUISample / Release / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".defaultIsolation(MainActor.self)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ }
+}

@@ -298,7 +298,8 @@
         "test:agent-guide": "npm run compile && node scripts/agent-guide-check.js",
         "test:sourcekit-lsp": "npm run compile && node scripts/sourcekit-lsp-check.js",
         "test:sidebar": "npm run compile && node scripts/sidebar-check.js",
-        "test:build-commands": "npm run compile && node scripts/build-commands-check.js"
+        "test:build-commands": "npm run compile && node scripts/build-commands-check.js",
+        "test:build-graph": "npm run compile && node scripts/build-graph-check.js"
     },
     "files": [
         "out",

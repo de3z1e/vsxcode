@@ -106,6 +106,18 @@ export interface SwiftSettingsInput {
     reportedSettings?: Set<string>;
 }
 
+/** The Swift compiler flags a target's build settings ask for, as plain values. */
+export interface SwiftFlagModel {
+    /** The language version as `-swift-version` takes it (`4`, `4.2`, `5`, `6`); undefined when the project names none. */
+    languageVersion: string | undefined;
+    /** Active compilation conditions, the project's and the target's merged; `DEBUG` is among them when set. */
+    conditions: string[];
+    /** OTHER_SWIFT_FLAGS, merged the same way. */
+    otherFlags: string[];
+    /** What the setting table yields: one group per flag with its value, in table order. */
+    tableFlags: string[][];
+}
+
 export interface BuildSettings {
     configurationName: string;
     targetId: string | null;

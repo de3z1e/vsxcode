@@ -1,0 +1,602 @@
+#!/usr/bin/env node
+/**
+ * Build graph check: does the build graph (src/buildServer/buildGraph.ts) give each target the module name, the
+ * Swift source files and the compiler arguments Xcode itself uses?
+ *
+ * The graph is computed from the project file alone, so every rule in it is a transcription of what Xcode does and
+ * rots with Xcode. This check asks Xcode:
+ *
+ *  - Builds. The fixtures are built for testing with signing off, each into its own DerivedData: the build-graph
+ *    fixture (scripts/fixtures/build-graph/: an app, four frameworks, unit tests and a local package) for a
+ *    simulator, for a generic iOS device and, through its multi-platform framework, for My Mac; the SwiftUI
+ *    fixture for a simulator and for My Mac; the flag-parity fixture at Swift 6.0 and 5.0. For every target of
+ *    the project Xcode compiled, its Swift driver line and file list must agree with the graph on the module
+ *    name, the source set, the semantic flags, the SDK, the triple and every search path.
+ *  - Type check. `swiftc -typecheck` with the graph's arguments must pass for each of those targets. The fixture's
+ *    files don't compile when a file Xcode leaves out is added or a condition is missing.
+ *  - Both formats. Xcode's own conversion of the JSON fixture to a pbxproj must give the same graph.
+ *  - Folder types. The folders Xcode treats as one item inside a synchronized folder: the module's list must be
+ *    the folder-like types of the selected Xcode's file-type specs plus three measured ones, and with one probe
+ *    folder per type, `xcodebuild -dumpPIF` must give the app target the sources the graph gives it.
+ *  - Module names. Xcode's `c99extidentifier`, asked for a list of product names and for the edges of every range
+ *    of the character table (src/utils/c99Identifier.ts), must equal the module's.
+ *  - Package.swift unchanged. `generateSwiftSettings`' entries and log lines for every fixture target must equal
+ *    scripts/fixtures/build-graph/swift-settings.json.
+ *
+ * Usage: npm run test:build-graph          needs a full Xcode 27.2 or later and a simulator on iOS 27 or later
+ *        npm run test:build-graph -- --update    rewrites swift-settings.json and stops; review that diff
+ */
+'use strict';
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync, spawnSync } = require('child_process');
+
+const REPO = path.resolve(__dirname, '..');
+const OUT = path.join(REPO, 'out');
+const FIXTURES = path.join(__dirname, 'fixtures');
+const GRAPH_FIXTURE = path.join(FIXTURES, 'build-graph');
+const GOLDEN = path.join(GRAPH_FIXTURE, 'swift-settings.json');
+const UPDATE = process.argv.includes('--update');
+
+const {
+    canonicalFlagsOf, shellWords, driverInvocations, compareVersions, pickSimulator, folderLikeExtensions
+} = require('./lib/xcodebuild.js');
+
+const compiled = (name) => require(path.join(OUT, name));
+
+let failures = 0;
+function report(ok, label, detail) {
+    console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${label}${detail !== undefined && detail !== '' ? `  (${detail})` : ''}`);
+    if (!ok) { failures += 1; }
+}
+
+/** The members of one set the other lacks, both ways, as text; empty when the sets are equal. */
+function difference(expectedName, expected, actualName, actual) {
+    const missing = [...expected].filter((item) => !actual.has(item)).sort();
+    const extra = [...actual].filter((item) => !expected.has(item)).sort();
+    return [
+        missing.length > 0 ? `only ${expectedName}: ${missing.join(' | ')}` : '',
+        extra.length > 0 ? `only ${actualName}: ${extra.join(' | ')}` : ''
+    ].filter(Boolean).join('; ');
+}
+
+// ── Fixtures ─────────────────────────────────────────────────────────────────────────
+
+const SWIFTUI_FILES = {
+    'SwiftUISample/SwiftUISampleApp.swift': 'import SwiftUI\n\n@main\nstruct SwiftUISampleApp: App {\n    var body: some Scene {\n        WindowGroup {\n            ContentView()\n        }\n    }\n}\n',
+    'SwiftUISample/ContentView.swift': 'import SwiftUI\n\nstruct ContentView: View {\n    var body: some View {\n        Text("Hello")\n    }\n}\n'
+};
+const FLAG_PARITY_FILES = {
+    'Shared.xcconfig': '// Contents intentionally unread; only the pbxproj is parsed.\n',
+    'FlagParityTarget/Covered.swift': 'public struct Covered: Sendable { public init() {} }\n',
+    'FlagParityInherited/Inherited.swift': 'public struct Inherited: Sendable { public init() {} }\n'
+};
+
+function graphFixture() {
+    return {
+        name: 'Graph', bundle: 'Graph.xcodeproj', file: 'project.xcproj',
+        text: fs.readFileSync(path.join(GRAPH_FIXTURE, 'Graph.xcproj.txt'), 'utf8'),
+        files: JSON.parse(fs.readFileSync(path.join(GRAPH_FIXTURE, 'sources.json'), 'utf8')).files
+    };
+}
+
+function swiftUIFixture() {
+    return {
+        name: 'SwiftUISample', bundle: 'SwiftUISample.xcodeproj', file: 'project.pbxproj',
+        text: fs.readFileSync(path.join(FIXTURES, 'pbxproj', 'xcode27-swiftui.txt'), 'utf8'),
+        files: SWIFTUI_FILES
+    };
+}
+
+function flagParityFixture(languageMode) {
+    return {
+        name: 'FlagParity', bundle: 'FlagParity.xcodeproj', file: 'project.pbxproj',
+        text: fs.readFileSync(path.join(FIXTURES, 'flag-parity-pbxproj.txt'), 'utf8')
+            .replace(/SWIFT_VERSION = [^;]+;/g, `SWIFT_VERSION = ${languageMode};`),
+        files: FLAG_PARITY_FILES
+    };
+}
+
+/** Lay a fixture out in a new folder and return it. */
+function layOut(root, folderName, fixture) {
+    const work = path.join(root, folderName);
+    fs.mkdirSync(path.join(work, fixture.bundle), { recursive: true });
+    fs.writeFileSync(path.join(work, fixture.bundle, fixture.file), fixture.text);
+    for (const [relative, text] of Object.entries(fixture.files)) {
+        const file = path.join(work, relative);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, text);
+    }
+    return work;
+}
+
+// ── Package.swift unchanged ──────────────────────────────────────────────────────────
+
+/** `generateSwiftSettings`' entries and log lines for every target of every fixture, by case. */
+function swiftSettingsCases() {
+    const { generateSwiftSettings } = compiled('generators/swiftSettings.js');
+    const { parseNativeTargets } = compiled('parsers/targets.js');
+    const { getProjectBuildSettings, getBuildSettingsForTarget } = compiled('parsers/buildSettings.js');
+
+    const texts = [
+        ['build-graph', graphFixture().text],
+        ['flag-parity@6.0', flagParityFixture('6.0').text],
+        ['flag-parity@5.0', flagParityFixture('5.0').text]
+    ];
+    for (const name of fs.readdirSync(path.join(FIXTURES, 'pbxproj')).filter((entry) => entry.endsWith('.txt')).sort()) {
+        texts.push([`pbxproj/${name}`, fs.readFileSync(path.join(FIXTURES, 'pbxproj', name), 'utf8')]);
+    }
+
+    const cases = {};
+    for (const [label, text] of texts) {
+        for (const target of parseNativeTargets(text)) {
+            for (const configurationName of ['Debug', 'Release']) {
+                for (const toolsVersion of ['5.9', '6.2', '6.4']) {
+                    const log = [];
+                    const settings = generateSwiftSettings({
+                        projectSettings: getProjectBuildSettings(text, configurationName),
+                        targetSettings: target.buildConfigurationListId
+                            ? getBuildSettingsForTarget(text, target.buildConfigurationListId, configurationName)
+                            : null,
+                        configurationName, fallbackSwiftVersion: toolsVersion, toolsVersion,
+                        logger: (message) => log.push(message)
+                    });
+                    cases[`${label} / ${target.name} / ${configurationName} / tools ${toolsVersion}`] = { settings, log };
+                }
+            }
+        }
+    }
+    return cases;
+}
+
+function checkSwiftSettings() {
+    console.log('Package.swift unchanged');
+    const cases = swiftSettingsCases();
+    const recorded = JSON.parse(fs.readFileSync(GOLDEN, 'utf8'));
+    const names = new Set([...Object.keys(cases), ...Object.keys(recorded)]);
+    const differing = [...names].filter((name) => JSON.stringify(cases[name]) !== JSON.stringify(recorded[name])).sort();
+    report(differing.length === 0, `generateSwiftSettings gives the recorded entries and log lines for ${names.size} cases`,
+        differing.length > 0 ? `${differing.length} differ, first: ${differing[0]}` : undefined);
+    if (differing.length > 0) {
+        console.log(`        recorded: ${JSON.stringify(recorded[differing[0]])}`);
+        console.log(`        now:      ${JSON.stringify(cases[differing[0]])}`);
+    }
+}
+
+// ── Reading Xcode's side ─────────────────────────────────────────────────────────────
+
+function run(command, args, options = {}) {
+    return execFileSync(command, args, { encoding: 'utf8', maxBuffer: 512 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options });
+}
+
+/** A path with its existing part resolved through links, so `/var/…` and `/private/var/…` compare equal also for a folder not made yet. */
+function real(target) {
+    const absolute = path.resolve(target);
+    let existing = absolute;
+    const rest = [];
+    while (!fs.existsSync(existing) && path.dirname(existing) !== existing) {
+        rest.unshift(path.basename(existing));
+        existing = path.dirname(existing);
+    }
+    return path.join(fs.realpathSync(existing), ...rest);
+}
+
+function valueOf(words, flag) {
+    const index = words.indexOf(flag);
+    return index >= 0 ? words[index + 1] : undefined;
+}
+
+/** The flags compared with Xcode's: the families flag parity compares, plus the two the build graph decides itself. */
+function semanticFlags(words) {
+    const { semantic } = canonicalFlagsOf(words);
+    for (const flag of ['-parse-as-library', '-enable-testing']) {
+        if (words.includes(flag)) { semantic.add(flag); }
+    }
+    return semantic;
+}
+
+/**
+ * Every search path of a command line as `<flag> <place>`: a real path outside DerivedData, `products:<path>` under
+ * the products root, nothing for the rest of DerivedData (header maps and derived sources in the intermediates).
+ */
+function searchPaths(words, workingDirectory, derivedData) {
+    const found = new Set();
+    const derived = real(derivedData);
+    const products = path.join(derived, 'Build', 'Products');
+    const add = (flag, value) => {
+        const place = real(path.resolve(workingDirectory, value));
+        if (place === products || place.startsWith(products + path.sep)) {
+            found.add(`${flag} products:${path.relative(products, place)}`);
+        } else if (place !== derived && !place.startsWith(derived + path.sep)) {
+            found.add(`${flag} ${place}`);
+        }
+    };
+    for (let index = 0; index < words.length; index += 1) {
+        const word = words[index];
+        if (['-I', '-Isystem', '-F', '-plugin-path'].includes(word)) {
+            add(word, words[index += 1]);
+        } else if (word === '-Xcc' && (words[index + 1] || '').startsWith('-I')) {
+            add('-Xcc -I', words[index += 1].slice(2));
+        } else if (word === '-Xcc') {
+            index += 1;
+        }
+    }
+    return found;
+}
+
+/** The Swift files of a `.SwiftFileList` outside DerivedData, as real paths: Xcode also lists the files it generates there. */
+function listedSources(fileList, derivedData) {
+    const derived = real(derivedData);
+    return new Set(fs.readFileSync(fileList, 'utf8').split('\n').filter(Boolean)
+        .map((line) => real(shellWords(line).join(' ')))
+        .filter((file) => !file.startsWith(derived + path.sep)));
+}
+
+// ── Builds ───────────────────────────────────────────────────────────────────────────
+
+/** Build a laid-out fixture for testing with signing off, into a DerivedData of its own; the log is kept beside it. */
+function buildForTesting(work, fixture, scheme, destination, derivedData) {
+    const commandLine = [
+        'xcodebuild', `-project "${fixture.bundle}"`, `-scheme "${scheme}"`, '-configuration Debug', destination,
+        `-derivedDataPath "${derivedData}"`, 'CODE_SIGNING_ALLOWED=NO', 'build-for-testing 2>&1'
+    ].join(' ');
+    const result = spawnSync('/bin/zsh', ['-c', commandLine], { cwd: work, encoding: 'utf8', maxBuffer: 512 * 1024 * 1024 });
+    fs.writeFileSync(`${derivedData}.log`, result.stdout || '');
+    return { status: result.status, log: result.stdout || '' };
+}
+
+/**
+ * One build against the graph: every target of the project Xcode compiled must agree with the graph, and the graph's
+ * arguments must type-check.
+ */
+function checkBuild(label, environment, { work, fixture, scheme, destination, graphDestination }) {
+    console.log(`${label}`);
+    const { buildGraph } = compiled('buildServer/buildGraph.js');
+    const derivedData = path.join(environment.root, `DerivedData-${label.replace(/[^A-Za-z0-9.]+/g, '-')}`);
+    const built = buildForTesting(work, fixture, scheme, destination, derivedData);
+    report(built.status === 0, 'Xcode builds it', `exit ${built.status}`);
+    if (built.status !== 0) {
+        console.log(built.log.split('\n').filter((line) => /error:/.test(line)).slice(0, 6).map((line) => `        ${line}`).join('\n'));
+        return;
+    }
+
+    const graph = buildGraph({
+        contents: fixture.text, projectDir: work, configurationName: 'Debug', destination: graphDestination,
+        developerDir: environment.developerDir, productsRoot: path.join(derivedData, 'Build', 'Products'),
+        moduleCachePath: path.join(environment.root, 'ModuleCache'), toolchainSwiftVersion: environment.swiftVersion,
+        hostArchitecture: environment.architecture
+    });
+    if (typeof graph === 'string') {
+        report(false, 'the graph reads the project', graph);
+        return;
+    }
+
+    // Package targets have their own intermediates folder; the project's sit in `<project>.build`.
+    const ownIntermediates = `${path.sep}Build${path.sep}Intermediates.noindex${path.sep}${fixture.name}.build${path.sep}`;
+    const byModule = new Map();
+    for (const words of driverInvocations(built.log)) {
+        const fileList = words.find((word) => word.startsWith('@') && word.endsWith('.SwiftFileList'));
+        if (!fileList || !fileList.includes(ownIntermediates)) { continue; }
+        const moduleName = valueOf(words, '-module-name');
+        byModule.set(moduleName, [...(byModule.get(moduleName) || []), { words, fileList: fileList.slice(1) }]);
+    }
+    report(byModule.size > 0, 'Xcode compiled targets of the project', [...byModule.keys()].join(', '));
+
+    for (const [moduleName, invocations] of byModule) {
+        const target = graph.find((entry) => entry.moduleName === moduleName);
+        if (!target) {
+            report(false, `${moduleName}: the graph has the target Xcode compiled`);
+            continue;
+        }
+        const triple = valueOf(target.compilerArguments, '-target') || '';
+        // Xcode compiles a target off the destination's platform once per architecture.
+        const xcode = invocations.find(({ words }) => (valueOf(words, '-target') || '').split('-')[0] === triple.split('-')[0]);
+        if (!xcode) {
+            report(false, `${moduleName}: Xcode compiled it for the graph's architecture`, `graph ${triple}`);
+            continue;
+        }
+        const workingDirectory = valueOf(xcode.words, '-working-directory') || work;
+        const problems = [];
+
+        const sources = difference('Xcode', listedSources(xcode.fileList, derivedData), 'graph', new Set(target.sources.map(real)));
+        if (sources) { problems.push(`sources: ${sources}`); }
+        const flags = difference('Xcode', semanticFlags(xcode.words), 'graph', semanticFlags(target.compilerArguments));
+        if (flags) { problems.push(`flags: ${flags}`); }
+        const sdk = [real(valueOf(xcode.words, '-sdk') || ''), real(valueOf(target.compilerArguments, '-sdk') || '')];
+        if (sdk[0] !== sdk[1]) { problems.push(`SDK: Xcode ${sdk[0]}, graph ${sdk[1]}`); }
+        if (valueOf(xcode.words, '-target') !== triple) { problems.push(`triple: Xcode ${valueOf(xcode.words, '-target')}, graph ${triple}`); }
+        const paths = difference('Xcode', searchPaths(xcode.words, workingDirectory, derivedData),
+            'graph', searchPaths(target.compilerArguments, work, derivedData));
+        if (paths) { problems.push(`search paths: ${paths}`); }
+
+        report(problems.length === 0,
+            `${target.name}: module ${moduleName}, ${target.sources.length} source(s), ${semanticFlags(target.compilerArguments).size} flags, ${triple} as Xcode has them`,
+            problems.join(' ;; '));
+
+        const check = spawnSync('xcrun', ['swiftc', '-typecheck', ...target.compilerArguments], { cwd: work, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+        report(check.status === 0, `${target.name}: the graph's arguments type-check`,
+            check.status === 0 ? undefined : (check.stderr || '').split('\n').filter((line) => /error/.test(line)).slice(0, 2).join(' | '));
+    }
+}
+
+// ── Both formats ─────────────────────────────────────────────────────────────────────
+
+function checkFormats(environment) {
+    console.log('both formats');
+    const { buildGraph } = compiled('buildServer/buildGraph.js');
+    const fixture = graphFixture();
+    const work = layOut(environment.root, 'Graph-pbxproj', fixture);
+    const bundle = path.join(work, fixture.bundle);
+    const inputs = (contents) => ({
+        contents, projectDir: work, configurationName: 'Debug', destination: 'simulator',
+        developerDir: environment.developerDir, productsRoot: path.join(environment.root, 'Products'),
+        moduleCachePath: path.join(environment.root, 'ModuleCache'), toolchainSwiftVersion: environment.swiftVersion,
+        hostArchitecture: environment.architecture
+    });
+    const fromJSON = buildGraph(inputs(fixture.text));
+    const converted = spawnSync('/usr/bin/xcrun', ['xcodebuild', '-convert-project', 'pbxproj', '-project', bundle], { cwd: work, encoding: 'utf8' });
+    const pbxproj = path.join(bundle, 'project.pbxproj');
+    report(converted.status === 0 && fs.existsSync(pbxproj), 'Xcode converts the fixture to a pbxproj', `exit ${converted.status}`);
+    if (!fs.existsSync(pbxproj)) { return; }
+    const fromPbxproj = buildGraph(inputs(fs.readFileSync(pbxproj, 'utf8')));
+    const byName = (graph) => JSON.stringify(typeof graph === 'string' ? graph : [...graph].sort((a, b) => a.name.localeCompare(b.name)));
+    const same = byName(fromJSON) === byName(fromPbxproj);
+    report(same, 'the converted pbxproj gives the same graph as the JSON text',
+        same || typeof fromJSON === 'string' || typeof fromPbxproj === 'string' ? undefined
+            : fromJSON.map((target) => target.name).filter((name) =>
+                JSON.stringify(fromJSON.find((entry) => entry.name === name)) !== JSON.stringify(fromPbxproj.find((entry) => entry.name === name))).join(', '));
+}
+
+// ── Folder types ─────────────────────────────────────────────────────────────────────
+
+/** Folder names Xcode enters although they look special, and the four it skips by name. */
+const ENTERED_FOLDERS = ['Probe.imageset', 'Probe.appiconset', 'Probe.build', 'Probe.0', 'Probe.Login', '.build', '.swiftpm', '.hidden', '.bzr', 'node_modules', 'Pods', 'DerivedData', 'Has Space'];
+const SKIPPED_FOLDERS = ['.git', '.svn', '.hg', 'CVS'];
+/** Measured on Xcode 27.2, and in no file-type spec: one item each. */
+const MEASURED_EXTENSIONS = ['xctest', 'lproj', 'swiftpm'];
+
+/** The Swift files of a target's Sources phase in a PIF, as real paths. */
+function sourcesInDescription(description, targetName) {
+    const files = new Map();
+    const walk = (node, folder, projectDirectory) => {
+        let place = folder;
+        if (node.sourceTree === '<absolute>') {
+            place = node.path || folder;
+        } else if (node.sourceTree === 'SOURCE_ROOT') {
+            place = node.path ? path.join(projectDirectory, node.path) : projectDirectory;
+        } else if (node.path) {
+            place = path.join(folder, node.path);
+        }
+        if (node.guid) { files.set(node.guid, { place, type: node.fileType }); }
+        for (const child of node.children || []) { walk(child, place, projectDirectory); }
+    };
+    for (const entry of description) {
+        if (entry.type === 'project' && entry.contents?.groupTree) {
+            walk(entry.contents.groupTree, entry.contents.projectDirectory, entry.contents.projectDirectory);
+        }
+    }
+    const sources = new Set();
+    for (const entry of description) {
+        if (entry.type !== 'target' || entry.contents?.name !== targetName) { continue; }
+        for (const phase of entry.contents.buildPhases || []) {
+            if (phase.type !== 'com.apple.buildphase.sources') { continue; }
+            for (const buildFile of phase.buildFiles || []) {
+                const file = files.get(buildFile.fileReference);
+                if (file && file.type === 'sourcecode.swift') { sources.add(real(file.place)); }
+            }
+        }
+    }
+    return sources;
+}
+
+function checkFolderTypes(environment) {
+    console.log('folder types');
+    const { buildGraph, OPAQUE_FOLDER_EXTENSIONS } = compiled('buildServer/buildGraph.js');
+
+    const fromSpecs = folderLikeExtensions(environment.developerDir);
+    const expected = new Set([...fromSpecs, ...MEASURED_EXTENSIONS].map((extension) => extension.toLowerCase()));
+    const listed = difference("Xcode's specs", expected, 'the module', new Set(OPAQUE_FOLDER_EXTENSIONS));
+    report(listed === '', `the module's list is the ${fromSpecs.length} folder-like extensions of Xcode's file-type specs plus ${MEASURED_EXTENSIONS.join(', ')}`, listed);
+
+    const fixture = graphFixture();
+    const work = layOut(environment.root, 'Graph-folders', fixture);
+    const app = path.join(work, 'App');
+    const probe = (folder) => {
+        fs.mkdirSync(path.join(app, folder), { recursive: true });
+        fs.writeFileSync(path.join(app, folder, 'In.swift'), 'struct InAProbeFolder {}\n');
+    };
+    // One folder per extension; the file system ignores letter case, so `dSYM` and `dsym` share one.
+    const seen = new Set();
+    for (const extension of [...fromSpecs, ...MEASURED_EXTENSIONS]) {
+        if (seen.has(extension.toLowerCase())) { continue; }
+        seen.add(extension.toLowerCase());
+        probe(`Probe.${extension}`);
+    }
+    probe('Upper.BUNDLE');
+    for (const folder of [...ENTERED_FOLDERS, ...SKIPPED_FOLDERS]) { probe(folder); }
+    // Xcode loads these three as a project or a package, so they need contents it can load: a project without packages, a manifest without dependencies.
+    const innerProject = fs.readFileSync(path.join(FIXTURES, 'pbxproj', 'synchronized.txt'), 'utf8');
+    fs.writeFileSync(path.join(app, 'Probe.xcode', 'project.pbxproj'), innerProject);
+    fs.writeFileSync(path.join(app, 'Probe.xcodeproj', 'project.pbxproj'), innerProject);
+    fs.writeFileSync(path.join(app, 'Probe.swiftpm', 'Package.swift'),
+        '// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(name: "Inner", targets: [.target(name: "Inner", path: "Sources")])\n');
+    fs.mkdirSync(path.join(app, 'Probe.swiftpm', 'Sources'), { recursive: true });
+    fs.writeFileSync(path.join(app, 'Probe.swiftpm', 'Sources', 'Inner.swift'), 'struct InAPackage {}\n');
+    fs.symlinkSync(path.join(work, 'Kit'), path.join(app, 'LinkedFolder'));
+    fs.symlinkSync(path.join(work, 'Solo', 'main.swift'), path.join(app, 'LinkedFile.swift'));
+    // Links the graph must survive where a recursive header search path walks: one to itself, one to nothing, one back up the tree.
+    fs.symlinkSync('loop', path.join(work, 'Deep', 'loop'));
+    fs.symlinkSync('nowhere', path.join(work, 'Deep', 'dangling'));
+    fs.symlinkSync('..', path.join(work, 'Deep', 'a', 'up'));
+
+    const descriptionFile = path.join(environment.root, 'folders.pif.json');
+    const dumped = spawnSync('xcodebuild', ['-project', fixture.bundle, '-scheme', 'App', '-dumpPIF', descriptionFile], { cwd: work, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    report(dumped.status === 0 && fs.existsSync(descriptionFile), 'Xcode describes the project with a probe folder of every type', `exit ${dumped.status}`);
+    if (!fs.existsSync(descriptionFile)) {
+        console.log(`        ${(dumped.stderr || dumped.stdout || '').trim().split('\n').slice(-3).join('\n        ')}`);
+        return;
+    }
+    const xcode = sourcesInDescription(JSON.parse(fs.readFileSync(descriptionFile, 'utf8')), 'App');
+    let graph;
+    try {
+        graph = buildGraph({
+            contents: fixture.text, projectDir: work, configurationName: 'Debug', destination: 'simulator',
+            developerDir: environment.developerDir, productsRoot: path.join(environment.root, 'Products'),
+            moduleCachePath: path.join(environment.root, 'ModuleCache'), toolchainSwiftVersion: environment.swiftVersion,
+            hostArchitecture: environment.architecture
+        });
+    } catch (error) {
+        report(false, 'the graph is computed with links that loop or lead nowhere under a recursive header search path', String(error.message || error));
+        return;
+    }
+    report(typeof graph !== 'string', 'the graph is computed with links that loop or lead nowhere under a recursive header search path');
+    const target = typeof graph === 'string' ? undefined : graph.find((entry) => entry.name === 'App');
+    const sources = new Set((target?.sources || []).map(real));
+    const relative = (set) => new Set([...set].map((file) => path.relative(real(work), file)));
+    const differing = difference('Xcode', relative(xcode), 'graph', relative(sources));
+    report(differing === '' && xcode.size > 0, `the app target's sources are Xcode's with a probe folder of every type (${xcode.size} files)`, differing);
+    const entered = ENTERED_FOLDERS.filter((folder) => !sources.has(real(path.join(app, folder, 'In.swift'))));
+    report(entered.length === 0, 'plain, hidden and unknown-extension folders are entered', entered.join(', '));
+}
+
+// ── Module names ─────────────────────────────────────────────────────────────────────
+
+const PRODUCT_NAMES = [
+    'My App', 'my-app', '2Fast', 'Café', 'Café', 'éclair', '日本語アプリ', 'Rocket\u{1F680}', 'a.b', 'A+B', '_x',
+    'Ünïcode-App 2', 'x·y', '١٢٣abc', 'naïve’s', '$dollar', 'tab\tname', 'αβγ',
+    '①circled', 'x‍y', 'ªºµ', 'กา', 'a b', 'Solo Kit-2', ''
+];
+
+function checkModuleNames(environment) {
+    console.log('module names');
+    const { c99ExtIdentifier, C99_KEPT_RANGES, C99_LEADING_DIGIT_RANGES } = compiled('utils/c99Identifier.js');
+    const fixture = graphFixture();
+    const work = layOut(environment.root, 'Graph-names', fixture);
+
+    // In an identifier's body after a valid start, and as its first character: the edges of every range and their neighbours.
+    const texts = [...PRODUCT_NAMES];
+    const usable = (codePoint) => codePoint > 0x20 && codePoint !== 0x5C && codePoint !== 0x7F && !(codePoint >= 0xD800 && codePoint <= 0xDFFF);
+    const edges = (ranges) => {
+        const points = new Set();
+        for (let index = 0; index < ranges.length; index += 2) {
+            for (const codePoint of [ranges[index] - 1, ranges[index], ranges[index + 1], ranges[index + 1] + 1]) {
+                if (usable(codePoint)) { points.add(codePoint); }
+            }
+        }
+        return [...points];
+    };
+    const ascii = Array.from({ length: 0x7F - 0x21 }, (_, index) => index + 0x21).filter(usable);
+    for (const codePoint of [...ascii, ...edges(C99_KEPT_RANGES)]) { texts.push(`a0${String.fromCodePoint(codePoint)}`); }
+    for (const codePoint of [...ascii, ...edges(C99_LEADING_DIGIT_RANGES)]) { texts.push(`${String.fromCodePoint(codePoint)}a`); }
+
+    // Each value follows an empty reference: right after the `=`, a combining mark joins it and xcodebuild sees no assignment.
+    const args = ['-project', fixture.bundle, '-target', 'Kit', '-showBuildSettings', '-json', 'VSXE='];
+    texts.forEach((text, index) => {
+        args.push(`VSXT${index}=$(VSXE)${text}`, `VSXR${index}=$(VSXT${index}:c99extidentifier)`);
+    });
+    let settings;
+    try {
+        const output = run('xcodebuild', args, { cwd: work });
+        settings = JSON.parse(output.slice(output.indexOf('[')))[0].buildSettings;
+    } catch (error) {
+        report(false, 'Xcode evaluates the names', String(error.message || error).split('\n')[0]);
+        return;
+    }
+    const describe = (text) => JSON.stringify(text).replace(/[\u007f-￿]/g, (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`);
+    const wrong = [];
+    let asked = 0;
+    texts.forEach((text, index) => {
+        // A value the command line didn't carry intact says nothing about the operator.
+        if ((settings[`VSXT${index}`] ?? '') !== text) { return; }
+        asked += 1;
+        const xcode = settings[`VSXR${index}`] ?? '';
+        if (xcode !== c99ExtIdentifier(text)) { wrong.push(`${describe(text)}: Xcode ${describe(xcode)}, module ${describe(c99ExtIdentifier(text))}`); }
+    });
+    report(wrong.length === 0 && asked > texts.length * 0.95, `the module's identifiers are Xcode's for ${asked} of ${texts.length} names and range edges`,
+        wrong.slice(0, 4).join(' ;; ') || (asked <= texts.length * 0.95 ? 'too few values survived the command line' : undefined));
+}
+
+// ── Run ──────────────────────────────────────────────────────────────────────────────
+
+/** The selected Xcode must read JSON project files and build for iOS 27: both fixtures need it. */
+function environmentOrExit() {
+    try {
+        run('/usr/bin/xcrun', ['-f', 'xcprojformatter']);
+    } catch {
+        console.error('test:build-graph needs Xcode 27.2 or later selected: `xcrun -f xcprojformatter` found nothing.');
+        process.exit(1);
+    }
+    const swiftUI = swiftUIFixture().text;
+    const minimum = [...swiftUI.matchAll(/IPHONEOS_DEPLOYMENT_TARGET = ([0-9.]+);/g)].map((match) => match[1]).sort(compareVersions).pop();
+    const simulator = pickSimulator(minimum);
+    if (!simulator) {
+        console.error(`test:build-graph needs an available iPhone simulator on iOS ${minimum} or later; install one in Xcode and run again.`);
+        process.exit(1);
+    }
+    return {
+        developerDir: run('xcode-select', ['-p']).trim(),
+        swiftVersion: run('xcrun', ['swiftc', '--version']).match(/Apple Swift version (\d+\.\d+)/)?.[1] || '6.4',
+        architecture: os.arch() === 'x64' ? 'x86_64' : 'arm64',
+        simulator,
+        root: fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-build-graph-')))
+    };
+}
+
+function main() {
+    if (UPDATE) {
+        fs.writeFileSync(GOLDEN, `${JSON.stringify(swiftSettingsCases(), null, 1)}\n`);
+        console.log(`Rewrote ${path.relative(REPO, GOLDEN)}; review that diff, then run the check without --update.`);
+        return;
+    }
+
+    checkSwiftSettings();
+
+    const environment = environmentOrExit();
+    try {
+        const simulator = `-destination "id=${environment.simulator.udid}"`;
+        const graph = graphFixture();
+        const graphWork = layOut(environment.root, 'Graph', graph);
+        checkBuild('build-graph fixture, simulator', environment,
+            { work: graphWork, fixture: graph, scheme: 'App', destination: simulator, graphDestination: 'simulator' });
+        checkBuild('build-graph fixture, iOS device', environment,
+            { work: graphWork, fixture: graph, scheme: 'App', destination: '-destination generic/platform=iOS', graphDestination: 'device' });
+        checkBuild('build-graph fixture, My Mac', environment,
+            { work: graphWork, fixture: graph, scheme: 'Both', destination: `-destination 'platform=macOS'`, graphDestination: 'mac' });
+
+        const swiftUI = swiftUIFixture();
+        const swiftUIWork = layOut(environment.root, 'SwiftUISample', swiftUI);
+        checkBuild('SwiftUI fixture, simulator', environment,
+            { work: swiftUIWork, fixture: swiftUI, scheme: 'SwiftUISample', destination: simulator, graphDestination: 'simulator' });
+        checkBuild('SwiftUI fixture, My Mac', environment,
+            { work: swiftUIWork, fixture: swiftUI, scheme: 'SwiftUISample', destination: `-destination 'platform=macOS'`, graphDestination: 'mac' });
+
+        for (const languageMode of ['6.0', '5.0']) {
+            const flagParity = flagParityFixture(languageMode);
+            const flagParityWork = layOut(environment.root, `FlagParity-${languageMode}`, flagParity);
+            for (const scheme of ['FlagParityTarget', 'FlagParityInherited']) {
+                checkBuild(`flag-parity fixture at Swift ${languageMode}, ${scheme}, simulator`, environment,
+                    { work: flagParityWork, fixture: flagParity, scheme, destination: simulator, graphDestination: 'simulator' });
+            }
+        }
+
+        checkFormats(environment);
+        checkFolderTypes(environment);
+        checkModuleNames(environment);
+    } catch (error) {
+        // Something threw before the checks finished: say where the logs are instead of leaving the folder unnamed.
+        console.log(`        work folder kept in ${environment.root}`);
+        throw error;
+    }
+
+    if (failures > 0) {
+        console.log(`        logs kept in ${environment.root}`);
+        console.log(`\n${failures} build graph failure(s).`);
+        process.exit(1);
+    }
+    fs.rmSync(environment.root, { recursive: true, force: true });
+    console.log('\nBuild graph OK.');
+}
+
+main();

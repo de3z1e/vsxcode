@@ -28,24 +28,10 @@ const { generateSwiftSettings } = require(path.join(OUT, 'generators/swiftSettin
 const { buildPackageSwift } = require(path.join(OUT, 'generators/packageSwift.js'));
 const { getProjectBuildSettings, getBuildSettingsForTarget } = require(path.join(OUT, 'parsers/buildSettings.js'));
 const { parseNativeTargets } = require(path.join(OUT, 'parsers/targets.js'));
-
-// ── What counts as a semantics-affecting flag ────────────────────────────────────────
-// Compared strictly on both sides. A new upcoming feature or isolation value lands in one
-// of these families, which is the way this table actually rots.
-const SEMANTIC_FAMILIES = [
-    /^-D/, /^-swift-version$/, /^-enable-upcoming-feature$/, /^-enable-experimental-feature$/,
-    /^-default-isolation/, /^-strict-/, /^-warnings-as-errors$/, /^-Werror$/, /^-Wwarning$/,
-    /^-enable-bare-slash-regex$/, /^-cxx-interoperability-mode/
-];
-
-// Flags that take a following value, so the value isn't mistaken for a flag of its own.
-const TAKES_VALUE = new Set([
-    '-swift-version', '-enable-upcoming-feature', '-enable-experimental-feature',
-    '-default-isolation', '-Werror', '-Wwarning', '-D'
-]);
+const { canonicalFlags } = require('./lib/xcodebuild.js');
 
 // xcodebuild driver flags that are not Swift semantics. Anything on the xcodebuild side
-// outside SEMANTIC_FAMILIES and not listed here is reported as a possible new family —
+// outside the semantic families and not listed here is reported as a possible new family —
 // reported, not fatal, because Xcode adds driver flags routinely and a check that fails
 // spuriously gets switched off.
 const KNOWN_XCODEBUILD_DRIVER_FLAGS = new Set([
@@ -78,21 +64,6 @@ const KNOWN_XCODEBUILD_DRIVER_FLAGS = new Set([
     '--'                                 // driver separator
 ]);
 
-// Flags whose *value* is environmental (paths, names, versions). Dropped with their value.
-const VALUED_NOISE = new Set([
-    '-sdk', '-target', '-target-variant', '-I', '-F', '-L', '-o', '-module-name',
-    '-module-cache-path', '-package-name', '-index-store-path', '-resource-dir',
-    '-emit-module-doc-path', '-emit-module-source-info-path', '-emit-objc-header-path',
-    '-serialize-diagnostics-path', '-emit-dependencies-path', '-emit-const-values-path',
-    '-emit-abi-descriptor-path', '-emit-reference-dependencies-path', '-const-gather-protocols-file',
-    '-new-driver-path', '-plugin-path', '-external-plugin-path', '-in-process-plugin-server-path',
-    '-file-compilation-dir', '-target-sdk-version', '-target-sdk-name', '-working-directory',
-    '-num-threads', '-primary-file', '-supplementary-output-file-map', '-stats-output-dir',
-    '-Xcc', '-Xllvm', '-Xfrontend', '-frontend-parseable-output',
-    // Xcode 27 output plumbing, each followed by a path.
-    '-const-gather-protocols-list', '-dependency-scan-serialize-diagnostics-path'
-]);
-
 // SwiftPM injects these into every package build; they say nothing about the manifest. `Xcode` arrived with
 // SwiftPM 6.4 (Xcode 27).
 const SWIFTPM_INJECTED_DEFINES = new Set(['SWIFT_PACKAGE', 'SWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE', 'Xcode']);
@@ -101,29 +72,6 @@ const SWIFTPM_ONLY_FLAGS = new Set(['-enable-testing', '-v', '-frontend', '-empt
     '-enable-objc-interop', '-stack-check', '-enable-anonymous-context-mangled-names',
     '-no-auto-bridging-header-chaining', '-disable-clang-spi', '-index-system-modules',
     '-experimental-skip-non-inlinable-function-bodies-without-types', '-color-diagnostics']);
-
-/**
- * Split a command line into canonical flag tokens. xcodebuild shell-escapes `=`, writes
- * defines attached (`-DFOO`) where SwiftPM splits them (`-D FOO`), and both spell paired
- * flags inconsistently — so everything is normalised to `flag=value` and compared as a set.
- */
-function canonicalFlags(commandLine) {
-    const raw = commandLine.trim().split(/\s+/).map((token) => token.replace(/\\=/g, '='));
-    const semantic = new Set();
-    const other = new Set();
-
-    for (let index = 0; index < raw.length; index += 1) {
-        const token = raw[index];
-        if (VALUED_NOISE.has(token)) { index += 1; continue; }
-        if (!token.startsWith('-')) { continue; }
-
-        if (token === '-D') { semantic.add(`-D${raw[index += 1]}`); continue; }
-        if (TAKES_VALUE.has(token)) { semantic.add(`${token}=${raw[index += 1]}`); continue; }
-        if (SEMANTIC_FAMILIES.some((pattern) => pattern.test(token))) { semantic.add(token); continue; }
-        other.add(token.replace(/^(-j)\d+$/, '$1'));
-    }
-    return { semantic, other };
-}
 
 function readDriverLine(logPath, marker) {
     const line = fs.readFileSync(logPath, 'utf8').split('\n').find((entry) => entry.includes(marker));

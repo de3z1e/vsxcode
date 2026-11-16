@@ -1,0 +1,28 @@
+{
+    "files": {
+        "App/AppDelegate.swift": "import UIKit\n\n@main\nfinal class AppDelegate: UIResponder, UIApplicationDelegate {\n    var window: UIWindow?\n\n    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {\n        window = UIWindow(frame: UIScreen.main.bounds)\n        window?.rootViewController = UIViewController()\n        window?.makeKeyAndVisible()\n        return true\n    }\n}\n",
+        "App/Uses.swift": "import Kit\nimport LocalKit\n\nstruct Uses {\n    func run() -> String {\n        let greeting = LocalGreeter().greet(KitThing(name: \"kit\").shout())\n        #if FEATURE_APP && DEBUG && REF_TWO && FROM_FLAGS_ONE && PROJECT_FLAG\n        return greeting + Helper.suffix + DeepThing.name + HiddenThing.name + SharedThing().label + NestedShared().label\n        #else\n        return missingWithoutTheConditions\n        #endif\n    }\n}\n",
+        "App/Sub/Deep.swift": "enum DeepThing {\n    static let name = \"deep\"\n}\n",
+        "App/.hidden/Hidden.swift": "enum HiddenThing {\n    static let name = \"hidden\"\n}\n",
+        "App/Excluded.swift": "// Excluded from the target by the folder's exception set: it must never reach the compiler.\nlet excludedFromTheTarget: Int = \"not an integer\"\n",
+        "App/Thing.bundle/Inner.swift": "// Inside a bundle, which Xcode copies as one resource: it must never reach the compiler.\nlet insideABundle: Int = \"not an integer\"\n",
+        "App/Play.playground/Contents.swift": "// Inside a playground, which is one item to Xcode: it must never reach the compiler.\nlet insideAPlayground: Int = \"not an integer\"\n",
+        "Extras/Helper.swift": "enum Helper {\n    static let suffix = \"!\"\n}\n",
+        "Extras/Template.swift": "A Swift-named file the project types as plain text: Xcode has no rule for it and never compiles it.\n",
+        "Kit/Kit.swift": "#if !(KIT_X && LIST_X && REF_ONE && FROM_FLAGS_TWO)\n#error(\"Kit is compiled without the conditions its settings spell through references\")\n#endif\n\npublic struct KitThing: Sendable {\n    public let name: String\n\n    public init(name: String) {\n        self.name = name\n    }\n\n    public func shout() -> String {\n        name.uppercased()\n    }\n}\n",
+        "Kit/Shared.swift": "struct SharedThing: Sendable {\n    let label = \"shared\"\n}\n",
+        "Kit/Nested/NestedShared.swift": "struct NestedShared: Sendable {\n    let label = \"nested\"\n}\n",
+        "Solo/main.swift": "#if !(SOLO_COND && DEBUG)\n#error(\"Solo is compiled without the conditions it inherits through the brace spelling\")\n#endif\n\npublic enum SoloThing {\n    public static let name = \"solo\"\n}\n",
+        "AppTests/AppTests.swift": "import XCTest\n@testable import App\n\nfinal class AppTests: XCTestCase {\n    func testUses() {\n        XCTAssertFalse(Uses().run().isEmpty)\n    }\n}\n",
+        "LocalKit/Package.swift": "// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(\n    name: \"LocalKit\",\n    platforms: [.iOS(.v16)],\n    products: [.library(name: \"LocalKit\", targets: [\"LocalKit\"])],\n    targets: [.target(name: \"LocalKit\")]\n)\n",
+        "LocalKit/Sources/LocalKit/LocalKit.swift": "public struct LocalGreeter {\n    public init() {}\n\n    public func greet(_ name: String) -> String {\n        \"Hello, \\(name)\"\n    }\n}\n",
+        "Headers/keep.h": "// Keeps the folder a header search path names.\n",
+        "Relative/Dir/keep.h": "// Keeps the folder a header search path names.\n",
+        "Deep/a/b/keep.h": "// Keeps the folders a recursive header search path expands to.\n",
+        "Deep/c/keep.h": "// Keeps the folders a recursive header search path expands to.\n",
+        "With Space/keep.h": "// Keeps the folder a quoted header search path names.\n",
+        "ProjectLevel/keep.h": "// Keeps the folder the project-level header search path names.\n",
+        "Both/Both.swift": "public enum BothThing {\n    public static let name = \"both\"\n}\n",
+        "MacOnly/MacOnly.swift": "import AppKit\n\npublic enum MacOnlyThing {\n    public static let application = NSApplication.self\n}\n"
+    }
+}
