@@ -1,0 +1,6 @@
+{
+    "files": {
+        "One/Probe.swift": "import UIKit\n\nstruct Probe {\n    func run() -> OtherThing {\n        #if targetEnvironment(simulator)\n        let onlyOnSimulator: Int = \"simulator branch\"\n        #else\n        let onlyOnDevice: Int = \"device branch\"\n        #endif\n        return OtherThing(label: UILabel())\n    }\n}\n",
+        "One/Other.swift": "import UIKit\n\n/// A type declared in another file of the target.\nstruct OtherThing {\n    let label: UILabel\n}\n"
+    }
+}

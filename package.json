@@ -299,7 +299,9 @@
         "test:sourcekit-lsp": "npm run compile && node scripts/sourcekit-lsp-check.js",
         "test:sidebar": "npm run compile && node scripts/sidebar-check.js",
         "test:build-commands": "npm run compile && node scripts/build-commands-check.js",
-        "test:build-graph": "npm run compile && node scripts/build-graph-check.js"
+        "test:build-graph": "npm run compile && node scripts/build-graph-check.js",
+        "test:build-server": "npm run compile && node scripts/build-server-check.js",
+        "test:package": "npm run compile && node scripts/package-check.js"
     },
     "files": [
         "out",
@@ -307,8 +309,18 @@
         "images/sidebar.svg",
         "images/vsxcode-icons.woff",
         "README.md",
-        "LICENSE"
+        "LICENSE",
+        "node_modules/semver",
+        "node_modules/vscode-jsonrpc",
+        "node_modules/vscode-languageclient",
+        "node_modules/vscode-languageserver-protocol",
+        "node_modules/vscode-languageserver-textdocument",
+        "node_modules/vscode-languageserver-types"
     ],
+    "dependencies": {
+        "vscode-jsonrpc": "10.0.0",
+        "vscode-languageclient": "11.0.0"
+    },
     "devDependencies": {
         "@types/node": "^22.10.0",
         "@types/vscode": "^1.118.0",

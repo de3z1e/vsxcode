@@ -122,7 +122,7 @@ Working with an AI coding assistant in a Swift project that uses VSXcode? Click 
 #### Build from source
 
 ```bash
-npm install              # install dev dependencies
+npm install              # install dependencies
 npm run package          # runs tsc build and produces vsxcode-<version>.vsix
 code --install-extension vsxcode-3.13.0.vsix
 ```
