@@ -12,6 +12,7 @@ import { detectSupportedSwiftVersions, isXcodeFirstLaunchComplete } from '../uti
 import { listInstalledSimulatorApps, effectiveBundleId, hasBuildSettingReference, resolveBuiltBundleIds, DEV_BUNDLE_ID_SUFFIX, type InstalledAppSummary } from '../utils/bundleId';
 import { describeResolution, resolveProjectFile } from '../utils/projectFile';
 import { describeXcprojProblem } from '../parsers/xcprojIndex';
+import { resolveProductName } from '../utils/productName';
 
 const execFile = promisify(execFileCallback);
 
@@ -397,7 +398,7 @@ export class SidebarProvider implements vscode.TreeDataProvider<SidebarItem> {
                 // per-target lookups below (platforms, swift version, bundle id).
                 const projectSettings = getProjectBuildSettings(pbxContents, 'Debug');
                 for (const t of targets) {
-                    productNameByTarget[t.name] = t.productName || t.name;
+                    productNameByTarget[t.name] = resolveProductName(pbxContents, t, projectFile);
                     const settings = t.buildConfigurationListId
                         ? getBuildSettingsForTarget(pbxContents, t.buildConfigurationListId, 'Debug')
                         : null;
@@ -410,9 +411,6 @@ export class SidebarProvider implements vscode.TreeDataProvider<SidebarItem> {
                     }
                     if (settings?.bundleIdentifier) {
                         bundleIdByTarget[t.name] = settings.bundleIdentifier;
-                    }
-                    if (settings?.productName && !settings.productName.includes('$(')) {
-                        productNameByTarget[t.name] = settings.productName;
                     }
                 }
                 if (Object.keys(swiftVersionByTarget).length === 0 && projectSettings?.swiftVersion) {
@@ -595,15 +593,7 @@ export async function autoConfigureBuildTasks(
         }
         const target = nonTestTargets[0];
 
-        let resolvedProductName = target.productName || target.name;
-        if (target.buildConfigurationListId) {
-            const settings = getBuildSettingsForTarget(
-                pbxContents, target.buildConfigurationListId, 'Debug'
-            );
-            if (settings?.productName && !settings.productName.includes('$(')) {
-                resolvedProductName = settings.productName;
-            }
-        }
+        const resolvedProductName = resolveProductName(pbxContents, target, projectFile);
 
         let schemeName = path.basename(projectFile, '.xcodeproj');
         if (await isXcodeFirstLaunchComplete()) {

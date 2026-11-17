@@ -426,6 +426,37 @@ const SCENARIOS = [
         }
     },
     {
+        name: "the product is named as Xcode names it, not by the target's productName field, and a stored name follows the project",
+        run() {
+            const expect = expectations('product name');
+            const projectPath = 'SyncApp.xcodeproj/project.pbxproj';
+            // As Xcode 27's app template leaves it: the field says MyApp, the target is SyncApp and PRODUCT_NAME is $(TARGET_NAME).
+            const project = replaceOnce(SYNC_APP_PBXPROJ, 'productName = SyncApp;', 'productName = MyApp;');
+            const workspace = makeWorkspace('ordinary');
+            fs.writeFileSync(path.join(workspace.root, projectPath), project);
+            const state = () => JSON.parse(fs.readFileSync(workspace.statePath, 'utf8'));
+            const [open] = runSteps(workspace, [{ kind: 'activate' }]);
+            checkNoCrash(open, expect);
+            expect.that((state().buildTaskConfig || {}).productName === 'SyncApp',
+                `the selection stored for a new workspace names the product ${JSON.stringify((state().buildTaskConfig || {}).productName)}`);
+
+            // The selection as an earlier version stored it, by the field; then the setting itself changes in the project file.
+            fs.writeFileSync(workspace.statePath, JSON.stringify({ ...state(), buildTaskConfig: { ...state().buildTaskConfig, productName: 'MyApp' } }));
+            const literal = 'PRODUCT_NAME = "$(TARGET_NAME)";';
+            expect.that(project.split(literal).length === 3, "the fixture's target does not set PRODUCT_NAME in two configurations");
+            const [reopen, edited] = runSteps(workspace, [
+                { kind: 'activate' },
+                { kind: 'fire', glob: '**/*.pbxproj', event: 'change', relative: projectPath, write: { relative: projectPath, contents: project.split(literal).join('PRODUCT_NAME = Renamed;') } }
+            ]);
+            for (const result of [reopen, edited]) { checkNoCrash(result, expect); }
+            expect.that(logLines(reopen, 'SyncApp builds SyncApp, not MyApp: the stored selection follows').length === 1 && of(reopen, 'state').some((event) => event.key === 'buildTaskConfig'),
+                'a selection stored with the field\'s name was not corrected when the workspace opened');
+            expect.that(logLines(edited, 'SyncApp builds Renamed, not SyncApp: the stored selection follows').length === 1 && state().buildTaskConfig.productName === 'Renamed',
+                `after PRODUCT_NAME changed in the project file the stored product is ${JSON.stringify(state().buildTaskConfig.productName)}`);
+            return { workspace, problems: expect.problems, logs: [open, reopen, edited] };
+        }
+    },
+    {
         name: 'the device picker opened while the sidebar reloads still lists My Mac',
         run() {
             const workspace = makeWorkspace('ordinary-json');

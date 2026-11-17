@@ -56,6 +56,7 @@ import {
 import { XcodeBuildTaskProvider, TASK_TYPE } from './providers/taskProvider';
 import { backgroundBuildCommandLine } from './generators/buildTasks';
 import { UserActivity } from './utils/userActivity';
+import { resolveProductName } from './utils/productName';
 import { SWIFT_EXTENSION_ID, restoreSwiftExtensionServer, swiftExtensionWatchWanted, watchSwiftExtension } from './providers/swiftExtensionWatch';
 import { XcodeDebugConfigProvider } from './providers/debugConfigProvider';
 import { SidebarProvider, autoConfigureBuildTasks, promptXcodeFirstLaunch } from './providers/sidebarProvider';
@@ -739,13 +740,7 @@ async function configureBuildTasks(rootPath: string, workspaceState: vscode.Meme
         selectedTarget = nativeTargets.find((t) => t.name === pick.targetName)!;
     }
 
-    let resolvedProductName = selectedTarget.productName || selectedTarget.name;
-    if (selectedTarget.buildConfigurationListId) {
-        const settings = getBuildSettingsForTarget(pbxContents, selectedTarget.buildConfigurationListId, 'Debug');
-        if (settings?.productName && !settings.productName.includes('$(')) {
-            resolvedProductName = settings.productName;
-        }
-    }
+    const resolvedProductName = resolveProductName(pbxContents, selectedTarget, selectedProject);
 
     const targetSettings = selectedTarget.buildConfigurationListId
         ? getBuildSettingsForTarget(pbxContents, selectedTarget.buildConfigurationListId, 'Debug')
@@ -1487,6 +1482,7 @@ export function activate(context: vscode.ExtensionContext): void {
         ensureTerminalSkipsBuildCommands();
         startProjectFileSync();
         await autoConfigureBuildTasks(context.workspaceState, sidebarProvider);
+        await reconcileProductName();
     };
 
     const leaveWorkspaceUnmanaged = (): void => {
@@ -1669,6 +1665,29 @@ export function activate(context: vscode.ExtensionContext): void {
         refreshLanguageSupport('[selection]');
     }
 
+    /** A stored name can predate a PRODUCT_NAME edit, or be the target's `productName` field an earlier version stored. */
+    async function reconcileProductName(): Promise<void> {
+        const config = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
+        if (!config) { return; }
+        try {
+            const file = definitionFileIfAny(path.join(projectRoot, config.projectFile));
+            if (!file) { return; }
+            const contents = await fsp.readFile(file, 'utf8');
+            const target = parseNativeTargets(contents).find((candidate) => candidate.name === config.targetName);
+            if (!target) { return; }
+            const productName = resolveProductName(contents, target, config.projectFile);
+            // Read again after the file: a pick made meanwhile names another target, whose product this is not.
+            const current = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
+            if (!current || current.targetName !== config.targetName || current.projectFile !== config.projectFile) { return; }
+            if (productName !== current.productName) {
+                log(`[build-tasks] ${current.targetName} builds ${productName}, not ${current.productName}: the stored selection follows`);
+                await updateConfig({ productName });
+            }
+        } catch (error) {
+            log(`[build-tasks] the product name could not be read: ${(error as { message?: string }).message || String(error)}`);
+        }
+    }
+
     // ── Package.swift commands ────────────────────────────────
 
     /** A SwiftPM-generated project asks first, and the answer then applies to the workspace. */
@@ -1796,15 +1815,8 @@ export function activate(context: vscode.ExtensionContext): void {
                 let productName = target.productName || target.name;
                 try {
                     const pbxContents = await fsp.readFile(definitionFileOf(path.join(rootPath, config.projectFile)).path, 'utf8');
-                    if (target.buildConfigurationListId) {
-                        const settings = getBuildSettingsForTarget(
-                            pbxContents, target.buildConfigurationListId, 'Debug'
-                        );
-                        if (settings?.productName && !settings.productName.includes('$(')) {
-                            productName = settings.productName;
-                        }
-                    }
-                } catch { /* use existing values */ }
+                    productName = resolveProductName(pbxContents, target, config.projectFile);
+                } catch { /* the target's own fields */ }
                 await updateConfig({ targetName: pick.targetName, productName });
             }
         }
@@ -2993,6 +3005,7 @@ export function activate(context: vscode.ExtensionContext): void {
         sidebarProvider.refresh();
         testController.refresh();
         regeneratePackageSwift('[file-watcher]');
+        void reconcileProductName();
         // Not awaited: the prompt can sit unanswered indefinitely.
         handlePossibleBundleIdRename(log, context.workspaceState, projectRoot)
             .then((didUninstall) => { if (didUninstall) { sidebarProvider.refresh(); } })

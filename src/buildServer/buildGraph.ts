@@ -4,14 +4,13 @@ import * as path from 'path';
 
 import type { BuildSettings, DestinationType, PlatformName } from '../types/interfaces';
 import { parseListValue } from '../parsers/base';
-import {
-    getBuildSettingsForTarget, getProjectBuildSettings, mergeWithInherited, platformsSupported, settingsFromRaw
-} from '../parsers/buildSettings';
+import { getBuildSettingsForTarget, getProjectBuildSettings, mergeWithInherited, platformsSupported } from '../parsers/buildSettings';
 import { readProject, resolvedPath, stringList, stringValue } from '../parsers/projectIndex';
 import type { ProjectIndex, ProjectObject, ProjectReadError } from '../parsers/projectIndex';
 import { isTestTarget } from '../parsers/targets';
 import { swiftFlagModel } from '../generators/swiftSettings';
 import { c99ExtIdentifier } from '../utils/c99Identifier';
+import { INHERITED, SettingScope, own } from '../parsers/settingScope';
 
 /**
  * What a build server answers for an Xcode project, computed from the project file alone: each native target's module
@@ -143,123 +142,6 @@ function sdkSettings(sdkPath: string, platformDir: string): SDKSettings {
     }
     sdkSettingsByFile.set(file, { mtimeMs, settings });
     return settings;
-}
-
-// ── Setting values ───────────────────────────────────────
-
-const INHERITED = '$(inherited)';
-const REFERENCE = /\$\(([^()]*)\)|\$\{([^{}]*)\}/g;
-const WHOLE_REFERENCE = /^(?:\$\(([^():]+)\)|\$\{([^{}:]+)\})$/;
-
-interface Evaluated {
-    text: string;
-    /** False when a name in the text is defined nowhere, which Xcode reads as empty. */
-    complete: boolean;
-}
-
-function own<Value>(record: Readonly<Record<string, Value>> | undefined, key: string): Value | undefined {
-    return record && Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
-}
-
-/** Whether a level's value is nothing but `$(inherited)`: the level then sets nothing of its own, also for a scalar. */
-function inheritsOnly(value: string | string[] | undefined): boolean {
-    const text = Array.isArray(value) ? (value.length === 1 ? value[0] : undefined) : value;
-    return text !== undefined && /^\s*(?:\$\(inherited\)|\$\{inherited\})\s*$/.test(text);
-}
-
-/**
- * A target's build settings as Xcode evaluates them: `$(NAME)` and `${NAME}` followed through the names Xcode sets
- * itself (`known`: `$(SDKROOT)` is the SDK's folder even where the project spells `auto`), then the target's settings,
- * then the project's, with the operator `c99extidentifier`. A setting that names itself asks for the level above,
- * which isn't modelled: it reads as defined nowhere. `inherited` is left in place, in the `$(…)` spelling, for the
- * list merge that follows; a value that is nothing else counts as not set at its level, so a scalar written that way
- * takes the project's value.
- */
-class SettingScope {
-    constructor(
-        private readonly target: BuildSettings | null,
-        private readonly project: BuildSettings | null,
-        private readonly known: ReadonlyMap<string, string>
-    ) {}
-
-    /** A setting as the project file spells it: the target's when the target defines it, else the project's. */
-    raw(key: string): string | string[] | undefined {
-        for (const level of [this.target, this.project]) {
-            const value = own(level?.raw, key);
-            if (value !== undefined && !inheritsOnly(value)) {
-                return value;
-            }
-        }
-        return undefined;
-    }
-
-    /** A scalar setting evaluated; empty when no level defines it. A list is joined with spaces, as Xcode holds it. */
-    value(key: string): string {
-        const raw = this.raw(key);
-        return raw === undefined ? '' : this.evaluate(Array.isArray(raw) ? raw.join(' ') : raw, [key]).text.trim();
-    }
-
-    isYes(key: string): boolean {
-        return this.value(key).toUpperCase() === 'YES';
-    }
-
-    evaluate(text: string, seen: readonly string[] = []): Evaluated {
-        let complete = true;
-        const evaluated = text.replace(REFERENCE, (_match, round?: string, curly?: string) => {
-            const [name, ...operators] = (round ?? curly ?? '').split(':');
-            if (name === 'inherited') {
-                return INHERITED;
-            }
-            const value = this.lookup(name, seen);
-            if (!value || !value.complete || operators.some((operator) => operator !== 'c99extidentifier')) {
-                complete = false;
-                return value?.text ?? '';
-            }
-            return operators.reduce((result) => c99ExtIdentifier(result), value.text);
-        });
-        return { text: evaluated, complete };
-    }
-
-    /** One item of a list setting: the words of its value when it is exactly one reference, else the item evaluated. */
-    listItem(item: string, seen: readonly string[] = []): { items: string[]; complete: boolean } {
-        const whole = WHOLE_REFERENCE.exec(item.trim());
-        const name = whole?.[1] ?? whole?.[2];
-        if (name !== undefined && name !== 'inherited') {
-            const value = this.lookup(name, seen);
-            return { items: (value?.text ?? '').split(/\s+/).filter((word) => word.length > 0), complete: value?.complete ?? false };
-        }
-        const evaluated = this.evaluate(item, seen);
-        return { items: [evaluated.text], complete: evaluated.complete };
-    }
-
-    /** The settings with every value evaluated, their typed fields rebuilt: what the shared flag computation gets. */
-    evaluated(settings: BuildSettings | null): BuildSettings | null {
-        if (!settings) {
-            return null;
-        }
-        const raw: Record<string, string | string[]> = {};
-        for (const [key, value] of Object.entries(settings.raw)) {
-            if (inheritsOnly(value)) {
-                continue;
-            }
-            raw[key] = typeof value === 'string'
-                ? this.evaluate(value, [key]).text
-                : value.flatMap((item) => this.listItem(item, [key]).items);
-        }
-        return { ...settingsFromRaw(raw, settings.configurationName), targetId: settings.targetId };
-    }
-
-    private lookup(name: string, seen: readonly string[]): Evaluated | undefined {
-        const known = this.known.get(name);
-        if (known !== undefined) {
-            return { text: known, complete: true };
-        }
-        if (seen.includes(name)) {
-            return undefined;
-        }
-        const raw = this.raw(name);
-        return raw === undefined ? undefined : this.evaluate(Array.isArray(raw) ? raw.join(' ') : raw, [...seen, name]);
-    }
 }
 
 // ── Sources ──────────────────────────────────────────────
