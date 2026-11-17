@@ -54,6 +54,8 @@ import {
     pruneStaleDerivedSources
 } from './utils/coreDataCodegen';
 import { XcodeBuildTaskProvider, TASK_TYPE } from './providers/taskProvider';
+import { backgroundBuildCommandLine } from './generators/buildTasks';
+import { UserActivity } from './utils/userActivity';
 import { XcodeDebugConfigProvider } from './providers/debugConfigProvider';
 import { SidebarProvider, autoConfigureBuildTasks, promptXcodeFirstLaunch } from './providers/sidebarProvider';
 import { XCTestController } from './providers/testController';
@@ -142,6 +144,8 @@ function restartSourceKitLSP(logger: (message: string) => void): void {
 let languageMode: 'package' | 'in-memory' = 'package';
 /** The in-memory language support, running or still starting, to stop when the window closes; nothing once its start failed. */
 let languageSupport: Promise<LanguageSupport | undefined> | undefined;
+/** What the user has under way in the scheme's build folder; the in-memory language support listens to it. */
+const userActivity = new UserActivity();
 
 /** Loaded when the in-memory mode is asked for: a window in package mode loads neither the client nor the build server. */
 function languageClientModule(): typeof import('./providers/languageClient') {
@@ -1218,7 +1222,7 @@ export function activate(context: vscode.ExtensionContext): void {
     };
 
     // Register TaskProvider and DebugConfigurationProvider
-    const buildTaskProvider = new XcodeBuildTaskProvider(context.workspaceState);
+    const buildTaskProvider = new XcodeBuildTaskProvider(context.workspaceState, userActivity);
     const taskProvider = vscode.tasks.registerTaskProvider(TASK_TYPE, buildTaskProvider);
     const debugProvider = vscode.debug.registerDebugConfigurationProvider(
         'lldb-dap',
@@ -1226,7 +1230,7 @@ export function activate(context: vscode.ExtensionContext): void {
     );
 
     // Register test controller (Testing sidebar integration)
-    const testController = new XCTestController(context.workspaceState, projectRoot);
+    const testController = new XCTestController(context.workspaceState, projectRoot, userActivity);
 
     // ── Project file sync ─────────────────────────────────────
     // Automatic writes wait until the workspace is managed: not SwiftPM-generated, or chosen to be managed fully. This
@@ -1421,7 +1425,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
     /** The toolchain the in-memory mode was decided for, kept for a restart. */
     let languageToolchain: LanguageToolchain | undefined;
-    /** The in-memory mode's watcher of created and deleted paths. */
+    /** The in-memory mode's watcher of every path in the workspace. */
     let diskWatcher: vscode.Disposable | undefined;
 
     // Once the workspace is managed, auto-configure, then generate Package.swift for the resolved
@@ -1438,13 +1442,15 @@ export function activate(context: vscode.ExtensionContext): void {
         languageToolchain = process.env.VSXCODE_IN_MEMORY === '1' ? await languageClientModule().inMemoryToolchain(log) : undefined;
         if (languageToolchain) {
             languageMode = 'in-memory';
-            // A synchronized folder gains and loses files without a project-file change: every created or deleted path
-            // goes to the support, which knows the folders that count.
-            const watcher = vscode.workspace.createFileSystemWatcher('**/*', false, true, false);
-            const changed = (uri: vscode.Uri): void => {
-                void languageSupport?.then((running) => running?.diskChanged(uri.fsPath));
+            // A synchronized folder gains and loses files without a project-file change, and any change makes the build
+            // output older than the workspace: every path goes to the support, which knows what counts.
+            const watcher = vscode.workspace.createFileSystemWatcher('**/*');
+            const report = (kind: 'created' | 'changed' | 'deleted') => (uri: vscode.Uri): void => {
+                void languageSupport?.then((running) => running?.diskChanged(uri.fsPath, kind));
             };
-            diskWatcher = vscode.Disposable.from(watcher, watcher.onDidCreate(changed), watcher.onDidDelete(changed));
+            diskWatcher = vscode.Disposable.from(
+                watcher, watcher.onDidCreate(report('created')), watcher.onDidChange(report('changed')), watcher.onDidDelete(report('deleted'))
+            );
             context.subscriptions.push(diskWatcher);
         }
         // A stored selection lets the start run beside the setup; without one it waits for the setup's pick.
@@ -1528,12 +1534,19 @@ export function activate(context: vscode.ExtensionContext): void {
                 return config && {
                     projectFilePath: definitionFileOf(path.join(projectRoot, config.projectFile)).path,
                     destination: getDestinationType(config),
-                    schemeName: config.schemeName
+                    schemeName: config.schemeName,
+                    targetName: config.targetName
                 };
             },
             developerDir,
             toolchain,
             extensionVersion: (context.extension.packageJSON as { version: string }).version,
+            userActivity,
+            // Read when a build is about to start, as the selection is.
+            backgroundBuild: (testTarget) => {
+                const config = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
+                return config && backgroundBuildCommandLine(config, testTarget);
+            },
             log
         });
     }
@@ -2684,16 +2697,26 @@ export function activate(context: vscode.ExtensionContext): void {
                 }
                 return;
             }
-            switch (getDestinationType(config)) {
-                case 'device':
-                    await buildAndDebugPhysicalDevice(config);
-                    break;
-                case 'mac':
-                    await buildAndDebugMac(config);
-                    break;
-                case 'simulator':
-                    await buildAndDebugSimulator(config);
-                    break;
+            // One use of the build folder from before the flow's Build task to its return: between that task's end and
+            // the console task's start the app is installed from the build output with no task alive.
+            const run = userActivity.begin('use');
+            try {
+                if (run.ready) {
+                    await run.ready;
+                }
+                switch (getDestinationType(config)) {
+                    case 'device':
+                        await buildAndDebugPhysicalDevice(config);
+                        break;
+                    case 'mac':
+                        await buildAndDebugMac(config);
+                        break;
+                    case 'simulator':
+                        await buildAndDebugSimulator(config);
+                        break;
+                }
+            } finally {
+                run.end(true);
             }
         }
     );

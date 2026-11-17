@@ -11,6 +11,7 @@ import { devBundleIdOverrideArgs } from '../utils/bundleId';
 import { derivedDataBasePath, derivedDataShellPathForScheme, getDestinationType, xcodebuildDestinationFlags } from '../utils/destination';
 import { listSimulatorAppProcesses, waitForNewSimulatorAppProcess } from '../utils/simulator';
 import { currentXcodeToolchain, revealSimulator, revealSimulatorCommand } from '../utils/xcodeToolchain';
+import type { UserActivity } from '../utils/userActivity';
 
 const execFile = promisify(cp.execFile);
 const DERIVED_DATA_BASE = derivedDataBasePath();
@@ -60,28 +61,29 @@ export class XCTestController implements vscode.Disposable {
 
     constructor(
         private workspaceState: vscode.Memento,
-        private rootPath: string
+        private rootPath: string,
+        private userActivity?: UserActivity
     ) {
         this.controller = vscode.tests.createTestController('vsxcode-xctest', 'Xcode Tests');
 
         this.controller.createRunProfile(
             'Run',
             vscode.TestRunProfileKind.Run,
-            (request, token) => this.runHandler(request, token),
+            (request, token) => this.asUserActivity(() => this.runHandler(request, token)),
             true
         );
 
         this.controller.createRunProfile(
             'Debug',
             vscode.TestRunProfileKind.Debug,
-            (request, token) => this.debugHandler(request, token),
+            (request, token) => this.asUserActivity(() => this.debugHandler(request, token)),
             true
         );
 
         const coverageProfile = this.controller.createRunProfile(
             'Run with Coverage',
             vscode.TestRunProfileKind.Coverage,
-            (request, token) => this.runHandler(request, token, { coverage: true }),
+            (request, token) => this.asUserActivity(() => this.runHandler(request, token, { coverage: true })),
             true
         );
         coverageProfile.loadDetailedCoverage = (_run, fileCoverage, _token) => {
@@ -192,6 +194,19 @@ export class XCTestController implements vscode.Disposable {
     }
 
     // ── Test execution ───────────────────────────────────────────
+
+    /** The whole run counts as one build: between its build and its test run no process of its own is alive. */
+    private async asUserActivity(run: () => Promise<void>): Promise<void> {
+        const bracket = this.userActivity?.begin('other-build');
+        try {
+            if (bracket?.ready) {
+                await bracket.ready;
+            }
+            await run();
+        } finally {
+            bracket?.end(true);
+        }
+    }
 
     private async runHandler(
         request: vscode.TestRunRequest,

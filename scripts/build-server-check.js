@@ -309,6 +309,23 @@ async function main() {
         report(sameChanged === false && languageServer.refreshesSince(beforeSame).length === 0,
             'an equal model changes nothing and brings no refresh', `update returned ${sameChanged}, ${languageServer.refreshesSince(beforeSame).length} refresh request(s)`);
 
+        // `changed()`: the notice although the model is the same. SourceKit-LSP then takes the target's preparation for
+        // out of date, so the next diagnostics request asks to prepare it; before the notice it doesn't.
+        const preparedBefore = prepared.length;
+        await languageServer.diagnostics(probeUri);
+        await sleep(500);
+        const quiet = prepared.length === preparedBefore;
+        server.changed();
+        // The notice and the request travel on different connections: asked until the notice has been taken.
+        const askedAgain = await until(async () => {
+            await languageServer.diagnostics(probeUri);
+            return prepared.length > preparedBefore;
+        }, 20000, 300);
+        report(quiet && askedAgain, 'changed() sends the notice with the model unchanged: a diagnostics request then asks to prepare again, and none did before',
+            `${prepared.length - preparedBefore} call(s) after the notice${quiet ? '' : '; one came before it'}`);
+        // Quiet again before the next case counts refresh requests.
+        await until(() => Date.now() - languageServer.requests[languageServer.requests.length - 1].at > 2000, 30000);
+
         const beforeDevice = Date.now();
         const deviceChanged = server.update(deviceModel);
         const refreshed = await until(() => languageServer.refreshesSince(beforeDevice).length > 0, 30000);

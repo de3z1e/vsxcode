@@ -6,11 +6,18 @@
  * notice. Everything it is told is recorded as `language` events:
  *   starting, started, start failed, stop, kill   the client's life, with the number of the start
  *   view                                           each target's sources and what its arguments say
- *   notice                                         a buildTarget/didChange
+ *   notice                                         a buildTarget/didChange, with its time
+ *   sent                                           a notification VSXcode's client sends the server, with its time
+ *   prepare asked, prepare answered                a buildTarget/prepare of the stand-in's own
+ *
+ * It initializes the client's active-document feature, as a server that offers `window/didChangeActiveDocument` does.
  *
  * Options: `startDelayMs` holds every start back, `failStart` makes the start of that number reject,
  * `processOutlivesStop` keeps the server process alive after a stop until it is killed, and `watch` names a path
- * whose existence each kill records.
+ * whose existence each kill records. It asks to prepare every target at the start of number `prepareAtStart`, after
+ * every notice with `prepareOnNotice`, and with `prepareOnNameFromNotice: n` whenever the active document is named to
+ * it once n notices have come since its start. A name that reaches it before the notice it belongs to therefore
+ * prepares nothing, as with SourceKit-LSP, to which the two come over different connections.
  */
 const fs = require('fs');
 const path = require('path');
@@ -23,6 +30,7 @@ module.exports = function standIn({ record, options, repo, root }) {
     const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
     let starts = 0;
     let processIds = 70000;
+    let notices = 0;
 
     /** A source as the checks name it: relative to the workspace, or `generated:<name>` for one outside it. */
     const named = (uri) => {
@@ -52,21 +60,45 @@ module.exports = function standIn({ record, options, repo, root }) {
             this.serverOptions = serverOptions;
             this.clientOptions = clientOptions;
             this.running = false;
+            this.features = [];
             // The library registers its features from this constructor, through the method a subclass overrides.
             for (const method of ['textDocument/hover', 'textDocument/formatting', 'textDocument/rangeFormatting', 'textDocument/onTypeFormatting']) {
                 this.registerFeature({ registrationType: { method } });
             }
         }
 
-        registerFeature() {}
+        // Kept: the feature that names the active document is initialized once the server runs.
+        registerFeature(feature) { if (this.features) { this.features.push(feature); } }
         createDefaultErrorHandler() { return { error: () => ({ action: 1 }), closed: () => ({ action: 1 }) }; }
         get protocol2CodeConverter() { return { asDocumentSelector: (selector) => selector }; }
+        get code2ProtocolConverter() { return { asTextDocumentIdentifier: (document) => ({ uri: pathToFileURL(document.uri.fsPath).href }) }; }
+
+        /** What VSXcode's client sends the server. */
+        sendNotification(method, params) {
+            const document = params && params.textDocument ? named(params.textDocument.uri) : null;
+            record('language', { what: 'sent', method, document, at: Date.now() });
+            if (method === 'window/didChangeActiveDocument' && options.prepareOnNameFromNotice && notices >= options.prepareOnNameFromNotice) {
+                this.prepare();
+            }
+            return Promise.resolve();
+        }
+
+        /** Asks the build server to prepare every target, as SourceKit-LSP does before it type-checks. */
+        prepare() {
+            const asked = Date.now();
+            record('language', { what: 'prepare asked' });
+            this.connection.sendRequest('workspace/buildTargets', {})
+                .then(({ targets }) => this.connection.sendRequest('buildTarget/prepare', { targets: targets.map((target) => target.id) }))
+                .then(() => record('language', { what: 'prepare answered', ms: Date.now() - asked }),
+                    (error) => record('language', { what: 'prepare failed', error: String(error) }));
+        }
         onDidChangeState() { return { dispose() {} }; }
         isRunning() { return this.running; }
         get serverProcess() { return this.process; }
 
         async start() {
             const number = (starts += 1);
+            notices = 0;
             record('language', { what: 'starting', number });
             if (options.startDelayMs) { await sleep(options.startDelayMs); }
             if (options.failStart === number) {
@@ -78,8 +110,10 @@ module.exports = function standIn({ record, options, repo, root }) {
             this.pipe = spawn(connectionFile.argv[0], connectionFile.argv.slice(1), { stdio: ['pipe', 'pipe', 'ignore'] });
             this.connection = rpc.createMessageConnection(new rpc.StreamMessageReader(this.pipe.stdout), new rpc.StreamMessageWriter(this.pipe.stdin));
             this.connection.onNotification('buildTarget/didChange', () => {
-                record('language', { what: 'notice' });
+                notices += 1;
+                record('language', { what: 'notice', at: Date.now() });
                 this.view().catch((error) => record('language', { what: 'view failed', error: String(error) }));
+                if (options.prepareOnNotice) { this.prepare(); }
             });
             this.connection.listen();
             await this.connection.sendRequest('build/initialize', {
@@ -89,6 +123,13 @@ module.exports = function standIn({ record, options, repo, root }) {
             await this.view();
             this.process = serverProcess();
             this.running = true;
+            // As the library does once the server has answered `initialize`: the server takes the active document.
+            for (const feature of this.features) {
+                if (typeof feature.resend === 'function') {
+                    feature.initialize({ experimental: { 'window/didChangeActiveDocument': { version: 1 } } });
+                }
+            }
+            if (options.prepareAtStart === number) { this.prepare(); }
             record('language', { what: 'started', number });
         }
 

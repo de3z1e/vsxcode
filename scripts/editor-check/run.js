@@ -6,28 +6,43 @@
  * profile path has to be short, since VS Code binds a socket in it), the Swift extension and LLDB DAP copied in from
  * the user's extensions folder, and two development extensions, VSXcode from this repository and a small helper
  * (scripts/editor-check/helper) that runs a list of steps and writes what it saw. The user's own profile and
- * extensions are never touched. The workspace is a temp copy of the one-target fixture
- * (scripts/fixtures/build-server/) with an Objective-C file and a file using a macro added, in a folder whose name
- * holds glob characters.
+ * extensions are never touched. The workspace is a temp copy of the check's own project
+ * (scripts/fixtures/background-build/), in a folder whose name holds glob characters: a main target whose one file
+ * imports the second target and a local package, and a probe target with the files of the one-target fixture
+ * (scripts/fixtures/build-server/), an Objective-C file and a file using a macro, whose deliberate errors no scheme
+ * the check builds compiles. The second target's build waits in a script phase while a marker file outside the
+ * workspace exists, so the check decides when a build ends.
  *
- * With VSXCODE_IN_MEMORY=1 it checks the in-memory mode, in four windows on one profile:
- *  - A first open, with the client library's message trace on (every message VSXcode's SourceKit-LSP client sends
- *    and receives, in the file VS Code keeps for the client's output channel). The probe file gets the simulator
- *    branch's error and one hover result; go-to-definition on an SDK type opens a generated interface under
- *    VSXcode's own URI scheme; an Objective-C file gets hover; nothing about a file outside the folder is sent to
- *    the server; Expand Macro makes the server name its expansions, which open with their text; a file using a
- *    Core Data entity is type-checked against the class momc generates; a compilation condition added in the
- *    project file moves an error to the other branch of an `#if`, and a file created in the synchronized folder
- *    is served, with the same server process; a killed server comes back and answers again; a project-file change
- *    and a device pick refresh the build graph and write nothing; the workspace folder gets no Package.swift, .build
- *    or settings file; closing the window ends SourceKit-LSP and removes the build server's folder; the index is
- *    kept under ~/Library/Developer/VSCode/Index.
- *  - A reopen, where the selection is already stored and the server starts beside the workspace setup.
+ * With VSXCODE_IN_MEMORY=1 it checks the in-memory mode, in five windows on one profile:
+ *  - A first open with nothing built, with the client library's message trace on (every message VSXcode's
+ *    SourceKit-LSP client sends and receives, in the file VS Code keeps for the client's output channel). The first
+ *    background build starts and waits, and the importing file has no diagnostics meanwhile; VSXcode's Build command
+ *    stops that build before its own starts and ends with exit code 0, after which the importing file is clean with
+ *    no edit and nothing more is built. The probe file gets the simulator branch's error and one hover result;
+ *    go-to-definition on an SDK type opens a generated interface under VSXcode's own URI scheme; an Objective-C file
+ *    gets hover; nothing about a file outside the folder is sent to the server; Expand Macro makes the server name
+ *    its expansions, which open with their text; a file using a Core Data entity is type-checked against the class
+ *    momc generates; a compilation condition added in the project file moves an error to the other branch of an
+ *    `#if` while the build that change brought is still waiting, and a file created in the synchronized folder is
+ *    served, with the same server process; a killed server comes back and answers again; a function added to the
+ *    second target and used in the importing file resolves once a background build has ended; the workspace folder
+ *    gets no Package.swift, .build or settings file; closing the window while a background build waits leaves no
+ *    xcodebuild, ends SourceKit-LSP and removes the build server's folder; the index is kept under
+ *    ~/Library/Developer/VSCode/Index.
+ *  - A reopen, where the selection is already stored and the server starts beside the workspace setup: no request
+ *    waits for a build, one build brings the output up to date, and open files are asked to look again after it.
+ *  - A window for what would write in package mode: a project-file change and a device pick refresh the build graph
+ *    and write nothing. It comes after the two above so that a pick of another kind of destination can't change
+ *    what they build.
  *  - Two windows with an `xcrun` of the check's own first on the PATH, which changes only the lookup of
  *    sourcekit-lsp: none to find, then one that exits at once. Each opens the folder with nothing generated in it;
  *    VSXcode must say why and go back to the generated package.
  * Without the variable it checks that a window gets what the released extension gives, the generated Package.swift
  * and the swift.buildArguments block, and loads none of the in-memory mode's code.
+ *
+ * The in-memory windows build for real into ~/Library/Developer/VSCode/DerivedData/VSXcodeCheckMain, the folder of
+ * the fixture's scheme. The check refuses to run in that mode when a folder named VSXcodeCheck… is already there,
+ * and removes the ones its run made.
  *
  * Usage: npm run test:editor                         package mode
  *        VSXCODE_IN_MEMORY=1 npm run test:editor     in-memory mode
@@ -43,7 +58,24 @@ const path = require('path');
 const { execFileSync, spawnSync } = require('child_process');
 
 const REPO = path.resolve(__dirname, '..', '..');
+/** The check's own project, and the one-target fixture whose files its probe target holds. */
+const PROJECT_FIXTURE = path.join(REPO, 'scripts', 'fixtures', 'background-build');
 const FIXTURE = path.join(REPO, 'scripts', 'fixtures', 'build-server');
+const BUNDLE = 'VSXcodeCheck.xcodeproj/';
+const PROJECT = `${BUNDLE}project.xcproj`;
+/** Every scheme of the project is named so: what the in-memory windows build goes into folders of these names. */
+const SCHEME_PREFIX = 'VSXcodeCheck';
+const SCHEME = 'VSXcodeCheckMain';
+/** The probe target's settings are found by this line of theirs. */
+const PROBE_SETTING = '"PRODUCT_BUNDLE_IDENTIFIER": "com.example.check.probe",';
+/** The file that imports the second target and the package, and the second target's file. */
+const USES = 'Main/UsesKit.swift';
+const KIT = 'Kit/Kit.swift';
+/** VSXcode's log lines about its background builds. */
+const STARTED = 'background build started';
+const ENDED = 'background build ended';
+const STOPPED = 'background build stopped';
+const LOOKED = 'open files asked to look at the build output again';
 const HELPER = path.join(__dirname, 'helper');
 const IN_MEMORY = process.env.VSXCODE_IN_MEMORY === '1';
 const REQUIRED_EXTENSIONS = ['swiftlang.swift-vscode', 'llvm-vs-code-extensions.lldb-dap'];
@@ -81,8 +113,9 @@ const EXTRA_FILES = {
 `,
     'One/UsesStore.swift': 'import CoreData\n\nfunc describe(_ item: Item) -> Int {\n    let wrong: Int = item.title\n    return wrong\n}\n'
 };
-/** What the steps of the first window write themselves. */
+/** What the steps of the first window write themselves, and what xcodebuild keeps in a local package's folder. */
 const WRITTEN_BY_STEPS = ['One/Later.swift'];
+const XCODES_OWN = ['VSXcodeCheckPackage/.swiftpm/'];
 const OUTSIDE_FILE = 'struct OutsideTheWorkspace {\n    let value = 1\n}\n';
 /** Stands in for xcrun in the fallback windows: only the lookup of sourcekit-lsp is changed. */
 const XCRUN_SHIM = `#!/bin/sh
@@ -249,11 +282,22 @@ function prepare(installed) {
         ...entry, location: { ...entry.location, path: path.join(setup.extensions, entry.relativeLocation) }
     }))));
 
-    // The workspace: the one-target fixture and the extra files.
-    const projectFile = path.join(setup.workspace, 'One.xcodeproj', 'project.xcproj');
+    // The workspace: the check's project, whose waiting script looks for the marker beside the workspace, the files
+    // of the one-target fixture for its probe target, and the extra files.
+    setup.marker = path.join(root, 'wait');
+    const projectFile = path.join(setup.workspace, PROJECT);
     fs.mkdirSync(path.dirname(projectFile), { recursive: true });
-    fs.writeFileSync(projectFile, fs.readFileSync(path.join(FIXTURE, 'One.xcproj.txt'), 'utf8'));
-    const sources = { ...JSON.parse(fs.readFileSync(path.join(FIXTURE, 'sources.json'), 'utf8')).files, ...EXTRA_FILES };
+    const project = fs.readFileSync(path.join(PROJECT_FIXTURE, 'VSXcodeCheck.xcproj.txt'), 'utf8');
+    if (project.split('__WAIT_MARKER__').length !== 2 || project.split(PROBE_SETTING).length !== 2) {
+        throw new Error('the project fixture does not hold its marker placeholder and the probe target\'s setting once each');
+    }
+    fs.writeFileSync(projectFile, project.replace('__WAIT_MARKER__', () => setup.marker));
+    const sources = {
+        ...JSON.parse(fs.readFileSync(path.join(FIXTURE, 'sources.json'), 'utf8')).files,
+        ...JSON.parse(fs.readFileSync(path.join(PROJECT_FIXTURE, 'sources.json'), 'utf8')).files,
+        ...EXTRA_FILES
+    };
+    setup.sources = sources;
     for (const [relative, text] of Object.entries(sources)) {
         fs.mkdirSync(path.dirname(path.join(setup.workspace, relative)), { recursive: true });
         fs.writeFileSync(path.join(setup.workspace, relative), text);
@@ -268,7 +312,14 @@ function prepare(installed) {
 
     // Where the compiled extension keeps the workspace's index and its generated Core Data classes; removed at the end,
     // so they have to be where expected.
-    setup.indexRoot = require(path.join(REPO, 'out', 'utils', 'destination.js')).indexPathForWorkspace(setup.workspace);
+    const destination = require(path.join(REPO, 'out', 'utils', 'destination.js'));
+    setup.indexRoot = destination.indexPathForWorkspace(setup.workspace);
+    // Where the in-memory windows build: the folder of the fixture's scheme, among the user's own build folders.
+    setup.derivedDataBase = destination.derivedDataBasePath();
+    setup.derivedData = destination.derivedDataPathForScheme(SCHEME);
+    if (path.dirname(setup.derivedData) !== setup.derivedDataBase || path.basename(setup.derivedData) !== SCHEME) {
+        throw new Error(`unexpected build folder ${setup.derivedData}`);
+    }
     setup.codegenRoot = require(path.join(REPO, 'out', 'utils', 'coreDataCodegen.js')).derivedSourcesPathForWorkspace(setup.workspace);
     const developerFolder = path.join(os.homedir(), 'Library', 'Developer', 'VSCode');
     if (path.dirname(setup.indexRoot) !== path.join(developerFolder, 'Index') || path.dirname(setup.codegenRoot) !== path.join(developerFolder, 'DerivedSources')) {
@@ -333,20 +384,50 @@ const servedProcess = (log) => Number(/sourcekit-lsp \(process (\d+)\) serves/.e
 const hasPackage = (setup) => fs.existsSync(path.join(setup.workspace, 'Package.swift'))
     && fs.readFileSync(path.join(setup.workspace, 'Package.swift'), 'utf8').includes('// Managed by VSXcode');
 
+/** The xcodebuild processes for the fixture's build folder. */
+function buildsRunning(setup) {
+    const folder = setup.derivedData.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return spawnSync('pgrep', ['-f', `xcodebuild.*${folder}`], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean).length;
+}
+
 async function checkInMemory(setup) {
     const probe = path.join(setup.workspace, 'One', 'Probe.swift');
     const simulatorLine = lineOf(probe, 'onlyOnSimulator');
     const flip = path.join(setup.workspace, 'One', 'Flip.swift');
     const storeLine = lineOf(path.join(setup.workspace, 'One', 'UsesStore.swift'), 'item.title');
     const inMemory = { VSXCODE_IN_MEMORY: '1' };
+    const written = (files) => files.filter((file) => !setup.filesBefore.includes(file) && !WRITTEN_BY_STEPS.includes(file)
+        && !file.startsWith(BUNDLE) && !XCODES_OWN.some((own) => file.startsWith(own)));
 
-    // ── A first open ──
+    // ── A first open, with nothing built: the first build waits in the script phase ──
+    fs.writeFileSync(setup.marker, '');
     let foldersBefore = buildServerFolders();
     const first = await openWindow(setup, 'a first open, in-memory mode', {
         environment: inMemory,
         trace: true,
         steps: [
             { do: 'process', name: 'process' },
+            // The background builds: the importing file, the first build held, VSXcode's own Build beside it.
+            { do: 'open', file: USES },
+            { do: 'waitForLog', name: 'firstBuild', pattern: `${STARTED}: nothing is built yet`, timeoutMs: 120000 },
+            // The Core Data classes the start left for a refresh change the graph: after it, nothing changes while the
+            // user's Build runs, so that build does all a background build would.
+            { do: 'waitForLog', name: 'models', pattern: '\\[models\\]: build graph refreshed', timeoutMs: 60000 },
+            { do: 'wait', ms: 1000 },
+            { do: 'diagnostics', name: 'held', file: USES, lines: [], timeoutMs: 2000 },
+            {
+                do: 'command', name: 'build', command: 'vsxcode.sidebar.build', meanwhile: [
+                    { do: 'waitForLog', name: 'stoppedForBuild', pattern: `${STOPPED} after [\\d.]+ s: your build or run starts`, timeoutMs: 60000 },
+                    // The request that waited is answered once the build is gone, with nothing built yet.
+                    { do: 'diagnostics', name: 'missing', file: USES, lines: [0], timeoutMs: 60000 },
+                    // The user's build waits in the same script phase until here.
+                    { do: 'remove', file: setup.marker }
+                ]
+            },
+            { do: 'diagnostics', name: 'clean', file: USES, lines: [], timeoutMs: 60000 },
+            { do: 'wait', ms: 3000 },
+            { do: 'logCount', name: 'afterBuild', patterns: { started: STARTED, looked: LOOKED } },
+            // The probe target's files.
             { do: 'open', file: 'One/Probe.swift' },
             { do: 'diagnostics', name: 'diagnostics', file: 'One/Probe.swift', lines: [simulatorLine], timeoutMs: 120000 },
             { do: 'hover', name: 'hover', file: 'One/Probe.swift', find: 'OtherThing', offset: 2 },
@@ -362,11 +443,17 @@ async function checkInMemory(setup) {
             { do: 'open', file: 'One/UsesStore.swift' },
             { do: 'diagnostics', name: 'store', file: 'One/UsesStore.swift', lines: [storeLine], timeoutMs: 60000 },
             // The refresh: a build setting changed in the project file, then a file created in the synchronized folder.
+            // The marker is back, so the build the change brings waits: the new diagnostics must not wait for it.
             { do: 'open', file: 'One/Flip.swift' },
             { do: 'diagnostics', name: 'plain', file: 'One/Flip.swift', lines: [lineOf(flip, 'plain branch')], timeoutMs: 60000 },
             { do: 'servers', name: 'serversBefore' },
-            { do: 'replace', file: 'One.xcodeproj/project.xcproj', find: '"SWIFT_VERSION": "5.0",', with: '"SWIFT_ACTIVE_COMPILATION_CONDITIONS": "FLIPPED",\n        "SWIFT_VERSION": "5.0",' },
-            { do: 'diagnostics', name: 'flipped', file: 'One/Flip.swift', lines: [lineOf(flip, 'flipped branch')], timeoutMs: 60000 },
+            // No build may be under way when the marker comes back: the one the change brings is to be the one that waits.
+            { do: 'buildsSettled', name: 'settledBeforeFlip' },
+            { do: 'write', file: setup.marker, text: '' },
+            { do: 'replace', file: PROJECT, find: PROBE_SETTING, with: `${PROBE_SETTING}\n        "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "FLIPPED",` },
+            { do: 'diagnostics', name: 'flipped', file: 'One/Flip.swift', lines: [lineOf(flip, 'flipped branch')], timeoutMs: 20000 },
+            { do: 'logCount', name: 'whileFlipped', patterns: { started: STARTED, over: `${ENDED}|${STOPPED}` } },
+            { do: 'remove', file: setup.marker },
             { do: 'write', file: 'One/Later.swift', text: 'struct LaterThing {\n    let other: OtherThing? = nil\n}\n' },
             { do: 'open', file: 'One/Later.swift' },
             { do: 'hover', name: 'later', file: 'One/Later.swift', find: 'OtherThing', offset: 2, atLeast: 1, timeoutMs: 30000 },
@@ -375,15 +462,32 @@ async function checkInMemory(setup) {
             // A crash: the client library starts the server again, and it has to find the build server again.
             { do: 'crashServer', name: 'crash' },
             { do: 'hover', name: 'hoverAgain', file: 'One/Probe.swift', find: 'OtherThing', offset: 2, atLeast: 1, timeoutMs: 30000 },
-            // What would regenerate Package.swift or write the settings block in package mode: a project-file change, a device pick.
-            { do: 'append', file: 'One.xcodeproj/project.xcproj', text: '\n' },
-            { do: 'wait', ms: 5000 },
-            { do: 'pickDevice', name: 'pick', waitMs: 12000 },
-            { do: 'wait', ms: 3000 },
+            // A background build of its own: a function added to the second target and used in the importing file.
+            // Written once the builds have settled: a file written within a second after a build's end would count
+            // as written while that build ran, and one that started before the two writes would compile between them.
+            { do: 'buildsSettled', name: 'settledBeforeAdded' },
+            { do: 'logCount', name: 'beforeAdded', patterns: { built: `${ENDED}: exit 0` } },
+            { do: 'write', file: KIT, text: `${setup.sources[KIT]}\npublic func addedLater() -> Int {\n    1\n}\n` },
+            { do: 'write', file: USES, text: `${setup.sources[USES]}\nfunc usesAddedLater() -> Int {\n    addedLater()\n}\n` },
+            { do: 'open', file: USES },
+            { do: 'hover', name: 'added', file: USES, find: 'addedLater()', offset: 2, atLeast: 1, timeoutMs: 90000 },
+            { do: 'diagnostics', name: 'addedClean', file: USES, lines: [], timeoutMs: 60000 },
+            { do: 'logCount', name: 'afterAdded', patterns: { built: `${ENDED}: exit 0` } },
             { do: 'files', name: 'files' },
-            { do: 'loaded', name: 'loaded', modules: IN_MEMORY_MODULES }
+            { do: 'loaded', name: 'loaded', modules: IN_MEMORY_MODULES },
+            // The window closes while a background build waits: the marker is back, a file of the second target is
+            // saved, and the importing file comes to the front.
+            { do: 'buildsSettled', name: 'settledBeforeClose' },
+            { do: 'logCount', name: 'beforeClose', patterns: { started: STARTED } },
+            { do: 'write', file: setup.marker, text: '' },
+            { do: 'append', file: KIT, text: '\n// saved before the window closes\n' },
+            { do: 'open', file: 'One/Probe.swift' },
+            { do: 'open', file: USES },
+            { do: 'waitForLog', name: 'waitingAtClose', pattern: STARTED, above: { name: 'beforeClose', key: 'started' }, timeoutMs: 60000 }
         ]
     });
+    const buildsAfterClose = buildsRunning(setup);
+    fs.rmSync(setup.marker, { force: true });
     const { result, log, trace } = first;
     const sent = trace.filter((entry) => entry.kind === 'Sending request' || entry.kind === 'Sending notification');
     const initialize = sent.find((entry) => entry.method === 'initialize')?.body;
@@ -391,10 +495,26 @@ async function checkInMemory(setup) {
     report(result('process').inMemory === '1', 'the variable reaches the extension host');
     report((result('loaded').loaded || []).length === IN_MEMORY_MODULES.length, "and the host loads the mode's own modules",
         `${(result('loaded').loaded || []).length} of ${IN_MEMORY_MODULES.length}`);
+
+    const messages = (name) => (result(name).found || []).map((entry) => `line ${entry.line + 1} ${entry.message}`).join(' | ') || 'no diagnostics';
+    report(result('firstBuild').found === true && result('held').matched === true,
+        'with nothing built the first background build starts, and the importing file has no diagnostics while it runs', messages('held'));
+    const buildTasks = result('build').tasks || [];
+    report(result('stoppedForBuild').found === true, "VSXcode's Build command stops the background build before its own starts");
+    report(result('missing').matched === true && /No such module/.test(messages('missing')),
+        'the importing file then shows that nothing is built yet', messages('missing'));
+    report(buildTasks.length === 1 && buildTasks[0].name === 'Build' && buildTasks[0].exitCode === 0,
+        'and the Build task ends with exit code 0, in the build folder the stopped build left',
+        buildTasks.map((task) => `${task.name}: exit ${task.exitCode}`).join(', ') || 'no task ended');
+    report(result('clean').matched === true, 'after it the importing file is clean, with no edit', messages('clean'));
+    const afterBuild = result('afterBuild').counts || {};
+    report(afterBuild.started === 1 && afterBuild.looked >= 1, "no background build follows: the user's Build did what one would do",
+        `${afterBuild.started} background build(s) started, open files asked to look ${afterBuild.looked} time(s)`);
+
     const diagnostics = result('diagnostics');
     report(diagnostics.matched === true && (diagnostics.found || []).every((entry) => entry.source === 'SourceKit'),
         "the probe file shows the simulator branch's error and no other",
-        `${(diagnostics.found || []).map((entry) => `line ${entry.line + 1} [${entry.source}] ${entry.message}`).join(' | ') || 'no diagnostics'}; ${seconds(diagnostics.at)} after the extensions started`);
+        `${(diagnostics.found || []).map((entry) => `line ${entry.line + 1} [${entry.source}] ${entry.message}`).join(' | ') || 'no diagnostics'}`);
     report(result('hover').count === 1 && /struct OtherThing/.test(result('hover').text || ''),
         'hover on a type from the other file gives exactly one result', `${result('hover').count} result(s): ${result('hover').text || ''}`.slice(0, 120));
     const definition = result('definition');
@@ -439,6 +559,10 @@ async function checkInMemory(setup) {
     report(result('plain').matched === true && result('flipped').matched === true,
         'a compilation condition added in the project file moves the error to the other branch',
         `${(result('plain').found || []).map((entry) => `line ${entry.line + 1}`).join(', ')} then ${(result('flipped').found || []).map((entry) => `line ${entry.line + 1}`).join(', ')}`);
+    const whileFlipped = result('whileFlipped').counts || {};
+    report(result('settledBeforeFlip').settled === true && result('flipped').matched === true && whileFlipped.started - whileFlipped.over === 1,
+        'and does so while the build that change brought is still waiting: a changed model is not held for a build',
+        `${whileFlipped.started} background build(s) started, ${whileFlipped.over} over; the error moved ${seconds((result('flipped').at || 0) - (result('serversBefore').at || 0))} after the change`);
     report(result('later').count === 1, 'a Swift file created in the synchronized folder gets hover on a type from another file',
         `${result('later').count} result(s)`);
     const before = result('serversBefore').servers || [];
@@ -455,18 +579,24 @@ async function checkInMemory(setup) {
     report(result('hoverAgain').count === 1, 'and hover gives exactly one result again', `${result('hoverAgain').count} result(s)`);
     report(new RegExp(`sourcekit-lsp is running again \\(process ${revived}\\)`).test(log), "VSXcode's log names the new process");
 
-    report(result('pick').settled === 'resolved', 'a device is picked through the device picker', result('pick').settled);
-    report(/\[file-watcher\]: build graph refreshed, 1 target\(s\), unchanged/.test(log), 'a project-file change that changes nothing refreshes the graph and tells the server nothing');
-    report(/\[selection\]: build graph refreshed/.test(log), 'the device pick refreshes the graph');
-    const files = result('files').files || [];
-    const written = files.filter((file) => !setup.filesBefore.includes(file) && !WRITTEN_BY_STEPS.includes(file) && !file.startsWith('One.xcodeproj/'));
-    report(files.length > 0 && written.length === 0, 'the workspace folder gets no Package.swift, .build or settings file', written.join(', '));
+    const builtBefore = (result('beforeAdded').counts || {}).built;
+    const builtAfter = (result('afterAdded').counts || {}).built;
+    report(result('added').count >= 1 && /addedLater/.test(result('added').text || '') && builtAfter > builtBefore && (result('build').tasks || []).length === 1,
+        'a function added to the second target resolves in the importing file once a background build has ended, with no build of the user\'s',
+        `${builtAfter - builtBefore} background build(s) ended with exit 0; hover: ${(result('added').text || '').slice(0, 60)}`);
+    report(result('addedClean').matched === true, 'and the importing file is clean', messages('addedClean'));
 
+    const files = result('files').files || [];
+    report(files.length > 0 && written(files).length === 0, 'the workspace folder gets no Package.swift, .build or settings file', written(files).join(', '));
+
+    report(result('waitingAtClose').found === true && buildsAfterClose === 0,
+        'closing the window while a background build waits leaves no xcodebuild for the build folder',
+        result('waitingAtClose').found === true ? `${buildsAfterClose} process(es)` : 'no build was waiting');
     await reportClosed(revived ?? firstProcess, foldersBefore);
     report(fs.existsSync(path.join(setup.indexRoot, 'workspace.json')) && fs.readdirSync(setup.indexRoot).length > 1,
         'the index is kept outside the workspace, under ~/Library/Developer/VSCode/Index', path.basename(setup.indexRoot));
 
-    // ── A reopen: the selection is stored, so the server starts beside the workspace setup ──
+    // ── A reopen: the selection is stored, so the server starts beside the workspace setup; build output exists ──
     foldersBefore = buildServerFolders();
     const reopened = await openWindow(setup, 'the same folder opened again', {
         environment: inMemory,
@@ -476,6 +606,11 @@ async function checkInMemory(setup) {
             { do: 'hover', name: 'hover', file: 'One/Probe.swift', find: 'OtherThing', offset: 2 },
             { do: 'open', file: 'One/UsesStore.swift' },
             { do: 'diagnostics', name: 'store', file: 'One/UsesStore.swift', lines: [storeLine], timeoutMs: 60000 },
+            { do: 'waitForLog', name: 'built', pattern: ENDED, timeoutMs: 120000 },
+            { do: 'waitForLog', name: 'looked', pattern: LOOKED, timeoutMs: 30000 },
+            { do: 'open', file: USES },
+            { do: 'diagnostics', name: 'uses', file: USES, lines: [], timeoutMs: 60000 },
+            { do: 'wait', ms: 2000 },
             { do: 'files', name: 'files' }
         ]
     });
@@ -484,16 +619,41 @@ async function checkInMemory(setup) {
         `${seconds(again.at || 0)} after the extensions started`);
     report(reopened.result('hover').count === 1, 'and hover gives exactly one result', `${reopened.result('hover').count} result(s)`);
     report(reopened.result('store').matched === true, 'the Core Data classes are there again');
+    report(new RegExp(`${STARTED}: the build output is older than the workspace`).test(reopened.log) && !new RegExp(`${STARTED}: nothing is built yet`).test(reopened.log),
+        'with build output from the window before, no request waits for a build: one is owed and runs beside the editor');
+    report(reopened.result('built').found === true && reopened.result('looked').found === true && reopened.log.indexOf(LOOKED) > reopened.log.indexOf(ENDED),
+        'and open files are asked to look again when it has ended');
+    report(reopened.result('uses').matched === true, 'the importing file is clean');
     report((reopened.result('files').files || []).every((file) => !GENERATED.some((name) => file === name || file.startsWith(`${name}/`))),
         'still nothing generated in the workspace folder');
     await reportClosed(servedProcess(reopened.log), foldersBefore);
+
+    // ── What would regenerate Package.swift or write the settings block in package mode: a project-file change, a device pick ──
+    foldersBefore = buildServerFolders();
+    const picking = await openWindow(setup, 'a project-file change and a device pick', {
+        environment: inMemory,
+        steps: [
+            { do: 'open', file: 'One/Probe.swift' },
+            { do: 'diagnostics', name: 'diagnostics', file: 'One/Probe.swift', lines: [simulatorLine], timeoutMs: 120000 },
+            { do: 'append', file: PROJECT, text: '\n' },
+            { do: 'wait', ms: 5000 },
+            { do: 'pickDevice', name: 'pick', waitMs: 12000 },
+            { do: 'wait', ms: 3000 },
+            { do: 'files', name: 'files' }
+        ]
+    });
+    report(picking.result('pick').settled === 'resolved', 'a device is picked through the device picker', picking.result('pick').settled);
+    report(/\[file-watcher\]: build graph refreshed, 3 target\(s\), unchanged/.test(picking.log), 'a project-file change that changes nothing refreshes the graph and tells the server nothing');
+    report(/\[selection\]: build graph refreshed/.test(picking.log), 'the device pick refreshes the graph');
+    const pickedFiles = picking.result('files').files || [];
+    report(pickedFiles.length > 0 && written(pickedFiles).length === 0, 'and neither writes a file in the workspace folder', written(pickedFiles).join(', '));
+    await reportClosed(servedProcess(picking.log), foldersBefore);
 
     // ── The fallbacks: no SourceKit-LSP to find, then one that exits at once ──
     const fallback = async (label, server, expected, reason) => {
         // Each fallback has to generate on its own: whatever an earlier window generated goes first.
         for (const name of GENERATED) { fs.rmSync(path.join(setup.workspace, name), { recursive: true, force: true }); }
-        const leftovers = filesUnder(setup.workspace)
-            .filter((file) => !setup.filesBefore.includes(file) && !WRITTEN_BY_STEPS.includes(file) && !file.startsWith('One.xcodeproj/'));
+        const leftovers = written(filesUnder(setup.workspace));
         const before = buildServerFolders();
         const window = await openWindow(setup, label, {
             environment: { ...inMemory, PATH: `${setup.shim}:${process.env.PATH}`, VSXCODE_EDITOR_CHECK_SERVER: server },
@@ -539,14 +699,35 @@ async function checkPackage(setup) {
     report(!fs.existsSync(setup.indexRoot), 'and no index folder for the workspace');
 }
 
+/** The build folders under VSXcode's DerivedData that carry the fixture's scheme names. */
+function fixtureBuildFolders(setup) {
+    try {
+        return fs.readdirSync(setup.derivedDataBase).filter((name) => name.startsWith(SCHEME_PREFIX));
+    } catch {
+        return [];
+    }
+}
+
 async function main() {
     const setup = prepare(requirements());
+    if (IN_MEMORY && fixtureBuildFolders(setup).length > 0) {
+        fs.rmSync(setup.root, { recursive: true, force: true });
+        stop(`builds into ${setup.derivedDataBase} under its fixture's scheme names and deletes what it built: ${fixtureBuildFolders(setup).join(', ')} exist${fixtureBuildFolders(setup).length === 1 ? 's' : ''} there already. Remove or rename ${fixtureBuildFolders(setup).length === 1 ? 'it' : 'them'} first.`);
+    }
     try {
         await (IN_MEMORY ? checkInMemory(setup) : checkPackage(setup));
     } finally {
+        // The marker goes first: a waiting script of a stopped build ends with it.
+        fs.rmSync(setup.marker, { force: true });
         // The index and the generated classes of a temp workspace are of no use to anyone.
         fs.rmSync(setup.indexRoot, { recursive: true, force: true });
         fs.rmSync(setup.codegenRoot, { recursive: true, force: true });
+        if (IN_MEMORY) {
+            // Built by this run: none of the name was there at its start.
+            for (const name of fixtureBuildFolders(setup)) {
+                fs.rmSync(path.join(setup.derivedDataBase, name), { recursive: true, force: true });
+            }
+        }
     }
     if (failures > 0) {
         console.log(`        work folder kept in ${setup.root}`);

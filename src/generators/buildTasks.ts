@@ -49,6 +49,21 @@ export function buildForTestingCommandLine(config: BuildTaskConfig): string {
     ].join(' ');
 }
 
+/**
+ * The build VSXcode runs in the background so the editor finds other targets' modules: for a simulator, the Build
+ * button's own command line, so the user's next Build finds the work done and redoes nothing. Nothing for My Mac or a
+ * physical device: there the user's command carries -allowProvisioningUpdates, which a build nobody asked for must
+ * not pass, and signing can need the developer's certificate.
+ */
+export function backgroundBuildCommandLine(config: BuildTaskConfig, testTarget: boolean): { commandLine: string; action: 'build' | 'build-for-testing' } | undefined {
+    if (getDestinationType(config) !== 'simulator') {
+        return undefined;
+    }
+    return testTarget
+        ? { commandLine: buildForTestingCommandLine(config), action: 'build-for-testing' }
+        : { commandLine: buildCommandLine(config), action: 'build' };
+}
+
 // Resolve CFBundleIdentifier from the just-built Info.plist at runtime;
 // pbxproj edits to PRODUCT_BUNDLE_IDENTIFIER take effect on the next build,
 // so reading the cached config value would terminate/install/launch the

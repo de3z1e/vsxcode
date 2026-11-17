@@ -14,14 +14,17 @@ import type {
 import type { DestinationType } from '../types/interfaces';
 import { buildGraph } from '../buildServer/buildGraph';
 import type { BuildGraphTarget } from '../buildServer/buildGraph';
+import { createPrepare } from '../buildServer/prepare';
+import type { BackgroundBuild } from '../buildServer/prepare';
 import { startBuildServer } from '../buildServer/server';
 import type { BuildServer, BuildServerModel } from '../buildServer/server';
 import {
     currentCoreDataSources, derivedSourcesPathForWorkspace, generateCoreDataClasses, pruneStaleDerivedSources, writeWorkspaceMarker
 } from '../utils/coreDataCodegen';
 import type { CoreDataTarget } from '../utils/coreDataCodegen';
-import { indexPathForWorkspace, productsRootForScheme } from '../utils/destination';
-import { compareVersions, detectSwiftToolsVersion } from '../utils/version';
+import { indexPathForWorkspace, productDirForDestination, productsRootForScheme } from '../utils/destination';
+import type { UserActivity } from '../utils/userActivity';
+import { compareVersions, detectSwiftToolsVersion, isXcodeFirstLaunchComplete } from '../utils/version';
 
 const execFile = promisify(execFileCallback);
 
@@ -41,6 +44,11 @@ const EXIT_WAIT_MS = 1000;
 /** Disk events become one refresh this long after the last one, and no later than the cap after the first. */
 const DISK_QUIET_MS = 300;
 const DISK_CAP_MS = 2000;
+/** When the active document is named to the server again after a change notice, unless a prepare request came meanwhile. */
+const LOOK_AGAIN_MS = [250, 1000];
+/** What a build's output for the editor doesn't depend on: changes there don't make it older. */
+const NOT_BUILD_INPUT_FOLDERS: ReadonlySet<string> = new Set(['.git', 'xcuserdata']);
+const NOT_BUILD_INPUT_FILES: ReadonlySet<string> = new Set(['.DS_Store']);
 
 export interface LanguageToolchain {
     sourcekitLSP: string;
@@ -54,6 +62,8 @@ export interface LanguageSelection {
     destination: DestinationType;
     /** The selected scheme, whose DerivedData the targets' imports are searched in. */
     schemeName: string;
+    /** The selected target: a test target makes the Build button, and so the background build, build for testing. */
+    targetName: string;
 }
 
 export interface LanguageSupportOptions {
@@ -65,6 +75,13 @@ export interface LanguageSupportOptions {
     toolchain: LanguageToolchain;
     /** The extension's version, reported to SourceKit-LSP by the build server. */
     extensionVersion: string;
+    /** What the user has under way in the scheme's build folder; the support listens to it while it runs. */
+    userActivity: UserActivity;
+    /**
+     * The build to run in the background for the stored selection, given whether the selected target is a test
+     * target: the Build button's own command line and its action. Nothing when none is to run.
+     */
+    backgroundBuild: (testTarget: boolean) => { commandLine: string; action: 'build' | 'build-for-testing' } | undefined;
     log: (message: string) => void;
 }
 
@@ -74,11 +91,15 @@ export interface LanguageSupport {
      * while one runs are folded into one more run. Never rejects: a failure is logged and the model stays.
      */
     refresh(reason: string): Promise<void>;
-    /** A path was created or deleted in the workspace: refreshes shortly when that can change a target's files. */
-    diskChanged(path: string): void;
     /**
-     * Lets a running refresh finish, stops SourceKit-LSP and removes the build server's folder; resolves once the
-     * server process is gone, within the time a closing window gives.
+     * A path was created, changed or deleted in the workspace. Each makes the build output older than the workspace,
+     * unless nothing built depends on the path. A created or deleted one also refreshes shortly when that can change
+     * a target's files; a changed one does nothing more.
+     */
+    diskChanged(path: string, kind: 'created' | 'changed' | 'deleted'): void;
+    /**
+     * Stops a background build, lets a running refresh finish, stops SourceKit-LSP and removes the build server's
+     * folder; resolves once the build's and the server's processes are gone, within the time a closing window gives.
      */
     stop(): Promise<void>;
 }
@@ -245,6 +266,19 @@ class ActiveDocument implements StaticFeature {
         this.last = undefined;
     }
 
+    /**
+     * Names the document in front to the server once more, which makes it prepare that document's target when it
+     * takes the target for out of date. Nothing when the server doesn't take the notification or no served document
+     * is in front.
+     */
+    resend(): void {
+        const document = vscode.window.activeTextEditor?.document;
+        if (this.subscription && document && this.serves(document)) {
+            this.last = undefined;
+            this.send(document);
+        }
+    }
+
     private send(document: vscode.TextDocument | undefined): void {
         const identifier = document && this.serves(document) ? this.client.code2ProtocolConverter.asTextDocumentIdentifier(document) : null;
         const uri = identifier?.uri ?? null;
@@ -405,17 +439,52 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
 
     const first = await computeModel(false);
     await writeWorkspaceMarker(indexRoot, root);
+    let model = first.model;
+    let stopped = false;
+
+    /** The Build button's build for the stored selection, where a simulator is selected. */
+    const backgroundBuild = (): BackgroundBuild | undefined => {
+        const selection = options.selection();
+        if (!selection) {
+            return undefined;
+        }
+        const testTarget = model.targets.find((target) => target.name === selection.targetName)?.isTest === true;
+        const command = options.backgroundBuild(testTarget);
+        return command && {
+            ...command,
+            productsFolder: path.join(productsRootForScheme(selection.schemeName), productDirForDestination(selection.destination))
+        };
+    };
+    // Set once the client runs: the notice needs the build server and the client, and both need the coordinator first.
+    let lookAgain: () => void = () => undefined;
+    const preparing = createPrepare({
+        build: backgroundBuild,
+        cwd: root,
+        // A debug session reads the object files and binaries a build rewrites.
+        busy: () => options.userActivity.active || vscode.debug.activeDebugSession !== undefined,
+        firstLaunchComplete: isXcodeFirstLaunchComplete,
+        lookAgain: () => lookAgain(),
+        log
+    });
 
     const server: BuildServer = await startBuildServer(first.model, {
         version: options.extensionVersion,
         indexStorePath: path.join(indexRoot, 'index-store'),
         indexDatabasePath: path.join(indexRoot, 'index-db'),
+        prepare: () => preparing.prepare(),
         logger: log
     });
 
     let client: LanguageClient | undefined;
     // The library's crash handling holds only while this is set: from the first start that succeeded until the stop.
     let serving = false;
+    // Before SourceKit-LSP starts and can ask to prepare: from here a build of the user's finds a background build to stop.
+    const stopListening = options.userActivity.listen({
+        starting: () => preparing.userStarting(),
+        ended: (kind, token, ranToItsEnd) => preparing.userEnded(kind, token, ranToItsEnd)
+    });
+    // Also fires when the session changes to none: the end of a debug session, whatever else VS Code reports about it.
+    const debugSessions = vscode.debug.onDidChangeActiveDebugSession(() => preparing.settle());
     try {
         // Loaded here, so a window in package mode never loads the library.
         const library = require('vscode-languageclient/node') as typeof import('vscode-languageclient/node');
@@ -492,7 +561,8 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         started.registerFeature(new ReferenceDocuments(started));
         started.registerFeature(new PeekDocuments(started));
         const served = started.protocol2CodeConverter.asDocumentSelector(documentSelector);
-        started.registerFeature(new ActiveDocument(started, (document) => vscode.languages.match(served, document) > 0, log));
+        const activeDocument = new ActiveDocument(started, (document) => vscode.languages.match(served, document) > 0, log);
+        started.registerFeature(activeDocument);
         await started.start();
         serving = true;
         log(`[language] sourcekit-lsp (process ${started.serverProcess?.pid ?? 'unknown'}) serves ${workspaceFolder.name} from VSXcode's build server: ${first.model.targets.length} target(s) for ${first.destination}, Swift ${toolchain.swiftVersion}; formatting left to VSXcode: ${leftOut.join(', ') || 'nothing to leave out'}`);
@@ -502,11 +572,35 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             }
         });
 
-        let model = first.model;
-        let stopped = false;
+        // After a build no request waited for: a notice with unchanged answers marks every target's preparation out of
+        // date but reopens no document; the active document named again makes the server prepare its target, and the
+        // open files of that target are reopened once the coordinator has answered.
+        const lookAgainTimers = new Set<ReturnType<typeof setTimeout>>();
+        lookAgain = (): void => {
+            if (stopped) {
+                return;
+            }
+            const seen = preparing.requests;
+            log('[language] open files asked to look at the build output again');
+            server.changed();
+            activeDocument.resend();
+            // The notice and the document's name travel on different connections, so the name can arrive first and
+            // prepare nothing: it is sent again unless a prepare request has come.
+            for (const delay of LOOK_AGAIN_MS) {
+                const timer = setTimeout(() => {
+                    lookAgainTimers.delete(timer);
+                    if (!stopped && preparing.requests === seen) {
+                        activeDocument.resend();
+                    }
+                }, delay);
+                lookAgainTimers.add(timer);
+            }
+        };
+
         let refreshing: Promise<void> | undefined;
         // The reason of the request that waits for the refresh under way; later ones replace it.
         let queued: string | undefined;
+        let builtBy = backgroundBuild()?.commandLine;
         const refreshOnce = async (reason: string): Promise<void> => {
             try {
                 const next = await computeModel(true);
@@ -514,7 +608,14 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                     return;
                 }
                 model = next.model;
-                log(`[language] ${reason}: build graph refreshed, ${model.targets.length} target(s), ${server.update(model) ? 'changed' : 'unchanged'}`);
+                const differed = server.update(model);
+                // A build of another model, or by another command (a changed selection), has other output.
+                const command = backgroundBuild()?.commandLine;
+                if (differed || command !== builtBy) {
+                    preparing.changed();
+                }
+                builtBy = command;
+                log(`[language] ${reason}: build graph refreshed, ${model.targets.length} target(s), ${differed ? 'changed' : 'unchanged'}`);
             } catch (error) {
                 log(`[language] ${reason}: the build graph was not refreshed: ${messageOf(error)}`);
             }
@@ -547,8 +648,17 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
 
         let diskTimer: ReturnType<typeof setTimeout> | undefined;
         let diskSince: number | undefined;
-        const diskChanged = (changed: string): void => {
+        const diskChanged = (changed: string, kind: 'created' | 'changed' | 'deleted'): void => {
             if (stopped) {
+                return;
+            }
+            const parts = path.relative(root, changed).split(path.sep);
+            if (!parts.some((part) => NOT_BUILD_INPUT_FOLDERS.has(part)) && !NOT_BUILD_INPUT_FILES.has(parts[parts.length - 1])) {
+                // Reported by the watcher, so possibly a build's own write, and late.
+                preparing.changed(true);
+            }
+            // A changed file changes no target's files: it only makes the build output older.
+            if (kind === 'changed') {
                 return;
             }
             // Only a synchronized folder's files follow the disk; every other file is in the graph through the project file.
@@ -596,6 +706,14 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                 if (diskTimer) {
                     clearTimeout(diskTimer);
                 }
+                for (const timer of lookAgainTimers) {
+                    clearTimeout(timer);
+                }
+                // First of all: a background build is stopped, and from here none starts. The caller may delete the
+                // build folder once this has resolved, which is after the build's process is gone. The listener stays
+                // until then, so a build of the user's that starts meanwhile still waits for that process.
+                debugSessions.dispose();
+                const built = preparing.dispose().then(stopListening);
                 // A refresh under way finishes first, momc included: nothing then writes while the caller deletes.
                 await refreshing;
                 // Taken now: the library drops its own handle in the stop.
@@ -605,16 +723,20 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                     started.isRunning()
                         ? started.stop(STOP_TIMEOUT_MS).then(undefined, (error) => log(`[language] stopping SourceKit-LSP: ${messageOf(error)}`))
                         : undefined,
-                    server.dispose()
+                    server.dispose(),
+                    built
                 ]);
                 // A stop that timed out mid-index leaves the process alive; the caller may delete its index next.
                 await exited(serverProcess);
             }
         };
     } catch (error) {
+        stopped = true;
+        debugSessions.dispose();
         // `serving` is unset, so the connection that closes with the process restarts nothing.
         client?.serverProcess?.kill();
-        await server.dispose();
+        // The listener goes last: a build of the user's that starts meanwhile still waits for a build being stopped.
+        await Promise.all([server.dispose(), preparing.dispose().then(stopListening)]);
         throw error;
     }
 }

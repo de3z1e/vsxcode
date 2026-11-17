@@ -1,0 +1,577 @@
+#!/usr/bin/env node
+/**
+ * Prepare check: when does VSXcode build in the background, and what does a prepare request of SourceKit-LSP wait
+ * for?
+ *
+ * In in-memory mode the build server's `buildTarget/prepare` asks the coordinator (src/buildServer/prepare.ts), which
+ * runs the Build button's own build without showing it. This runs the compiled coordinator with a build the check
+ * controls: a request waits for the build only while nothing is built yet; with output of an earlier build it is
+ * answered at once and open files are asked to look again when the owed build has ended; nothing is built while
+ * something of the user's is under way, and a build of the user's stops a running one first; a build that changes the
+ * workspace itself is not repeated without end, also when the editor reports its writes after it has ended. Then the
+ * pieces around it: the runner that stops a build as a task is
+ * stopped, the object that counts what the user has under way (src/utils/userActivity.ts), the task terminal that
+ * waits for a background build to go before it starts its process, and the background build's command line.
+ *
+ * Needs no Xcode.
+ *
+ * Usage: npm run test:prepare
+ */
+'use strict';
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const Module = require('module');
+const { spawnSync } = require('child_process');
+
+const REPO = path.resolve(__dirname, '..');
+const OUT = path.join(REPO, 'out');
+
+// The task terminal takes only its event emitter from vscode.
+class EventEmitter {
+    constructor() {
+        this.listeners = [];
+        this.event = (listener) => { this.listeners.push(listener); return { dispose() {} }; };
+    }
+    fire(value) { for (const listener of this.listeners) { listener(value); } }
+}
+const resolveFilename = Module._resolveFilename;
+Module._resolveFilename = function (request, ...rest) {
+    return request === 'vscode' ? 'vscode' : resolveFilename.call(this, request, ...rest);
+};
+require.cache.vscode = { id: 'vscode', filename: 'vscode', loaded: true, exports: new Proxy({ EventEmitter }, { get: (target, key) => (key in target ? target[key] : {}) }) };
+
+const { createPrepare, runBackgroundBuild } = require(path.join(OUT, 'buildServer/prepare.js'));
+const { UserActivity } = require(path.join(OUT, 'utils/userActivity.js'));
+const { TaskTerminal } = require(path.join(OUT, 'providers/taskProvider.js'));
+const { backgroundBuildCommandLine, buildCommandLine, buildForTestingCommandLine } = require(path.join(OUT, 'generators/buildTasks.js'));
+
+let failures = 0;
+function report(ok, label, detail) {
+    console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${label}${detail !== undefined && detail !== '' ? `  (${detail})` : ''}`);
+    if (!ok) { failures += 1; }
+}
+
+const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+/** Lets every promise that can settle now settle. */
+async function ticks() {
+    for (let turn = 0; turn < 5; turn += 1) { await new Promise((resolve) => setImmediate(resolve)); }
+}
+/** A promise with a flag that says whether it has resolved. */
+function watch(promise) {
+    const watched = { done: false };
+    promise.then(() => { watched.done = true; });
+    return watched;
+}
+const processesNamed = (text) => spawnSync('pgrep', ['-f', text], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean).length;
+
+/**
+ * A coordinator whose build the check starts and ends by hand. A change counts as reported late for `lateReportMs`
+ * after a build's end: none by default, so that a change made right after a build is one made outside it.
+ */
+function coordinator({ output = false, action = 'build', lateReportMs = 0 } = {}) {
+    const state = { output, busy: false, firstLaunch: true, command: { commandLine: 'the build', action, productsFolder: '/products' }, builds: [], looks: 0, log: [], during: undefined };
+    const prepare = createPrepare({
+        build: () => state.command,
+        cwd: '/',
+        busy: () => state.busy,
+        firstLaunchComplete: async () => state.firstLaunch,
+        lookAgain: () => { state.looks += 1; },
+        log: (message) => state.log.push(message),
+        hasOutput: () => state.output,
+        lateReportMs,
+        run: (commandLine, cwd, signal) => new Promise((resolve) => {
+            const build = {
+                stopAsked: false,
+                // Ends by itself with an exit code.
+                end: (exitCode = 0) => resolve({ exitCode, stopped: false }),
+                // Its process is gone after a stop.
+                gone: () => resolve({ exitCode: null, stopped: true })
+            };
+            signal.addEventListener('abort', () => { build.stopAsked = true; });
+            state.builds.push(build);
+            // What a build that changes the workspace does while it runs.
+            state.during?.();
+        })
+    });
+    return { state, prepare };
+}
+
+async function checkCoordinator() {
+    console.log('nothing built yet');
+    {
+        const { state, prepare } = coordinator();
+        const first = watch(prepare.prepare());
+        await ticks();
+        const second = watch(prepare.prepare());
+        await ticks();
+        report(state.builds.length === 1 && !first.done && !second.done, 'the first request waits for a build, and one that arrives meanwhile waits for the same',
+            `${state.builds.length} build(s)`);
+        state.builds[0].end();
+        await ticks();
+        report(first.done && second.done, 'both are answered when it ends');
+        report(state.looks === 0, 'and open files are not asked to look again: SourceKit-LSP reopens them after its own request');
+        const third = watch(prepare.prepare());
+        await ticks();
+        report(third.done && state.builds.length === 1, 'a request with the output current is answered at once, with no build');
+        report(prepare.requests === 3, 'every request is counted', `${prepare.requests}`);
+        report(/background build started: nothing is built yet/.test(state.log.join('\n')) && /background build ended: exit 0 after/.test(state.log.join('\n')),
+            'the log names the start with its reason and the end with the exit code');
+    }
+    {
+        const { state, prepare } = coordinator();
+        const waiting = watch(prepare.prepare());
+        await ticks();
+        state.builds[0].end(65);
+        await ticks();
+        const next = watch(prepare.prepare());
+        await ticks();
+        report(waiting.done && next.done && state.builds.length === 1, 'a build that fails counts as completed: the next request builds nothing', `${state.builds.length} build(s)`);
+    }
+
+    console.log('output of an earlier build exists');
+    {
+        const { state, prepare } = coordinator({ output: true });
+        const first = watch(prepare.prepare());
+        await ticks();
+        report(first.done && state.builds.length === 1, 'a request is answered at once, and one build starts');
+        const meanwhile = watch(prepare.prepare());
+        await ticks();
+        report(meanwhile.done && state.builds.length === 1 && state.looks === 0, 'so is every request while that build runs');
+        state.builds[0].end();
+        await ticks();
+        report(state.looks === 1, 'open files are asked to look again when it ends', `${state.looks}`);
+        const after = watch(prepare.prepare());
+        await ticks();
+        report(after.done && state.builds.length === 1, 'and the request that brings finds the output current');
+        prepare.changed();
+        const changed = watch(prepare.prepare());
+        await ticks();
+        report(changed.done && state.builds.length === 2, 'after a change the next request is answered at once and builds again', `${state.builds.length} build(s)`);
+        state.builds[1].end();
+        await ticks();
+        report(state.looks === 2, 'with the files asked to look again at its end');
+    }
+
+    console.log("something of the user's is under way");
+    {
+        const { state, prepare } = coordinator();
+        state.busy = true;
+        const request = watch(prepare.prepare());
+        await ticks();
+        report(request.done && state.builds.length === 0, 'a request is answered at once and nothing is built');
+        state.busy = false;
+        const later = watch(prepare.prepare());
+        await ticks();
+        report(!later.done && state.builds.length === 1, 'afterwards a request builds');
+        // The user's build starts while that one runs.
+        state.busy = true;
+        const started = prepare.userStarting();
+        const ready = watch(started.ready);
+        await ticks();
+        report(state.builds[0].stopAsked && !ready.done && !later.done, "a build of the user's stops the running one, and waits while its process is still there");
+        state.builds[0].gone();
+        await ticks();
+        report(ready.done && later.done, 'once it is gone the user may start, and the request that waited is answered');
+        report(/background build stopped after [\d.]+ s: your build or run starts/.test(state.log.join('\n')), 'the log says why it was stopped');
+        prepare.userEnded('build', started.token, true);
+        state.busy = false;
+        await ticks();
+        const after = watch(prepare.prepare());
+        await ticks();
+        report(after.done && state.builds.length === 1 && state.looks === 1,
+            "the Build button's build that ran to its end with no change since it began makes the output current: no build, and the files look again",
+            `${state.builds.length} build(s), ${state.looks} look(s)`);
+    }
+    {
+        // What a build of the user's leaves when it was not the build a background build would have made.
+        const cases = [
+            ['with a change while it ran', (prepare) => prepare.changed(), 'build', true],
+            ['of the other action', () => undefined, 'build-for-testing', true],
+            ['that is another build (a test run)', () => undefined, 'other-build', true],
+            ['that was stopped', () => undefined, 'build', false]
+        ];
+        for (const [label, meanwhile, kind, ranToItsEnd] of cases) {
+            const { state, prepare } = coordinator({ output: true });
+            state.busy = true;
+            const started = prepare.userStarting();
+            meanwhile(prepare);
+            state.busy = false;
+            prepare.userEnded(kind, started.token, ranToItsEnd);
+            await ticks();
+            report(state.builds.length === 1 && state.looks === 1, `a build of the user's ${label} asks the files to look again and is followed by one owed build`,
+                `${state.builds.length} build(s), ${state.looks} look(s)`);
+            state.builds[0]?.end();
+            await ticks();
+            report(state.looks === 2, 'whose end asks them again');
+        }
+    }
+    {
+        const { state, prepare } = coordinator({ output: true });
+        state.busy = true;
+        prepare.changed();
+        const started = prepare.userStarting();
+        prepare.changed();
+        // The build task ends while the app it started still runs.
+        prepare.userEnded('build', started.token, true);
+        await ticks();
+        report(state.builds.length === 0 && state.looks === 1, "while more of the user's is under way no owed build starts");
+        // A use that ends asks nothing of the files.
+        const use = prepare.userStarting();
+        prepare.userEnded('use', use.token, true);
+        await ticks();
+        report(state.builds.length === 0 && state.looks === 1, 'the end of a use does not ask the files to look');
+        // The debug session is over.
+        state.busy = false;
+        prepare.settle();
+        await ticks();
+        report(state.builds.length === 1, 'the active debug session changing to none starts the owed build');
+        state.builds[0].end();
+        await ticks();
+        report(state.looks === 2, 'and the files look again at its end');
+        prepare.settle();
+        await ticks();
+        report(state.builds.length === 1, 'with the output current nothing more is owed');
+    }
+    {
+        // A bracket that began before this coordinator has no token.
+        const { state, prepare } = coordinator({ output: true });
+        prepare.userEnded('build', undefined, true);
+        await ticks();
+        report(state.builds.length === 1 && state.looks === 1, 'a build that began before the coordinator never makes the output current');
+    }
+
+    console.log('a build that changes the workspace each time it runs');
+    {
+        // What the editor's watcher reports is told as such: only that can be a build's own write.
+        const { state, prepare } = coordinator({ output: true });
+        state.during = () => prepare.changed(true);
+        const ask = async () => { const request = watch(prepare.prepare()); await ticks(); return request.done; };
+        await ask();
+        state.builds[0].end();
+        await ticks();
+        await ask();
+        report(state.builds.length === 2, 'a change that arrived while a build ran is followed by one more build', `${state.builds.length} build(s)`);
+        state.builds[1].end();
+        await ticks();
+        const answered = await ask();
+        report(answered && state.builds.length === 2, "the changes during that one are taken for the build's own: the next request builds nothing", `${state.builds.length} build(s)`);
+        report(/taken for the build's own doing/.test(state.log.join('\n')), 'and the log says so');
+        await ask();
+        report(state.builds.length === 2, 'nor does the one after it');
+        // Something else changes while no build runs.
+        prepare.changed(true);
+        await ask();
+        report(state.builds.length === 3, 'a change while no build runs counts again', `${state.builds.length} build(s)`);
+        state.builds[2].end();
+        await ticks();
+        await ask();
+        state.builds[3]?.end();
+        await ticks();
+        await ask();
+        report(state.builds.length === 4, 'and again gets two builds, no more', `${state.builds.length} build(s)`);
+    }
+    {
+        // One change by the user while a build ran: the follow-up sees none and is simply current.
+        const { state, prepare } = coordinator({ output: true });
+        await prepare.prepare();
+        prepare.changed(true);
+        state.builds[0].end();
+        await ticks();
+        await prepare.prepare();
+        await ticks();
+        state.builds[1].end();
+        await ticks();
+        const request = watch(prepare.prepare());
+        await ticks();
+        report(request.done && state.builds.length === 2 && !/own doing/.test(state.log.join('\n')), 'a change made once while a build ran is built once more and nothing is taken for the build\'s doing');
+    }
+    {
+        // Another model or another selection is no file a build wrote: it is never taken for a build's doing.
+        const { state, prepare } = coordinator({ output: true });
+        state.during = () => prepare.changed(true);
+        const ask = async () => { const request = watch(prepare.prepare()); await ticks(); return request.done; };
+        await ask();
+        state.builds[0].end();
+        await ticks();
+        // The follow-up build: a file changes while it runs, and so does the model.
+        state.during = () => { prepare.changed(true); prepare.changed(); };
+        await ask();
+        state.builds[1].end();
+        await ticks();
+        state.during = undefined;
+        await ask();
+        report(state.builds.length === 3 && !/own doing/.test(state.log.join('\n')), 'a changed model while a follow-up build runs is built, whatever files changed beside it', `${state.builds.length} build(s)`);
+    }
+
+    console.log('a change the editor reports after the build has ended');
+    {
+        // The editor's watcher reports a write about 150 ms late, so a short build that writes can be over first.
+        const { state, prepare } = coordinator({ output: true, lateReportMs: 150 });
+        const ask = async () => { const request = watch(prepare.prepare()); await ticks(); return request.done; };
+        await ask();
+        state.builds[0].end();
+        await ticks();
+        prepare.changed(true);
+        await ask();
+        report(state.builds.length === 2, 'reported just after a build ended, it gets one more build, as one made while the build ran', `${state.builds.length} build(s)`);
+        state.builds[1].end();
+        await ticks();
+        prepare.changed(true);
+        const answered = await ask();
+        report(answered && state.builds.length === 2, "reported just after that one, it is taken for the build's own: no third build", `${state.builds.length} build(s)`);
+        prepare.changed(true);
+        await ask();
+        report(state.builds.length === 2, 'nor for another report in the same moment');
+        // A changed model in that same moment is no late report of a write.
+        prepare.changed();
+        await ask();
+        report(state.builds.length === 3, 'a changed model in that moment is built all the same', `${state.builds.length} build(s)`);
+        state.builds[2].end();
+        await ticks();
+        await sleep(200);
+        prepare.changed(true);
+        await ask();
+        report(state.builds.length === 4, 'a file change that comes later is one made outside a build, and is built', `${state.builds.length} build(s)`);
+        state.builds[3].end();
+        await ticks();
+        prepare.changed(true);
+        await ask();
+        state.builds[4]?.end();
+        await ticks();
+        prepare.changed(true);
+        await ask();
+        report(state.builds.length === 5, 'and a build that keeps writing after it again gets two builds, no more', `${state.builds.length} build(s)`);
+    }
+
+    console.log('no build to run');
+    {
+        const { state, prepare } = coordinator();
+        state.command = undefined;
+        const request = watch(prepare.prepare());
+        await ticks();
+        report(request.done && state.builds.length === 0, 'with no background build (no selection, My Mac, a device) a request is answered at once');
+        prepare.userEnded('build', undefined, true);
+        await ticks();
+        report(state.builds.length === 0 && state.looks === 1, "and a build of the user's still asks the files to look again, with nothing owed");
+    }
+    {
+        const { state, prepare } = coordinator();
+        state.firstLaunch = false;
+        const request = watch(prepare.prepare());
+        await ticks();
+        report(request.done && state.builds.length === 0, "while Xcode's first launch is pending a request is answered at once without a build");
+        prepare.changed();
+        prepare.settle();
+        await ticks();
+        report(state.builds.length === 0, 'and nothing owed is built');
+    }
+
+    console.log('the end');
+    {
+        const { state, prepare } = coordinator();
+        const waiting = watch(prepare.prepare());
+        await ticks();
+        const disposed = watch(prepare.dispose());
+        await ticks();
+        report(state.builds[0].stopAsked && !disposed.done, 'dispose stops the build and waits while its process is still there');
+        state.builds[0].gone();
+        await ticks();
+        report(disposed.done && waiting.done, 'it resolves once the build is gone, and the request that waited is answered');
+        const later = watch(prepare.prepare());
+        prepare.changed();
+        prepare.settle();
+        prepare.userEnded('build', undefined, true);
+        await ticks();
+        report(later.done && state.builds.length === 1 && state.looks === 0, 'afterwards requests are answered at once and nothing is built or asked');
+    }
+}
+
+async function checkRunner() {
+    console.log('the runner');
+    const cwd = os.tmpdir();
+    const ended = await runBackgroundBuild('exit 3', cwd, new AbortController().signal);
+    report(ended.exitCode === 3 && ended.stopped === false, 'a build that ends gives its exit code', JSON.stringify(ended));
+
+    // Numbers no other process sleeps for.
+    for (const [label, commandLine, marker, atLeast] of [
+        ['a stopped build is gone when the runner resolves', 'sleep 31.41592', 'sleep 31.41592', 0],
+        ['also one that ignores SIGTERM, which is killed half a second later', "trap '' TERM; sleep 27.18281; true", 'sleep 27.18281', 400]
+    ]) {
+        const controller = new AbortController();
+        const running = runBackgroundBuild(commandLine, cwd, controller.signal);
+        await sleep(300);
+        const before = processesNamed(marker);
+        const from = Date.now();
+        controller.abort();
+        const result = await running;
+        const took = Date.now() - from;
+        report(before > 0 && result.stopped === true && processesNamed(marker) === 0 && took >= atLeast && took < 5000, label,
+            `${before} process(es) before, ${processesNamed(marker)} after, ${took} ms`);
+    }
+    const aborted = new AbortController();
+    aborted.abort();
+    const never = await runBackgroundBuild('sleep 23.14069', cwd, aborted.signal);
+    report(never.stopped === true && processesNamed('sleep 23.14069') === 0, 'a build stopped before it starts is never started');
+}
+
+async function checkActivity() {
+    console.log("what the user has under way");
+    {
+        const activity = new UserActivity();
+        const bracket = activity.begin('build');
+        report(bracket.ready === undefined && activity.active === true, 'with nothing listening there is nothing to wait for, and the activity counts');
+        bracket.end(true);
+        bracket.end(true);
+        const second = activity.begin('use');
+        report(activity.active === true, 'an end called twice counts once');
+        second.end(true);
+        report(activity.active === false, 'and nothing is under way after the last end');
+    }
+    {
+        const activity = new UserActivity();
+        const heard = [];
+        let release;
+        const listener = {
+            starting: () => { heard.push('starting'); return { ready: new Promise((resolve) => { release = resolve; }), token: 7 }; },
+            ended: (kind, token, ranToItsEnd) => heard.push(`ended ${kind} ${token} ${ranToItsEnd}`)
+        };
+        const remove = activity.listen(listener);
+        const bracket = activity.begin('build-for-testing');
+        const ready = watch(bracket.ready);
+        await ticks();
+        report(heard.join() === 'starting' && !ready.done && activity.active, 'a listener is asked before the activity starts, which waits for it');
+        release();
+        await ticks();
+        bracket.end(false);
+        report(ready.done && heard[1] === 'ended build-for-testing 7 false', 'and hears its end with the token it gave', heard[1]);
+
+        // One that began before the listener, and one whose listener was replaced.
+        const quiet = new UserActivity();
+        const early = quiet.begin('build');
+        quiet.listen(listener);
+        early.end(true);
+        report(heard[2] === 'ended build undefined true', 'an activity that began before the listener ends without a token', heard[2]);
+        const other = { starting: () => ({ ready: Promise.resolve(), token: 1 }), ended: (kind, token) => heard.push(`other ${token}`) };
+        const replaced = activity.begin('build');
+        activity.listen(other);
+        replaced.end(true);
+        report(heard[4] === 'other undefined', 'and so does one whose listener was replaced meanwhile', heard[4]);
+        remove();
+        const kept = activity.begin('build');
+        kept.end(true);
+        report(heard[5] === 'other 1', 'a listener removes only itself', heard[5]);
+
+        const failing = new UserActivity();
+        failing.listen({ starting: () => { throw new Error('no'); }, ended: () => { throw new Error('no'); } });
+        const held = failing.begin('build');
+        held.end(true);
+        report(held.ready === undefined && failing.active === false, "a listener that fails never holds the user's build");
+    }
+}
+
+async function checkTerminal() {
+    console.log('the task terminal');
+    const cwd = os.tmpdir();
+    const closed = (terminal) => new Promise((resolve) => terminal.onDidClose(resolve));
+    {
+        const terminal = new TaskTerminal('exit 4', cwd);
+        const code = closed(terminal);
+        terminal.open();
+        report(terminal.process !== undefined, 'with nothing counted it starts its process in the step open is called in');
+        report(await code === 4, 'and reports the exit code');
+    }
+    {
+        const activity = new UserActivity();
+        const terminal = new TaskTerminal('exit 0', cwd, { activity: { tracker: activity, kind: 'build' } });
+        const code = closed(terminal);
+        terminal.open();
+        report(terminal.process !== undefined && activity.active === true, 'with nothing listening it still starts in the same step, and counts');
+        await code;
+        report(activity.active === false, 'until its process ends');
+    }
+    {
+        const activity = new UserActivity();
+        const heard = [];
+        let release;
+        activity.listen({
+            starting: () => ({ ready: new Promise((resolve) => { release = resolve; }), token: 0 }),
+            ended: (kind, token, ranToItsEnd) => heard.push(`${kind} ${ranToItsEnd}`)
+        });
+        const terminal = new TaskTerminal('sleep 29.97924', cwd, { activity: { tracker: activity, kind: 'build' } });
+        const code = closed(terminal);
+        terminal.open();
+        await ticks();
+        report(terminal.process === undefined, 'with a background build to wait for it does not start yet');
+        terminal.close();
+        release();
+        report(await code === 0 && terminal.process === undefined && processesNamed('sleep 29.97924') === 0, 'closed during the wait, it never starts its process and reports as a killed one does');
+        report(heard.join() === 'build false' && activity.active === false, 'and its activity ends once, as not run', heard.join());
+    }
+    {
+        const activity = new UserActivity();
+        const heard = [];
+        activity.listen({ starting: () => ({ ready: Promise.resolve(), token: 0 }), ended: (kind, token, ranToItsEnd) => heard.push(`${kind} ${ranToItsEnd}`) });
+        const terminal = new TaskTerminal('exit 0', cwd, { activity: { tracker: activity, kind: 'other-build' } });
+        const code = closed(terminal);
+        terminal.open();
+        await code;
+        report(heard.join() === 'other-build true', 'a process that ends by itself ends its activity as run to its end', heard.join());
+
+        const killed = new TaskTerminal('sleep 26.62607', cwd, { activity: { tracker: activity, kind: 'use' } });
+        const killedCode = closed(killed);
+        killed.open();
+        await sleep(300);
+        killed.close();
+        report(await killedCode === 0 && heard[1] === 'use false', 'a killed one as not', heard[1]);
+
+        // A process that can't be started must not leave its activity counted for the rest of the session.
+        const failing = new TaskTerminal('exit 0', cwd, { activity: { tracker: activity, kind: 'build' } });
+        failing.start = () => { throw new Error('the process could not be started'); };
+        const failingCode = closed(failing);
+        failing.open();
+        report(await failingCode === 1 && heard[2] === 'build false' && activity.active === false,
+            'a process that cannot be started after the wait ends its activity and the task as failed', heard[2]);
+    }
+    {
+        const activity = new UserActivity();
+        const terminal = new TaskTerminal('exit 0', cwd, { activity: { tracker: activity, kind: 'build' } });
+        terminal.start = () => { throw new Error('the process could not be started'); };
+        let thrown = false;
+        try { terminal.open(); } catch { thrown = true; }
+        report(thrown && activity.active === false, 'with nothing listening the failure reaches the caller as before, and nothing stays counted');
+    }
+}
+
+function checkCommandLine() {
+    console.log("the background build's command line");
+    const simulator = {
+        projectFile: 'MyApp.xcodeproj', schemeName: 'MyApp', targetName: 'MyApp', productName: 'MyApp',
+        simulatorDevice: 'iPhone', simulatorUdid: '00000000-0000-0000-0000-000000000001', destinationType: 'simulator'
+    };
+    const app = backgroundBuildCommandLine(simulator, false);
+    report(app?.commandLine === buildCommandLine(simulator) && app.action === 'build', "for a simulator it is the Build task's own", app?.commandLine);
+    report(!/allowProvisioningUpdates|touch /.test(app?.commandLine || '-allowProvisioningUpdates'), 'which passes no provisioning updates and touches nothing');
+    const tests = backgroundBuildCommandLine({ ...simulator, targetName: 'MyAppTests' }, true);
+    report(tests?.commandLine === buildForTestingCommandLine({ ...simulator, targetName: 'MyAppTests' }) && tests.action === 'build-for-testing',
+        "for a test target the Build for Testing task's own", tests?.commandLine);
+    report(backgroundBuildCommandLine({ ...simulator, destinationType: 'device', deviceIdentifier: 'A0000000-0000-0000-0000-000000000002' }, false) === undefined, 'there is none for a physical device');
+    report(backgroundBuildCommandLine({ ...simulator, simulatorDevice: 'My Mac', simulatorUdid: '', destinationType: 'mac' }, false) === undefined, 'nor for My Mac');
+}
+
+(async () => {
+    await checkCoordinator();
+    await checkRunner();
+    await checkActivity();
+    await checkTerminal();
+    checkCommandLine();
+    if (failures > 0) {
+        console.log(`\n${failures} prepare check failure(s).`);
+        process.exit(1);
+    }
+    console.log('\nPrepare check OK.');
+})().catch((error) => {
+    console.error(error.stack || error);
+    process.exit(1);
+});

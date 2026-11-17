@@ -7,7 +7,11 @@
  * module state never carries over; workspace state persists between them in a JSON file. A step activates, runs a
  * registered command, or delivers watcher events; the child records dialogs, QuickPicks, setting and state updates,
  * watchers and their disposal, log lines and every file in the workspace, and prints one result per step. Asked for
- * `languageClient`, it also replaces vscode-languageclient with ./language-client-stand-in.js.
+ * `languageClient`, it also replaces vscode-languageclient with ./language-client-stand-in.js. With that, a step can
+ * also start or end a debug session (`debug`), write or remove a file anywhere (`file`), count the processes whose
+ * command line holds a text (`processes`) and run the extension's `deactivate`; `untilLog` on a step waits for a log
+ * line before the step is taken for done; `languageClient.debugSession` starts with a debug session active,
+ * `activeDocument` puts a Swift file of the workspace in front, and `watchGone` records when a path disappears.
  */
 
 const fs = require('fs');
@@ -15,6 +19,9 @@ const path = require('path');
 const crypto = require('crypto');
 const Module = require('module');
 const { spawnSync } = require('child_process');
+
+/** A path given as its parts, so that it is not spelled out on this process's own command line. */
+const joined = (parts) => (Array.isArray(parts) ? path.join(...parts) : parts);
 
 const REPO = path.resolve(__dirname, '..', '..');
 const OUT = path.join(REPO, 'out');
@@ -245,11 +252,37 @@ function runChild({ root, statePath, steps, languageClient }) {
         },
         ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 }
     };
+    const debugListeners = [];
+    /** Starts or ends the debug session the in-memory mode sees, and tells its listeners. */
+    const setDebugSession = (active) => {
+        api.debug.activeDebugSession = active ? { name: 'a debug session', id: 'stand-in' } : undefined;
+        for (const listener of debugListeners) { listener(api.debug.activeDebugSession); }
+    };
     if (languageClient) {
         // What Clean DerivedData asks before it deletes, and the progress it runs the deletions in.
         api.tasks = { taskExecutions: [] };
-        api.debug = { activeDebugSession: undefined };
+        // The in-memory mode builds nothing in the background while a debug session is active.
+        api.debug = {
+            activeDebugSession: languageClient.debugSession ? { name: 'a debug session', id: 'stand-in' } : undefined,
+            onDidChangeActiveDebugSession: (listener) => { debugListeners.push(listener); return disposable; }
+        };
         api.window.withProgress = (options, task) => task({ report() {} }, { isCancellationRequested: false, onCancellationRequested: () => disposable });
+        if (languageClient.activeDocument) {
+            // A Swift file of the workspace in front, which the client names to the server.
+            const file = path.join(root, languageClient.activeDocument);
+            api.window.activeTextEditor = { document: { uri: api.Uri.file(file), fileName: file, languageId: 'swift' } };
+            api.languages = { match: (selector, document) => (document && document.languageId === 'swift' ? 10 : 0) };
+        }
+        if (languageClient.watchGone) {
+            // When a path the check put there disappears, among the other events in their order.
+            const watched = joined(languageClient.watchGone);
+            let seen = false;
+            setInterval(() => {
+                const exists = fs.existsSync(watched);
+                if (seen && !exists) { record('gone', {}); }
+                seen = exists;
+            }, 25).unref();
+        }
     }
     const withApi = (stub, extra) => new Proxy(stub, {
         get(target, prop) {
@@ -317,6 +350,29 @@ function runChild({ root, statePath, steps, languageClient }) {
                     for (const event of step.events) {
                         if (event.afterMs) { setTimeout(() => fire(event), event.afterMs); } else { fire(event); }
                     }
+                } else if (step.kind === 'debug') {
+                    setDebugSession(step.active);
+                } else if (step.kind === 'file') {
+                    if (step.write) {
+                        fs.mkdirSync(path.dirname(joined(step.write)), { recursive: true });
+                        fs.writeFileSync(joined(step.write), step.contents || '');
+                    }
+                    if (step.remove) { fs.rmSync(joined(step.remove), { force: true }); }
+                } else if (step.kind === 'processes') {
+                    // Not this process nor the one that started it, whose command lines hold the steps.
+                    const found = spawnSync('pgrep', ['-f', joined(step.named)], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean)
+                        .map(Number).filter((id) => id !== process.pid && id !== process.ppid);
+                    record('processes', { count: found.length });
+                } else if (step.kind === 'deactivate') {
+                    await extension.deactivate();
+                }
+                if (step.untilLog) {
+                    // The step is done once the line is there: what it started may take longer than the quiet that ends a step.
+                    const pattern = new RegExp(step.untilLog);
+                    const deadline = Date.now() + (step.timeoutMs || 60000);
+                    while (!events.slice(firstEvent).some((event) => event.type === 'log' && pattern.test(event.line)) && Date.now() < deadline) {
+                        await new Promise((resolve) => setTimeout(resolve, 100));
+                    }
                 }
             } catch (error) {
                 record('threw', { error: String((error && error.stack) || error) });
@@ -328,6 +384,8 @@ function runChild({ root, statePath, steps, languageClient }) {
                 kind: step.kind,
                 events: stepEvents.filter((event) => event.type !== 'log'),
                 log: stepEvents.filter((event) => event.type === 'log').map((event) => event.line),
+                // Log lines and the other events in the one order they came in.
+                sequence: stepEvents.map((event) => (event.type === 'log' ? `log: ${event.line}` : event.type === 'language' ? `language: ${event.what}` : event.type)),
                 changed: changedFiles(stepStart, hashFiles(root)),
                 hashes: hashFiles(root),
                 times: fileTimes(root)

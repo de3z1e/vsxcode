@@ -31,6 +31,11 @@ export interface BuildServer {
     readonly dataHome: string;
     /** Replaces the model. When it differs from the current one, every connected SourceKit-LSP is told to ask again. Returns whether it differed. */
     update(model: BuildServerModel): boolean;
+    /**
+     * Tells every connected SourceKit-LSP to ask again although the model is the same: what the targets were built
+     * from changed. It then takes every target's preparation for out of date.
+     */
+    changed(): void;
     /** Ends the connections, stops listening and removes the folder. */
     dispose(): Promise<void>;
 }
@@ -208,6 +213,19 @@ export async function startBuildServer(model: BuildServerModel, options: BuildSe
     }
     server.on('error', (error) => log(`server error: ${error.message}`));
 
+    const sendChange = (): void => {
+        const failed = (error: unknown): void => log(`could not send buildTarget/didChange: ${(error as { message?: string }).message || String(error)}`);
+        for (const { connection } of connections) {
+            // No list of changes: SourceKit-LSP asks again for targets, sources and arguments.
+            try {
+                connection.sendNotification('buildTarget/didChange', { changes: null }).then(undefined, failed);
+            } catch (error) {
+                // A connection that closed throws here rather than rejecting; the others still get theirs.
+                failed(error);
+            }
+        }
+    };
+
     return {
         dataHome,
         update(next: BuildServerModel): boolean {
@@ -217,17 +235,13 @@ export async function startBuildServer(model: BuildServerModel, options: BuildSe
             }
             current = JSON.parse(nextSerialized) as BuildServerModel;
             serialized = nextSerialized;
-            const failed = (error: unknown): void => log(`could not send buildTarget/didChange: ${(error as { message?: string }).message || String(error)}`);
-            for (const { connection } of connections) {
-                // No list of changes: SourceKit-LSP asks again for targets, sources and arguments.
-                try {
-                    connection.sendNotification('buildTarget/didChange', { changes: null }).then(undefined, failed);
-                } catch (error) {
-                    // A connection that closed throws here rather than rejecting; the others still get theirs.
-                    failed(error);
-                }
-            }
+            sendChange();
             return true;
+        },
+        changed(): void {
+            if (!disposed) {
+                sendChange();
+            }
         },
         async dispose(): Promise<void> {
             if (disposed) {

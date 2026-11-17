@@ -70,6 +70,21 @@ function peekedDocuments(check) {
     }
 }
 
+/** VSXcode's own log so far: the file VS Code keeps for its output channel in this window's log folder. */
+function vsxcodeLog(check) {
+    const files = [];
+    const walk = (folder) => {
+        for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+            const full = path.join(folder, entry.name);
+            if (entry.isDirectory()) { walk(full); } else if (/VSXcode\.log$/.test(entry.name)) { files.push(full); }
+        }
+    };
+    try { walk(check.logs); } catch { return ''; }
+    // One log folder per start of VS Code: this window's is the newest.
+    files.sort((left, right) => fs.statSync(left).mtimeMs - fs.statSync(right).mtimeMs);
+    return files.length > 0 ? fs.readFileSync(files[files.length - 1], 'utf8') : '';
+}
+
 /** The editor's URI for a document the server names, as VSXcode's client makes it: Node's URL keeps the query as it is. */
 function editorUri(serverUri, scheme) {
     const url = new URL(serverUri);
@@ -91,10 +106,67 @@ async function runSteps(root, check, startedAt) {
     const hoversAt = async (step) => (await vscode.commands.executeCommand('vscode.executeHoverProvider', uriOf(step.file), positionOf(step))) || [];
 
     const results = [];
-    for (const step of check.steps) {
+    const runStep = async (step) => {
         const result = { do: step.do, name: step.name };
         try {
             switch (step.do) {
+                case 'command': {
+                    // A command of VSXcode's, with the tasks that ended while it ran and their exit codes; `meanwhile`
+                    // holds steps to run while the command is under way.
+                    const ended = [];
+                    const listener = vscode.tasks.onDidEndTaskProcess((event) => ended.push({ name: event.execution.task.name, exitCode: event.exitCode }));
+                    try {
+                        const running = Promise.resolve(vscode.commands.executeCommand(step.command));
+                        for (const other of step.meanwhile || []) { await runStep(other); }
+                        await running;
+                        // The task's end reaches extensions a moment after the command's own wait for it.
+                        await sleep(300);
+                    } finally {
+                        listener.dispose();
+                    }
+                    result.tasks = ended;
+                    break;
+                }
+                case 'waitForLog': {
+                    // Until VSXcode's log holds the pattern often enough: `count` times, or once.
+                    const pattern = new RegExp(step.pattern, 'g');
+                    const count = () => (vsxcodeLog(check).match(pattern) || []).length;
+                    // `above` names an earlier `logCount` and one of its patterns: one more than it counted.
+                    const before = step.above ? ((results.find((entry) => entry.name === step.above.name) || {}).counts || {})[step.above.key] : undefined;
+                    const needed = before !== undefined ? before + 1 : (step.count || 1);
+                    result.found = Boolean(await until(() => count() >= needed, step.timeoutMs || 60000, 100));
+                    result.count = count();
+                    break;
+                }
+                case 'logCount':
+                    // How often VSXcode's log holds each pattern right now.
+                    result.counts = Object.fromEntries(Object.entries(step.patterns).map(([key, pattern]) => [key, (vsxcodeLog(check).match(new RegExp(pattern, 'g')) || []).length]));
+                    break;
+                case 'remove':
+                    fs.rmSync(fileOf(step.file), { force: true });
+                    break;
+                case 'buildsSettled': {
+                    // Until no background build runs and none has started or ended for `quietMs`. VSXcode takes a file
+                    // written within a second after a build's end for one written while the build ran; what the next
+                    // steps write is to count as written outside any build.
+                    const counts = () => {
+                        const text = vsxcodeLog(check);
+                        return [(text.match(/background build started/g) || []).length, (text.match(/background build (ended|stopped)/g) || []).length];
+                    };
+                    let seen = -1;
+                    let since = Date.now();
+                    result.settled = Boolean(await until(() => {
+                        const [started, over] = counts();
+                        // While one runs, or when another has started and ended between two looks, the quiet begins anew.
+                        if (started !== over || started !== seen) {
+                            seen = started;
+                            since = Date.now();
+                            return false;
+                        }
+                        return Date.now() - since >= (step.quietMs || 2000);
+                    }, step.timeoutMs || 90000, 100));
+                    break;
+                }
                 case 'process':
                     result.pid = process.pid;
                     result.inMemory = process.env.VSXCODE_IN_MEMORY || null;
@@ -227,7 +299,8 @@ async function runSteps(root, check, startedAt) {
         // Since this helper was activated, which is when the window's extensions start.
         result.at = Date.now() - startedAt;
         results.push(result);
-    }
+    };
+    for (const step of check.steps) { await runStep(step); }
     return results;
 }
 
