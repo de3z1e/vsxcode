@@ -13,6 +13,11 @@
  * stopped, the object that counts what the user has under way (src/utils/userActivity.ts), the task terminal that
  * waits for a background build to go before it starts its process, and the background build's command line.
  *
+ * And where a build's output goes, which in-memory mode reads for the compiler arguments Xcode passes: the runner
+ * hands on what a background build prints, a failed one's log line names its first error lines and a stopped one's
+ * the driver lines read; a bracket of a build of the user's takes the output only while something listens, a run's
+ * console never; a task's output reaches the bracket as the process printed it, and the terminal as before.
+ *
  * Needs no Xcode.
  *
  * Usage: npm run test:prepare
@@ -43,6 +48,7 @@ Module._resolveFilename = function (request, ...rest) {
 require.cache.vscode = { id: 'vscode', filename: 'vscode', loaded: true, exports: new Proxy({ EventEmitter }, { get: (target, key) => (key in target ? target[key] : {}) }) };
 
 const { createPrepare, runBackgroundBuild } = require(path.join(OUT, 'buildServer/prepare.js'));
+const { createDriverReader } = require(path.join(OUT, 'buildServer/xcodeArguments.js'));
 const { UserActivity } = require(path.join(OUT, 'utils/userActivity.js'));
 const { TaskTerminal } = require(path.join(OUT, 'providers/taskProvider.js'));
 const { backgroundBuildCommandLine, buildCommandLine, buildForTestingCommandLine } = require(path.join(OUT, 'generators/buildTasks.js'));
@@ -70,9 +76,24 @@ const processesNamed = (text) => spawnSync('pgrep', ['-f', text], { encoding: 'u
  * A coordinator whose build the check starts and ends by hand. A change counts as reported late for `lateReportMs`
  * after a build's end: none by default, so that a change made right after a build is one made outside it.
  */
-function coordinator({ output = false, action = 'build', lateReportMs = 0 } = {}) {
-    const state = { output, busy: false, firstLaunch: true, command: { commandLine: 'the build', action, productsFolder: '/products' }, builds: [], looks: 0, log: [], during: undefined };
+function coordinator({ output = false, action = 'build', lateReportMs = 0, reads = false } = {}) {
+    const state = { output, busy: false, firstLaunch: true, command: { commandLine: 'the build', action, productsFolder: '/products' }, builds: [], looks: 0, log: [], during: undefined, readers: [] };
     const prepare = createPrepare({
+        // With `reads`, each build's output goes through the reader the language support uses; `'failing'` gives one
+        // that fails when it is asked for, `'failing at the end'` one that fails when told that the build has ended.
+        output: reads ? () => {
+            if (reads === 'failing') { throw new Error('no reader'); }
+            const read = { reader: createDriverReader(), ended: 0 };
+            state.readers.push(read);
+            return {
+                write: (bytes) => read.reader.write(bytes),
+                ended: () => {
+                    read.ended += 1;
+                    if (reads === 'failing at the end') { throw new Error('the reader failed'); }
+                    return { errors: read.reader.errors, driverLines: read.reader.blocks.length };
+                }
+            };
+        } : undefined,
         build: () => state.command,
         cwd: '/',
         busy: () => state.busy,
@@ -81,9 +102,11 @@ function coordinator({ output = false, action = 'build', lateReportMs = 0 } = {}
         log: (message) => state.log.push(message),
         hasOutput: () => state.output,
         lateReportMs,
-        run: (commandLine, cwd, signal) => new Promise((resolve) => {
+        run: (commandLine, cwd, signal, onOutput) => new Promise((resolve) => {
             const build = {
                 stopAsked: false,
+                takesOutput: typeof onOutput === 'function',
+                print: (text) => onOutput?.(Buffer.from(text)),
                 // Ends by itself with an exit code.
                 end: (exitCode = 0) => resolve({ exitCode, stopped: false }),
                 // Its process is gone after a stop.
@@ -368,6 +391,74 @@ async function checkCoordinator() {
         report(state.builds.length === 0, 'and nothing owed is built');
     }
 
+    console.log('what a build prints');
+    const block = (target) => `SwiftDriver ${target} normal arm64 com.apple.xcode.tools.swift.compiler (in target '${target}' from project 'MyApp')\n    cd /w\n    builtin-SwiftDriver -- /x/swiftc -module-name ${target}\n\n`;
+    {
+        const { state, prepare } = coordinator({ reads: true });
+        prepare.prepare();
+        await ticks();
+        state.builds[0].print(`${block('MyApp')}/w/A.swift:3:9: error: cannot find 'missing' in scope\n    let x = missing\n`);
+        state.builds[0].print('/w/B.swift:1:1: error: second\nerror: third\nerror: fourth\n** BUILD FAILED **\n');
+        state.builds[0].end(65);
+        await ticks();
+        const line = state.log.find((entry) => /background build ended/.test(entry)) || '';
+        report(/ended: exit 65 after [\d.]+ s: \/w\/A\.swift:3:9: error: cannot find 'missing' in scope \| \/w\/B\.swift:1:1: error: second \| error: third$/.test(line),
+            "a failed build's log line names the first lines of its output that name an error, three at most", line);
+        report(state.builds[0].takesOutput && state.readers.length === 1 && state.readers[0].ended === 1 && state.readers[0].reader.blocks.length === 1,
+            'the build prints into a reader of its own, which is told once that the build has ended');
+    }
+    {
+        const { state, prepare } = coordinator({ reads: true });
+        prepare.prepare();
+        await ticks();
+        state.builds[0].print('warning: this line says error: in passing\n');
+        state.builds[0].end(0);
+        await ticks();
+        const line = state.log.find((entry) => /background build ended/.test(entry)) || '';
+        report(/ended: exit 0 after [\d.]+ s$/.test(line), 'a build that ends well names none', line);
+    }
+    {
+        const { state, prepare } = coordinator({ reads: true, output: true });
+        prepare.prepare();
+        await ticks();
+        state.builds[0].print(block('MyKit'));
+        state.builds[0].print(block('MyApp').slice(0, 120));
+        const started = prepare.userStarting();
+        state.builds[0].gone();
+        await started.ready;
+        await ticks();
+        const line = state.log.find((entry) => /background build stopped/.test(entry)) || '';
+        report(/stopped after [\d.]+ s: your build or run starts; 1 driver line\(s\) read$/.test(line) && state.readers[0].ended === 1,
+            "a stopped build's log line counts the driver lines it had printed whole", line);
+        prepare.userEnded('build', started.token, true);
+        await ticks();
+    }
+    {
+        const { state, prepare } = coordinator();
+        prepare.prepare();
+        await ticks();
+        state.builds[0].end(65);
+        await ticks();
+        report(!state.builds[0].takesOutput && /ended: exit 65 after [\d.]+ s$/.test(state.log.find((entry) => /background build ended/.test(entry)) || ''),
+            'with nothing to read the output, the build is run without and the log line is as before');
+    }
+    for (const [reads, label] of [
+        ['failing', 'a reader that cannot be made keeps no build from running: the request is answered at its end and the next one builds nothing'],
+        ['failing at the end', 'nor does one that fails when the build has ended']
+    ]) {
+        const { state, prepare } = coordinator({ reads });
+        const waiting = watch(prepare.prepare());
+        await ticks();
+        const ran = state.builds.length;
+        state.builds[0]?.print('a line\n');
+        state.builds[0]?.end(0);
+        await ticks();
+        const next = watch(prepare.prepare());
+        await ticks();
+        report(ran === 1 && waiting.done && next.done && state.builds.length === 1 && /ended: exit 0 after [\d.]+ s$/.test(state.log.find((entry) => /background build ended/.test(entry)) || ''),
+            label, `${state.builds.length} build(s)`);
+    }
+
     console.log('the end');
     {
         const { state, prepare } = coordinator();
@@ -410,6 +501,13 @@ async function checkRunner() {
         report(before > 0 && result.stopped === true && processesNamed(marker) === 0 && took >= atLeast && took < 5000, label,
             `${before} process(es) before, ${processesNamed(marker)} after, ${took} ms`);
     }
+    const chunks = [];
+    const printing = await runBackgroundBuild("printf 'one\\n'; sleep 0.2; printf 'two\\n' >&2; sleep 0.2; printf 'three\\n'", cwd, new AbortController().signal, (bytes) => chunks.push(bytes));
+    report(printing.exitCode === 0 && chunks.length > 0 && chunks.every((chunk) => Buffer.isBuffer(chunk)) && Buffer.concat(chunks).toString() === 'one\ntwo\nthree\n',
+        'what a build prints is handed on as bytes, in order, what it prints as errors included', JSON.stringify(Buffer.concat(chunks).toString()));
+    const unread = await runBackgroundBuild("printf 'x\\n'; exit 5", cwd, new AbortController().signal, () => { throw new Error('the reader failed'); });
+    report(unread.exitCode === 5 && unread.stopped === false, 'a reader that fails does not stop the build', JSON.stringify(unread));
+
     const aborted = new AbortController();
     aborted.abort();
     const never = await runBackgroundBuild('sleep 23.14069', cwd, aborted.signal);
@@ -468,6 +566,41 @@ async function checkActivity() {
         const held = failing.begin('build');
         held.end(true);
         report(held.ready === undefined && failing.active === false, "a listener that fails never holds the user's build");
+    }
+    {
+        // What a build prints: only while something listens that reads it, and only for a build.
+        const silent = new UserActivity();
+        const unheard = silent.begin('build');
+        report(unheard.output === undefined, 'with nothing listening a bracket takes no output');
+        unheard.end(true);
+        silent.listen({ starting: () => ({ ready: Promise.resolve(), token: 0 }), ended: () => undefined });
+        const unread = silent.begin('build');
+        report(unread.output === undefined, 'nor with a listener that reads none');
+        unread.end(true);
+
+        const activity = new UserActivity();
+        const got = [];
+        activity.listen({ starting: () => ({ ready: Promise.resolve(), token: 0, output: (bytes) => got.push(bytes) }), ended: () => undefined });
+        const takes = ['build', 'build-for-testing', 'other-build', 'use'].map((kind) => {
+            const bracket = activity.begin(kind);
+            const taking = typeof bracket.output === 'function';
+            bracket.end(true);
+            return `${kind} ${taking}`;
+        });
+        report(takes.join(', ') === 'build true, build-for-testing true, other-build true, use false', "with one that reads, every build's bracket takes it and a run's does not", takes.join(', '));
+        const bracket = activity.begin('build');
+        const bytes = Buffer.from('a line\n');
+        bracket.output(bytes);
+        bracket.end(true);
+        report(got.length === 1 && got[0] === bytes, 'the bytes reach the listener as they were given');
+
+        const failing = new UserActivity();
+        failing.listen({ starting: () => ({ ready: Promise.resolve(), token: 0, output: () => { throw new Error('the reader failed'); } }), ended: () => undefined });
+        const held = failing.begin('build');
+        let thrown = false;
+        try { held.output(Buffer.from('x')); } catch { thrown = true; }
+        held.end(true);
+        report(!thrown && failing.active === false, 'a listener whose reader fails changes nothing for the caller');
     }
 }
 
@@ -541,6 +674,35 @@ async function checkTerminal() {
         let thrown = false;
         try { terminal.open(); } catch { thrown = true; }
         report(thrown && activity.active === false, 'with nothing listening the failure reaches the caller as before, and nothing stays counted');
+    }
+    {
+        // A build task's output: to the bracket as the process printed it, to the terminal as before.
+        const activity = new UserActivity();
+        const got = [];
+        let fails = false;
+        activity.listen({
+            starting: () => ({ ready: Promise.resolve(), token: 0, output: (bytes) => { if (fails) { throw new Error('the reader failed'); } got.push(bytes); } }),
+            ended: () => undefined
+        });
+        const run = async (commandLine, kind) => {
+            const terminal = new TaskTerminal(commandLine, cwd, { activity: { tracker: activity, kind } });
+            const written = [];
+            terminal.onDidWrite((text) => written.push(text));
+            const code = closed(terminal);
+            terminal.open();
+            return { code: await code, written: written.join('') };
+        };
+        const printing = "printf 'one\\ntwo\\n'; sleep 0.2; printf 'three\\n' >&2";
+        const build = await run(printing, 'build');
+        report(build.code === 0 && Buffer.concat(got).toString() === 'one\ntwo\nthree\n' && build.written === 'one\r\ntwo\r\nthree\r\n',
+            "a build task's output reaches the bracket as the process printed it, and the terminal with its line ends turned as before",
+            `${JSON.stringify(Buffer.concat(got).toString())}, ${JSON.stringify(build.written)}`);
+        got.length = 0;
+        const consoleRun = await run("printf 'the app says\\n'", 'use');
+        report(consoleRun.code === 0 && got.length === 0 && consoleRun.written === 'the app says\r\n', "a run's console passes nothing on");
+        fails = true;
+        const unread = await run(`${printing}; exit 6`, 'build');
+        report(unread.code === 6 && unread.written === 'one\r\ntwo\r\nthree\r\n', 'and a reader that fails changes neither the terminal\'s text nor the exit code', JSON.stringify(unread));
     }
 }
 

@@ -3,6 +3,7 @@
     "Main/UsesKit.swift": "import VSXcodeCheckKit\nimport VSXcodeCheckPackage\n\nstruct UsesKit {\n    func run() -> String {\n        PackageGreeter().greet(KitThing(name: \"kit\").shout())\n    }\n}\n",
     "Kit/Kit.swift": "public struct KitThing {\n    public let name: String\n\n    public init(name: String) {\n        self.name = name\n    }\n\n    public func shout() -> String {\n        name.uppercased()\n    }\n}\n",
     "VSXcodeCheckPackage/Package.swift": "// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(\n    name: \"VSXcodeCheckPackage\",\n    products: [.library(name: \"VSXcodeCheckPackage\", targets: [\"VSXcodeCheckPackage\"])],\n    targets: [.target(name: \"VSXcodeCheckPackage\")]\n)\n",
-    "VSXcodeCheckPackage/Sources/VSXcodeCheckPackage/Greeter.swift": "public struct PackageGreeter {\n    public init() {}\n\n    public func greet(_ text: String) -> String {\n        \"hello \" + text\n    }\n}\n"
+    "VSXcodeCheckPackage/Sources/VSXcodeCheckPackage/Greeter.swift": "public struct PackageGreeter {\n    public init() {}\n\n    public func greet(_ text: String) -> String {\n        PackageWords.hello + text\n    }\n}\n",
+    "VSXcodeCheckPackage/Sources/VSXcodeCheckPackage/Words.swift": "enum PackageWords {\n    static let hello = \"hello \"\n}\n"
   }
 }

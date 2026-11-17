@@ -5,7 +5,9 @@
  * XDG_DATA_HOME, starts the file's argv, asks for targets, sources and arguments, and asks again after every change
  * notice. Everything it is told is recorded as `language` events:
  *   starting, started, start failed, stop, kill   the client's life, with the number of the start
- *   view                                           each target's sources and what its arguments say
+ *   view                                           each target's sources, tags and dependencies, and what its
+ *                                                  arguments say (`fromXcode`: they name a working directory, which
+ *                                                  only arguments read from Xcode's build output do)
  *   notice                                         a buildTarget/didChange, with its time
  *   sent                                           a notification VSXcode's client sends the server, with its time
  *   prepare asked, prepare answered                a buildTarget/prepare of the stand-in's own
@@ -15,9 +17,11 @@
  * Options: `startDelayMs` holds every start back, `failStart` makes the start of that number reject,
  * `processOutlivesStop` keeps the server process alive after a stop until it is killed, and `watch` names a path
  * whose existence each kill records. It asks to prepare every target at the start of number `prepareAtStart`, after
- * every notice with `prepareOnNotice`, and with `prepareOnNameFromNotice: n` whenever the active document is named to
- * it once n notices have come since its start. A name that reaches it before the notice it belongs to therefore
- * prepares nothing, as with SourceKit-LSP, to which the two come over different connections.
+ * every notice with `prepareOnNotice`, after the n-th notice since its start with `prepareOnNoticeNumber: n` (as
+ * SourceKit-LSP does by itself after a notice that brought other answers), and with `prepareOnNameFromNotice: n`
+ * whenever the active document is named to it once n notices have come since its start. A name that reaches it
+ * before the notice it belongs to therefore prepares nothing, as with SourceKit-LSP, to which the two come over
+ * different connections.
  */
 const fs = require('fs');
 const path = require('path');
@@ -113,7 +117,7 @@ module.exports = function standIn({ record, options, repo, root }) {
                 notices += 1;
                 record('language', { what: 'notice', at: Date.now() });
                 this.view().catch((error) => record('language', { what: 'view failed', error: String(error) }));
-                if (options.prepareOnNotice) { this.prepare(); }
+                if (options.prepareOnNotice || options.prepareOnNoticeNumber === notices) { this.prepare(); }
             });
             this.connection.listen();
             await this.connection.sendRequest('build/initialize', {
@@ -147,9 +151,13 @@ module.exports = function standIn({ record, options, repo, root }) {
                 seen.push({
                     name: target.displayName,
                     sources: sources.map(named),
+                    tags: target.tags,
+                    dependencies: (target.dependencies || []).map((id) => (targets.find((other) => other.id.uri === id.uri) || {}).displayName),
                     triple: after(list, '-target'),
                     swiftVersion: after(list, '-swift-version'),
-                    conditions: list.filter((argument) => argument.startsWith('-D')).map((argument) => argument.slice(2))
+                    conditions: list.filter((argument) => argument.startsWith('-D')).map((argument) => argument.slice(2)),
+                    fromXcode: list.includes('-working-directory'),
+                    moduleCache: after(list, '-module-cache-path')
                 });
             }
             record('language', { what: 'view', targets: seen });

@@ -9,10 +9,16 @@ import type { MessageConnection } from 'vscode-jsonrpc/node';
 
 import type { BuildGraphTarget } from './buildGraph';
 
-/** What the server answers from: the build graph, and the project folder its targets and arguments belong to. */
+/** A target the server names: one of the build graph, or a package's, read from Xcode's build output. */
+export type BuildServerTarget = BuildGraphTarget & {
+    /** A dependency's target, with files outside the project: SourceKit-LSP keeps those out of the project's tests and file lists. */
+    dependency?: boolean;
+};
+
+/** What the server answers from: the targets, and the project folder they and their arguments belong to. */
 export interface BuildServerModel {
     projectDir: string;
-    targets: readonly BuildGraphTarget[];
+    targets: readonly BuildServerTarget[];
 }
 
 export interface BuildServerOptions {
@@ -105,7 +111,7 @@ export async function startBuildServer(model: BuildServerModel, options: BuildSe
     let current = JSON.parse(serialized) as BuildServerModel;
     let disposed = false;
 
-    const targetFor = (uri: unknown): BuildGraphTarget | undefined => current.targets.find((target) => targetUri(target.name) === uri);
+    const targetFor = (uri: unknown): BuildServerTarget | undefined => current.targets.find((target) => targetUri(target.name) === uri);
 
     const server = net.createServer((socket) => {
         const connection = createMessageConnection(new SocketMessageReader(socket), new SocketMessageWriter(socket));
@@ -136,7 +142,7 @@ export async function startBuildServer(model: BuildServerModel, options: BuildSe
                 id: { uri: targetUri(target.name) },
                 displayName: target.name,
                 baseDirectory: pathToFileURL(current.projectDir).href,
-                tags: [],
+                tags: target.dependency ? ['dependency'] : [],
                 capabilities: { canCompile: true, canTest: false, canRun: false, canDebug: false },
                 languageIds: ['swift'],
                 dependencies: target.dependencies.map((name) => ({ uri: targetUri(name) }))

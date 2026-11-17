@@ -1,0 +1,66 @@
+{
+  "default-configuration": "Release",
+  "configurations": [
+    "Debug",
+    "Release",
+  ],
+  "localizations": {
+    "development": "en",
+    "supported": [
+      "Base",
+    ],
+  },
+  "packages": [
+    {
+      "kind": "local",
+      "path": "MacroKit",
+    },
+  ],
+  "files": [
+    { "kind": "folder", "path": "User", "target-membership": [ "MacroUser" ] },
+    {
+      "kind": "group",
+      "name": "Products",
+      "children": [
+        { "path": "<PRODUCTS>/MacroUser.framework", "id": "AA00000000000000000000A1", "type": "wrapper.framework", "index": false },
+      ],
+    },
+  ],
+  "targets": [
+    {
+      "name": "MacroUser",
+      "id": "AA00000000000000000000B1",
+      "product": "Products/MacroUser.framework",
+      "product-type": "framework",
+      "dependencies": [
+        { "kind": "package", "package": "MacroKit", "product-name": "MacroKit" },
+      ],
+      "build-phases": [
+        "compile-sources",
+        "frameworks",
+        "resources",
+      ],
+      "package-product-members": [
+        {
+          "package": "MacroKit",
+          "product-name": "MacroKit",
+          "build-phase": { "build-phase": "frameworks" },
+        },
+      ],
+      "build-settings": {
+        "DEFINES_MODULE": "YES",
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "PRODUCT_BUNDLE_IDENTIFIER": "com.example.macro.user",
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "SWIFT_VERSION": "5.0",
+      },
+    },
+  ],
+  "build-settings": {
+    "IPHONEOS_DEPLOYMENT_TARGET": "17.0",
+    "SDKROOT": "iphoneos",
+    "SWIFT_ACTIVE_COMPILATION_CONDITIONS[config=Debug]": "DEBUG $(inherited)",
+  },
+  "last-upgrade": "27.0",
+  "last-swift-update": "27.0",
+}

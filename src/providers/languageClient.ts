@@ -15,14 +15,16 @@ import type { DestinationType } from '../types/interfaces';
 import { buildGraph } from '../buildServer/buildGraph';
 import type { BuildGraphTarget } from '../buildServer/buildGraph';
 import { createPrepare } from '../buildServer/prepare';
-import type { BackgroundBuild } from '../buildServer/prepare';
+import type { BackgroundBuild, BuildOutput } from '../buildServer/prepare';
+import { applyRecord, createArgumentsStore, createDriverReader, emptyRecord, packageTargets, translationFingerprint } from '../buildServer/xcodeArguments';
+import type { ArgumentsRecord, ModelTarget } from '../buildServer/xcodeArguments';
 import { startBuildServer } from '../buildServer/server';
 import type { BuildServer, BuildServerModel } from '../buildServer/server';
 import {
-    currentCoreDataSources, derivedSourcesPathForWorkspace, generateCoreDataClasses, pruneStaleDerivedSources, writeWorkspaceMarker
+    currentCoreDataSources, derivedSourcesPathForWorkspace, generateCoreDataClasses, pruneStaleDerivedSources, workspaceKey, writeWorkspaceMarker
 } from '../utils/coreDataCodegen';
 import type { CoreDataTarget } from '../utils/coreDataCodegen';
-import { indexPathForWorkspace, productDirForDestination, productsRootForScheme } from '../utils/destination';
+import { derivedDataBasePath, derivedDataPathForScheme, indexPathForWorkspace, productDirForDestination, productsRootForScheme } from '../utils/destination';
 import type { UserActivity } from '../utils/userActivity';
 import { compareVersions, detectSwiftToolsVersion, isXcodeFirstLaunchComplete } from '../utils/version';
 
@@ -403,7 +405,25 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         }
     };
 
-    /** The server's model for the stored selection: the graph, with the Core Data classes `coreDataClasses` gives. */
+    // Xcode's own arguments, read from the output of the builds that run through VSXcode and kept per DerivedData.
+    const moduleCachePath = path.join(indexRoot, 'ModuleCache');
+    const hostArchitecture = os.arch() === 'x64' ? 'x86_64' : 'arm64';
+    const recorded = createArgumentsStore(derivedDataBasePath(), workspaceKey(root), log);
+    /** Counts the builds whose lines changed a record: what was read from the disk for a record holds until then. */
+    let recordings = 0;
+    let packagesHeld: { key: string; targets: ModelTarget[] } | undefined;
+    /** What VSXcode translates from the project file, as of the last computation: the model before Xcode's arguments. */
+    let translated: BuildGraphTarget[] = [];
+    let translation = '';
+    /** How many of the model's targets have Xcode's arguments, as of the last computation. */
+    let fromXcode = 0;
+    /** The workspace project's name as Xcode's lines give it. */
+    const projectNameOf = (projectFilePath: string): string => path.basename(path.dirname(projectFilePath), '.xcodeproj');
+
+    /**
+     * The server's model for the stored selection: the graph, with the Core Data classes `coreDataClasses` gives, and
+     * with Xcode's arguments in place of the translated ones where a build recorded them and they still hold.
+     */
     const computeModel = async (generate: boolean): Promise<{ model: BuildServerModel; destination: DestinationType; pending: boolean }> => {
         const selection = options.selection();
         if (!selection) {
@@ -418,9 +438,9 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                 destination: selection.destination,
                 developerDir: options.developerDir,
                 productsRoot: productsRootForScheme(selection.schemeName),
-                moduleCachePath: path.join(indexRoot, 'ModuleCache'),
+                moduleCachePath,
                 toolchainSwiftVersion: toolchain.swiftVersion,
-                hostArchitecture: os.arch() === 'x64' ? 'x86_64' : 'arm64',
+                hostArchitecture,
                 generatedSources,
                 logger: note
             });
@@ -434,10 +454,30 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         if (classes.generated.size > 0) {
             graph = graphWith(classes.generated);
         }
-        return { model: { projectDir: root, targets: graph }, destination: selection.destination, pending: classes.pending };
+        translated = graph;
+        translation = JSON.stringify(graph);
+        const derivedData = derivedDataPathForScheme(selection.schemeName);
+        const record: ArgumentsRecord = recorded.record(derivedData) ?? emptyRecord();
+        const applying = {
+            projectName: projectNameOf(selection.projectFilePath),
+            productsRoot: productsRootForScheme(selection.schemeName),
+            destinationFolder: productDirForDestination(selection.destination),
+            hostArchitecture,
+            moduleCachePath,
+            workspaceFolder: root
+        };
+        // Which of a record's files exist is looked at when the record or the destination changes, not at every refresh.
+        const key = [derivedData, applying.destinationFolder, recordings].join('\n');
+        if (packagesHeld?.key !== key) {
+            packagesHeld = { key, targets: packageTargets(record, applying) };
+        }
+        const applied = applyRecord(graph, record, packagesHeld.targets, applying);
+        fromXcode = applied.fromXcode;
+        return { model: { projectDir: root, targets: applied.targets }, destination: selection.destination, pending: classes.pending };
     };
 
     const first = await computeModel(false);
+    const servedFromXcode = fromXcode;
     await writeWorkspaceMarker(indexRoot, root);
     let model = first.model;
     let stopped = false;
@@ -457,6 +497,33 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     };
     // Set once the client runs: the notice needs the build server and the client, and both need the coordinator first.
     let lookAgain: () => void = () => undefined;
+    // Until then a refresh that is asked for is owed: the listener is there before SourceKit-LSP starts, so a build of
+    // the user's can end, and its lines be filed, while it starts.
+    let owedRefresh: string | undefined;
+    let refreshFor: (reason: string) => void = (reason) => { owedRefresh = reason; };
+    /**
+     * Reads one build's output for the Swift driver's lines. When the build has ended they are filed with what VSXcode
+     * translated for each target when the build began, and a record they changed is served with the next refresh.
+     */
+    const buildOutput = (): BuildOutput => {
+        const reader = createDriverReader();
+        const fingerprints = new Map(translated.map((target) => [target.name, translationFingerprint(target)]));
+        const selection = options.selection();
+        return {
+            write: (bytes) => reader.write(bytes),
+            ended: () => {
+                if (!stopped && selection && reader.blocks.length > 0) {
+                    void recorded.file(reader.blocks, fingerprints, projectNameOf(selection.projectFilePath)).then((changed) => {
+                        if (changed && !stopped) {
+                            recordings += 1;
+                            refreshFor('[xcode-arguments]');
+                        }
+                    });
+                }
+                return { errors: reader.errors, driverLines: reader.blocks.length };
+            }
+        };
+    };
     const preparing = createPrepare({
         build: backgroundBuild,
         cwd: root,
@@ -464,6 +531,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         busy: () => options.userActivity.active || vscode.debug.activeDebugSession !== undefined,
         firstLaunchComplete: isXcodeFirstLaunchComplete,
         lookAgain: () => lookAgain(),
+        output: buildOutput,
         log
     });
 
@@ -480,8 +548,28 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     let serving = false;
     // Before SourceKit-LSP starts and can ask to prepare: from here a build of the user's finds a background build to stop.
     const stopListening = options.userActivity.listen({
-        starting: () => preparing.userStarting(),
-        ended: (kind, token, ranToItsEnd) => preparing.userEnded(kind, token, ranToItsEnd)
+        starting: () => {
+            const started = preparing.userStarting();
+            // A failing reader never keeps the build from starting, nor its end from being taken in.
+            let output: BuildOutput | undefined;
+            try {
+                output = buildOutput();
+            } catch {
+                output = undefined;
+            }
+            const reader = output;
+            return { ready: started.ready, token: { count: started.token, output: reader }, output: reader && ((bytes) => reader.write(bytes)) };
+        },
+        ended: (kind, token, ranToItsEnd) => {
+            // Missing for an activity that began before this support listened.
+            const held = token as { count: number; output?: BuildOutput } | undefined;
+            try {
+                held?.output?.ended();
+            } catch {
+                // As above.
+            }
+            preparing.userEnded(kind, held?.count, ranToItsEnd);
+        }
     });
     // Also fires when the session changes to none: the end of a debug session, whatever else VS Code reports about it.
     const debugSessions = vscode.debug.onDidChangeActiveDebugSession(() => preparing.settle());
@@ -522,9 +610,12 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         if (vscode.extensions.getExtension('ms-vscode.cpptools')?.isActive !== true) {
             languages.push('c', 'cpp');
         }
+        // Package checkouts lie in each scheme's DerivedData; their files are package targets once a build compiled them.
+        const inCheckouts = { baseUri: vscode.Uri.file(derivedDataBasePath()).toString(), pattern: '*/SourcePackages/checkouts/**' };
         const documentSelector = [
             { scheme: REFERENCE_DOCUMENT_SCHEME, language: 'swift' },
-            ...languages.map((language) => ({ scheme: 'file', language, pattern: inFolder }))
+            ...languages.map((language) => ({ scheme: 'file', language, pattern: inFolder })),
+            { scheme: 'file', language: 'swift', pattern: inCheckouts }
         ];
         // Later registrations name a bare language; without narrowing to this client's entries they'd follow every Swift file the window opens.
         const keptToFolder = (selector: DocumentSelector): DocumentSelector => {
@@ -565,7 +656,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         started.registerFeature(activeDocument);
         await started.start();
         serving = true;
-        log(`[language] sourcekit-lsp (process ${started.serverProcess?.pid ?? 'unknown'}) serves ${workspaceFolder.name} from VSXcode's build server: ${first.model.targets.length} target(s) for ${first.destination}, Swift ${toolchain.swiftVersion}; formatting left to VSXcode: ${leftOut.join(', ') || 'nothing to leave out'}`);
+        log(`[language] sourcekit-lsp (process ${started.serverProcess?.pid ?? 'unknown'}) serves ${workspaceFolder.name} from VSXcode's build server: ${first.model.targets.length} target(s)${servedFromXcode > 0 ? `, ${servedFromXcode} with Xcode's arguments` : ''} for ${first.destination}, Swift ${toolchain.swiftVersion}; formatting left to VSXcode: ${leftOut.join(', ') || 'nothing to leave out'}`);
         started.onDidChangeState((event) => {
             if (serving && event.newState === library.State.Running) {
                 log(`[language] sourcekit-lsp is running again (process ${started.serverProcess?.pid ?? 'unknown'})`);
@@ -601,6 +692,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         // The reason of the request that waits for the refresh under way; later ones replace it.
         let queued: string | undefined;
         let builtBy = backgroundBuild()?.commandLine;
+        let builtFrom = translation;
         const refreshOnce = async (reason: string): Promise<void> => {
             try {
                 const next = await computeModel(true);
@@ -609,13 +701,15 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                 }
                 model = next.model;
                 const differed = server.update(model);
-                // A build of another model, or by another command (a changed selection), has other output.
+                // A build of another translation, or by another command (a changed selection), has other output. A model
+                // that differs only through the arguments a build recorded is that build's own doing, and no change.
                 const command = backgroundBuild()?.commandLine;
-                if (differed || command !== builtBy) {
+                if (translation !== builtFrom || command !== builtBy) {
                     preparing.changed();
                 }
                 builtBy = command;
-                log(`[language] ${reason}: build graph refreshed, ${model.targets.length} target(s), ${differed ? 'changed' : 'unchanged'}`);
+                builtFrom = translation;
+                log(`[language] ${reason}: build graph refreshed, ${model.targets.length} target(s)${fromXcode > 0 ? `, ${fromXcode} with Xcode's arguments` : ''}, ${differed ? 'changed' : 'unchanged'}`);
             } catch (error) {
                 log(`[language] ${reason}: the build graph was not refreshed: ${messageOf(error)}`);
             }
@@ -692,6 +786,10 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             }, Math.max(0, Math.min(DISK_QUIET_MS, diskSince + DISK_CAP_MS - now)));
         };
 
+        refreshFor = (reason: string): void => { void refresh(reason); };
+        if (owedRefresh !== undefined) {
+            void refresh(owedRefresh);
+        }
         // Classes the start left out are generated now and reach the server with one notice.
         if (first.pending) {
             void refresh('[models]');
@@ -713,6 +811,8 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                 // build folder once this has resolved, which is after the build's process is gone. The listener stays
                 // until then, so a build of the user's that starts meanwhile still waits for that process.
                 debugSessions.dispose();
+                // From here nothing is filed or written, and a write under way is awaited: the caller may delete its DerivedData.
+                const written = recorded.stop();
                 const built = preparing.dispose().then(stopListening);
                 // A refresh under way finishes first, momc included: nothing then writes while the caller deletes.
                 await refreshing;
@@ -724,7 +824,8 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                         ? started.stop(STOP_TIMEOUT_MS).then(undefined, (error) => log(`[language] stopping SourceKit-LSP: ${messageOf(error)}`))
                         : undefined,
                     server.dispose(),
-                    built
+                    built,
+                    written
                 ]);
                 // A stop that timed out mid-index leaves the process alive; the caller may delete its index next.
                 await exited(serverProcess);
@@ -736,7 +837,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         // `serving` is unset, so the connection that closes with the process restarts nothing.
         client?.serverProcess?.kill();
         // The listener goes last: a build of the user's that starts meanwhile still waits for a build being stopped.
-        await Promise.all([server.dispose(), preparing.dispose().then(stopListening)]);
+        await Promise.all([server.dispose(), preparing.dispose().then(stopListening), recorded.stop()]);
         throw error;
     }
 }

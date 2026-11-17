@@ -12,10 +12,15 @@
  *
  * One case runs without the variable: a model with generated classes must still reach Package.swift as before.
  *
- * The background builds are checked on a temp copy of the check's own project (scripts/fixtures/background-build/),
- * whose build waits in a script phase while a marker file exists: with a debug session active nothing is built, the
- * session's end starts the build that is owed, its end makes the client name the active document again until a
- * prepare request comes, and Clean DerivedData and the extension's deactivate stop a running build before they go on.
+ * The background builds, and what VSXcode keeps of the compiler arguments Xcode prints, are checked on a temp copy of
+ * the check's own project (scripts/fixtures/background-build/), whose build waits in a script phase while a marker
+ * file exists (at the start of its second target for one marker, at the end of its main target for another): with a
+ * debug session active nothing is built; the session's end starts the build that is owed; that build's lines give
+ * the targets it compiled Xcode's own arguments and add the package's target, and no build follows; a build whose
+ * lines say what is kept makes the client name the active document again until a prepare request comes; a
+ * project-file change puts a target's translation back until a build has compiled it again; a failed build's error
+ * is named in the log; a second activation serves what the first kept; and Clean DerivedData and the extension's
+ * deactivate stop a running build before they go on, and keep nothing it printed.
  *
  * momc, xcodebuild -list and those builds run for real, so a full Xcode with Swift 6.4 or later is required. The
  * index and codegen folders the temp workspaces get under ~/Library/Developer/VSCode are removed. Clean DerivedData
@@ -36,7 +41,8 @@ const { runSteps } = require('./lib/extension-harness.js');
 const REPO = path.resolve(__dirname, '..');
 const OUT = path.join(REPO, 'out');
 const { indexPathForWorkspace, derivedDataPathForScheme, derivedDataBasePath } = require(path.join(OUT, 'utils', 'destination.js'));
-const { derivedSourcesPathForWorkspace } = require(path.join(OUT, 'utils', 'coreDataCodegen.js'));
+const { derivedSourcesPathForWorkspace, workspaceKey } = require(path.join(OUT, 'utils', 'coreDataCodegen.js'));
+const { readRecord, recordFile } = require(path.join(OUT, 'buildServer', 'xcodeArguments.js'));
 
 const PROJECT = 'SyncApp.xcodeproj/project.xcproj';
 const SYNC_APP = fs.readFileSync(path.join(__dirname, 'fixtures', 'xcproj', 'synchronized.xcproj.txt'), 'utf8');
@@ -340,16 +346,22 @@ function backgroundBuilds() {
     const SCHEME = 'VSXcodeCheckMain';
     const schemeFolder = derivedDataPathForScheme(SCHEME);
 
-    // The check's own project: its build waits in a script phase while the marker exists.
+    // The check's own project. Its build waits in a script phase while a marker exists: at its start, before anything
+    // is compiled, for the first marker, and at its end, after every target has been compiled, for the second.
+    // xcodebuild prints no other task's lines while a script phase runs, so only a build that waits at its end has
+    // printed what it compiled.
     const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-language-support-')));
     const workspace = { root, statePath: path.join(root, '..', `${path.basename(root)}-state.json`) };
     const marker = path.join(root, '..', `${path.basename(root)}-wait`);
+    const afterMarker = `${marker}-after`;
     const write = (relative, contents) => {
         fs.mkdirSync(path.dirname(path.join(root, relative)), { recursive: true });
         fs.writeFileSync(path.join(root, relative), contents);
     };
     const fixture = path.join(__dirname, 'fixtures', 'background-build');
-    write('VSXcodeCheck.xcodeproj/project.xcproj', replaceOnce(fs.readFileSync(path.join(fixture, 'VSXcodeCheck.xcproj.txt'), 'utf8'), '__WAIT_MARKER__', marker));
+    const PROJECT_FILE = 'VSXcodeCheck.xcodeproj/project.xcproj';
+    const project = replaceOnce(replaceOnce(fs.readFileSync(path.join(fixture, 'VSXcodeCheck.xcproj.txt'), 'utf8'), '__WAIT_MARKER__', marker), '__WAIT_AFTER_MARKER__', afterMarker);
+    write(PROJECT_FILE, project);
     const sources = {
         ...JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'build-server', 'sources.json'), 'utf8')).files,
         ...JSON.parse(fs.readFileSync(path.join(fixture, 'sources.json'), 'utf8')).files
@@ -362,12 +374,26 @@ function backgroundBuilds() {
     // whose own command line must not match.
     const named = ['xcodebuild.*DerivedData', SCHEME];
     const sentinel = [base, SCHEME, 'put-there-by-the-check'];
-    const saved = (count) => ({
-        kind: 'fire', write: { relative: 'Kit/Kit.swift', contents: `${sources['Kit/Kit.swift']}// saved ${count}\n` }, glob: '**/*', event: 'change', relative: 'Kit/Kit.swift'
-    });
+    const MAIN = 'VSXcodeCheckMain';
+    const KIT = 'VSXcodeCheckKit';
+    const PROBE = 'VSXcodeCheckProbe';
+    const PACKAGE = 'VSXcodeCheckPackage/VSXcodeCheckPackage';
+    const USES = 'Main/UsesKit.swift';
+    const GREETER = 'VSXcodeCheckPackage/Sources/VSXcodeCheckPackage/Greeter.swift';
+    const WORDS = 'VSXcodeCheckPackage/Sources/VSXcodeCheckPackage/Words.swift';
+    const change = (relative, contents) => ({ kind: 'fire', write: { relative, contents }, glob: '**/*', event: 'change', relative });
+    const saved = (count) => change('Kit/Kit.swift', `${sources['Kit/Kit.swift']}// saved ${count}\n`);
     const sessionEnds = (untilLog) => [{ kind: 'debug', active: true }, { kind: 'debug', active: false, untilLog }];
     const STARTED = 'background build started';
     const ENDED = 'background build ended';
+    const RECORDED = '\\[xcode-arguments\\]: build graph refreshed';
+    // What VSXcode keeps of Xcode's arguments for this workspace, in the scheme's build folder.
+    const recordPath = recordFile(schemeFolder, workspaceKey(root));
+    const recordParts = [base, SCHEME, path.relative(schemeFolder, recordPath)];
+    // The main target gets one more compilation condition: what VSXcode translates for it changes.
+    const withCondition = replaceOnce(project, '"PRODUCT_BUNDLE_IDENTIFIER": "com.example.check.main",',
+        '"PRODUCT_BUNDLE_IDENTIFIER": "com.example.check.main",\n        "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "EXTRA $(inherited)",');
+    const clean = { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', inputs: [`Clean "${SCHEME}"`], answers: [{ answer: 'Delete', when: `scheme "${SCHEME}"` }] };
     try {
         // A first activation stores the selection; with a debug session active it builds nothing.
         const [stored] = runSteps(workspace, [{ kind: 'activate' }], { environment: IN_MEMORY, languageClient: { debugSession: true } });
@@ -383,73 +409,179 @@ function backgroundBuilds() {
             /*  0 */ { kind: 'activate' },
             /*  1 */ { kind: 'debug', active: false, untilLog: STARTED },
             /*  2 */ { kind: 'processes', named },
-            /*  3 */ { kind: 'file', remove: marker, untilLog: ENDED },
+            /*  3 */ { kind: 'file', remove: marker, untilLog: RECORDED },
             /*  4 */ saved(1),
             /*  5, 6 */ ...sessionEnds(ENDED),
-            /*  7 */ { kind: 'file', write: marker },
-            /*  8 */ saved(2),
-            /*  9, 10 */ ...sessionEnds(STARTED),
-            /* 11 */ { kind: 'file', write: sentinel },
-            /* 12 */ { kind: 'processes', named },
-            /* 13 */ { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', inputs: [`Clean "${SCHEME}"`], answers: [{ answer: 'Delete', when: `scheme "${SCHEME}"` }] },
-            /* 14 */ { kind: 'processes', named },
-            /* 15 */ saved(3),
-            /* 16, 17 */ ...sessionEnds(STARTED),
-            /* 18 */ { kind: 'processes', named },
-            /* 19 */ { kind: 'deactivate' },
-            /* 20 */ { kind: 'processes', named }
+            /*  7 */ saved(2),
+            /*  8, 9 */ ...sessionEnds(ENDED),
+            /* 10 */ { kind: 'fire', write: { relative: PROJECT_FILE, contents: withCondition }, glob: '**/*.xcproj', event: 'change', relative: PROJECT_FILE },
+            /* 11, 12 */ ...sessionEnds(RECORDED),
+            /* 13 */ change(USES, `${sources[USES]}let broken: Int = "text"\n`),
+            /* 14, 15 */ ...sessionEnds(ENDED),
+            /* 16 */ change(USES, sources[USES]),
+            /* 17 */ { kind: 'deactivate' }
         ], {
-            environment: IN_MEMORY, timeoutMs: 420000,
-            // It asks to prepare at its first start, and from the second notice on whenever the active document is named.
-            languageClient: { debugSession: true, activeDocument: 'Main/UsesKit.swift', prepareAtStart: 1, prepareOnNameFromNotice: 2, watchGone: sentinel }
+            environment: IN_MEMORY, timeoutMs: 600000,
+            // It asks to prepare at its first start, after the second notice (the one a changed model brings, after
+            // which SourceKit-LSP prepares by itself), and from the fourth notice on whenever the active document is named.
+            languageClient: { debugSession: true, activeDocument: USES, prepareAtStart: 1, prepareOnNoticeNumber: 2, prepareOnNameFromNotice: 4 }
         });
         noCrash(results, 'background builds');
-        const logOf = (index) => (results[index] && results[index].log) || [];
-        const has = (index, pattern) => logOf(index).some((line) => pattern.test(line));
-        const count = (index) => (((results[index] || {}).events || []).find((event) => event.type === 'processes') || {}).count;
+        let logOf = (index) => (results[index] && results[index].log) || [];
+        let has = (index, pattern) => logOf(index).some((line) => pattern.test(line));
+        let count = (index) => (((results[index] || {}).events || []).find((event) => event.type === 'processes') || {}).count;
         const names = (index) => events(results[index] || {}, 'sent').filter((event) => event.method === 'window/didChangeActiveDocument');
+        // Every target of a view, where the other cases look at the one target of their project.
+        const targetsOf = (result) => events(result || {}, 'view').map((event) => event.targets);
+        const lastTargets = (result) => targetsOf(result).pop();
+        const target = (view, name) => (view || []).find((entry) => entry.name === name) || {};
+        const shape = (view) => (view || []).map((entry) => `${entry.name}${entry.fromXcode ? ' (Xcode)' : ''}`).join(', ');
 
         report(events(results[0], 'prepare answered').length === 1 && !has(0, /background build/),
             'with a debug session active a prepare request is answered and nothing is built');
+        const atStart = lastTargets(results[0]);
+        report(atStart !== undefined && atStart.length === 3 && atStart.every((entry) => entry.fromXcode === false),
+            'the three targets have the arguments VSXcode translates', shape(atStart));
         report(has(1, /background build started: your build or run ended and the workspace changed meanwhile/) && count(2) > 0,
             'the session changing to none starts the build that is owed', `${count(2)} xcodebuild process(es) for the build folder`);
 
-        const first = names(3);
-        const notice = events(results[3], 'notice')[0];
-        const after = notice ? first.filter((event) => event.at >= notice.at).map((event) => event.at - first[0].at) : [];
-        report(has(3, /background build ended: exit 0/) && events(results[3], 'notice').length === 1, 'when it ends one change notice goes out',
-            logOf(3).filter((line) => /background build/.test(line)).join(' | ').slice(0, 160));
-        report(first.length === 3 && first.every((event) => event.document === 'Main/UsesKit.swift') && after[1] >= 200 && after[1] < 700 && after[2] >= 900 && after[2] < 2000
-            && events(results[3], 'prepare asked').length === 0,
+        // The first build: its lines are new to the record.
+        const recorded = lastTargets(results[3]);
+        report(has(3, /background build ended: exit 0/) && events(results[3], 'notice').length === 2,
+            'when it ends two change notices go out: the one that makes open files look again, and the changed arguments\'',
+            logOf(3).filter((line) => /background build|build graph/.test(line)).join(' | ').slice(0, 220));
+        report(has(3, /\[xcode-arguments\]: build graph refreshed, 4 target\(s\), 3 with Xcode's arguments, changed/)
+            && target(recorded, MAIN).fromXcode === true && target(recorded, KIT).fromXcode === true && target(recorded, PROBE).fromXcode === false,
+            "the targets the build compiled now have Xcode's own arguments, the one it didn't keeps the translation", shape(recorded));
+        const ofPackage = target(recorded, PACKAGE);
+        report(same(ofPackage.sources, [GREETER, WORDS]) && ofPackage.fromXcode === true && same(ofPackage.tags, []) && (target(recorded, MAIN).dependencies || []).includes(PACKAGE)
+            && !(target(recorded, KIT).dependencies || []).includes(PACKAGE),
+            "the package's target has joined, with its two files named as the workspace names them, and the target that uses the package depends on it",
+            `${(ofPackage.sources || []).join(', ')}; ${MAIN} depends on ${(target(recorded, MAIN).dependencies || []).join(', ')}`);
+        const caches = new Set((recorded || []).map((entry) => entry.moduleCache));
+        report(caches.size === 1 && String([...caches][0]).startsWith(indexPathForWorkspace(root)), "every target, Xcode's arguments or not, uses the workspace's own module cache");
+        report(events(results[3], 'prepare answered').length === 1 && !has(3, /background build started/) && !has(4, /background build started/),
+            'the prepare request that follows the changed arguments is answered, and no build follows: nothing changed that a build would take up',
+            `${events(results[3], 'prepare answered').length} request(s) answered`);
+        const kept = readRecord(recordPath);
+        const keptFor = Object.keys(kept.folders['Debug-iphonesimulator'] || {}).map((key) => key.split('\t').slice(0, 2).join('/')).sort();
+        report(same(keptFor, [`VSXcodeCheck/${KIT}`, `VSXcodeCheck/${MAIN}`, PACKAGE].sort()), "the lines are kept in the scheme's build folder, in a file named for this workspace",
+            `${path.relative(schemeFolder, recordPath)}: ${keptFor.join(', ')}`);
+
+        // The second: its lines say what the record holds.
+        // The name and the notice travel on different connections: which of the two the stand-in gets first is open.
+        const first = names(6);
+        const notice = events(results[6], 'notice')[0];
+        const after = notice && first.length > 0 && Math.abs(notice.at - first[0].at) < 200 ? first.map((event) => event.at - first[0].at) : [];
+        report(has(6, /background build ended: exit 0/) && events(results[6], 'notice').length === 1 && !has(6, /build graph refreshed/),
+            'a build whose lines say what is kept brings one change notice and no refresh',
+            logOf(6).filter((line) => /background build|build graph/.test(line)).join(' | ').slice(0, 200));
+        report(first.length === 3 && first.every((event) => event.document === USES) && after[1] >= 200 && after[1] < 700 && after[2] >= 900 && after[2] < 2000
+            && events(results[6], 'prepare asked').length === 0,
             'and with no prepare request following, the active document is named three times: at once, 250 ms and 1 s later',
             `${first.length} time(s), ${after.map((ms) => `+${ms} ms`).join(', ')}`);
 
         // The stand-in gets the name before the notice it belongs to (the notice comes over the socket), so the first
         // name prepares nothing; the one 250 ms later finds the notice taken and brings the prepare request.
-        const second = names(6);
+        const second = names(9);
         const gap = second.length > 1 ? second[1].at - second[0].at : -1;
-        report(has(6, /background build ended: exit 0/) && events(results[6], 'notice').length === 1 && second.length === 2 && gap >= 200 && gap < 700
-            && events(results[6], 'prepare answered').length === 1,
+        report(has(9, /background build ended: exit 0/) && events(results[9], 'notice').length === 1 && second.length === 2 && gap >= 200 && gap < 700
+            && events(results[9], 'prepare answered').length === 1,
             'a name that arrives before its notice prepares nothing, the next one brings the prepare request, and it is not named a third time',
-            `${second.length} time(s), +${gap} ms, ${events(results[6], 'prepare answered').length} request(s) answered`);
+            `${second.length} time(s), +${gap} ms, ${events(results[9], 'prepare answered').length} request(s) answered`);
         report(!has(4, /build graph refreshed/) && events(results[4], 'notice').length === 0, 'the saved file itself brought no refresh and no notice');
 
-        const sequence = (results[13] || {}).sequence || [];
+        // The project file changes what VSXcode translates for the main target.
+        const translatedAgain = lastTargets(results[10]);
+        report(target(translatedAgain, MAIN).fromXcode === false && (target(translatedAgain, MAIN).conditions || []).includes('EXTRA')
+            && target(translatedAgain, KIT).fromXcode === true && target(translatedAgain, PACKAGE).fromXcode === true
+            && has(10, /build graph refreshed, 4 target\(s\), 2 with Xcode's arguments, changed/),
+            'a project-file change that alters a target\'s flags puts its translation back, and leaves the other targets Xcode\'s arguments',
+            `${shape(translatedAgain)}; ${(target(translatedAgain, MAIN).conditions || []).join(' ')}`);
+        const compiledAgain = lastTargets(results[12]);
+        report(has(12, /background build started: your build or run ended and the workspace changed meanwhile/) && target(compiledAgain, MAIN).fromXcode === true
+            && (target(compiledAgain, MAIN).conditions || []).includes('EXTRA'),
+            "until the next build has compiled the target: then Xcode's arguments are back, with the change",
+            `${shape(compiledAgain)}; ${(target(compiledAgain, MAIN).conditions || []).join(' ')}`);
+
+        const failed = logOf(15).find((line) => /background build ended/.test(line)) || '';
+        report(/background build ended: exit 65 after [\d.]+ s: .*UsesKit\.swift:\d+:\d+: error: cannot convert value of type 'String' to specified type 'Int'/.test(failed),
+            "a build that fails names the first error of its output in VSXcode's log", failed.replace(root, '<workspace>').slice(0, 220));
+
+        // ── A second activation: the lines kept by the first serve from the first answer on ──
+        // The package's objects, wherever this Xcode puts them: one is rewritten when the package's file is compiled.
+        const objects = [];
+        const walk = (folder) => {
+            for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+                const full = path.join(folder, entry.name);
+                if (entry.isDirectory()) { walk(full); } else if (entry.name.endsWith('.o') && full.includes('VSXcodeCheckPackage.build')) { objects.push(full); }
+            }
+        };
+        walk(path.join(schemeFolder, 'Build', 'Intermediates.noindex'));
+        const inParts = (file) => [base, SCHEME, path.relative(schemeFolder, file)];
+        // From here a build waits at its end: it has compiled what changed and printed the lines.
+        fs.writeFileSync(afterMarker, '');
+        const again = runSteps(workspace, [
+            /*  0 */ { kind: 'activate' },
+            // A save that changes code: the compiler leaves an object file alone whose contents a save doesn't change.
+            /*  1 */ change(GREETER, `${sources[GREETER]}public let vsxcodeCheckSaved = 1\n`),
+            /*  2, 3 */ ...sessionEnds(STARTED),
+            /*  4 */ { kind: 'file', untilNewer: { files: objects.map(inParts), than: path.join(root, GREETER) } },
+            /*  5 */ { kind: 'file', write: sentinel },
+            /*  6 */ { kind: 'processes', named },
+            /*  7 */ clean,
+            /*  8 */ { kind: 'processes', named },
+            /*  9 */ { kind: 'file', exists: [recordParts, [base, SCHEME]] },
+            /* 10 */ saved(3),
+            /* 11, 12 */ ...sessionEnds(STARTED),
+            /* 13 */ { kind: 'file', untilNewer: { files: objects.map(inParts), than: path.join(root, 'Kit/Kit.swift') } },
+            /* 14 */ { kind: 'processes', named },
+            /* 15 */ { kind: 'deactivate' },
+            /* 16 */ { kind: 'processes', named }
+        ], {
+            environment: IN_MEMORY, timeoutMs: 420000,
+            languageClient: { debugSession: true, activeDocument: USES, prepareAtStart: 1, watchGone: sentinel }
+        });
+        noCrash(again, 'background builds, the second activation');
+        logOf = (index) => (again[index] && again[index].log) || [];
+        has = (index, pattern) => logOf(index).some((line) => pattern.test(line));
+        count = (index) => (((again[index] || {}).events || []).find((event) => event.type === 'processes') || {}).count;
+
+        const served = targetsOf(again[0])[0];
+        report(target(served, MAIN).fromXcode === true && (target(served, MAIN).conditions || []).includes('EXTRA') && target(served, KIT).fromXcode === true
+            && same(target(served, PACKAGE).sources, [GREETER, WORDS]) && target(served, PROBE).fromXcode === false
+            && has(0, /serves .* from VSXcode's build server: 4 target\(s\), 3 with Xcode's arguments for simulator/),
+            "a second activation serves Xcode's arguments and the package's target from its first answer", shape(served));
+
+        const sequence = (again[7] || {}).sequence || [];
         const stopped = sequence.findIndex((entry) => /log: .*background build stopped after [\d.]+ s: the language support stops/.test(entry));
         const gone = sequence.indexOf('gone');
-        report(count(12) > 0 && stopped !== -1 && gone !== -1 && stopped < gone,
-            'Clean DerivedData stops the running build before it deletes the build folder', `${count(12)} process(es) before; stopped at ${stopped}, deleted at ${gone} of ${sequence.length}`);
-        report(count(14) === 0 && !fs.existsSync(path.join(...sentinel)), 'no xcodebuild runs for the build folder when the command returns, and what the folder held is gone',
-            `${count(14)} process(es)`);
-        report(same(events(results[13]).filter((event) => ['stop', 'starting', 'started'].includes(event.what)).map((event) => event.what), ['stop', 'starting', 'started']),
-            'and one new start follows', events(results[13]).map((event) => event.what).join(', '));
+        const linesRead = (line) => Number((/the language support stops; (\d+) driver line\(s\) read/.exec(line || '') || [])[1]);
+        const read = linesRead(sequence[stopped]);
+        const compiled = ((again[4] || {}).events || []).find((event) => event.type === 'newer') || {};
+        report(count(6) > 0 && stopped !== -1 && gone !== -1 && stopped < gone,
+            'Clean DerivedData stops the running build before it deletes the build folder', `${count(6)} process(es) before; stopped at ${stopped}, deleted at ${gone} of ${sequence.length}`);
+        report(compiled.found === true && read >= 1, "that build had compiled the package's changed file and printed its driver line, which the stopped build's log line counts",
+            `${read} driver line(s) read`);
+        const left = ((again[9] || {}).events || []).find((event) => event.type === 'exists') || { found: [] };
+        report(count(8) === 0 && !fs.existsSync(path.join(...sentinel)) && same(left.found, [false, false]),
+            'when the command returns no xcodebuild runs for the build folder, and neither the folder nor the kept arguments are there: a stopped build files nothing',
+            `${count(8)} process(es); the file ${left.found[0] ? 'exists' : 'is gone'}, the folder ${left.found[1] ? 'exists' : 'is gone'}`);
+        const afterClean = lastTargets(again[7]);
+        report(same(events(again[7]).filter((event) => ['stop', 'starting', 'started'].includes(event.what)).map((event) => event.what), ['stop', 'starting', 'started'])
+            && afterClean !== undefined && afterClean.length === 3 && afterClean.every((entry) => entry.fromXcode === false),
+            'one new start follows, back on the translated arguments', `${events(again[7]).map((event) => event.what).join(', ')}; ${shape(afterClean)}`);
 
-        report(has(17, /background build started/) && count(18) > 0 && has(19, /background build stopped after [\d.]+ s: the language support stops/) && count(20) === 0,
-            "the extension's deactivate stops a running build, and no xcodebuild runs for the build folder afterwards", `${count(18)} then ${count(20)} process(es)`);
-        report(written([stored, ...results], ['Kit/Kit.swift', 'VSXcodeCheck.xcodeproj/project.xcworkspace']).length === 0, 'and nothing but the saved file and xcodebuild\'s own folder is written in the workspace',
-            written([stored, ...results], ['Kit/Kit.swift', 'VSXcodeCheck.xcodeproj/project.xcworkspace']).join(', '));
+        report(has(12, /background build started/) && count(14) > 0 && has(15, /background build stopped after [\d.]+ s: the language support stops/) && count(16) === 0,
+            "the extension's deactivate stops a running build, and no xcodebuild runs for the build folder afterwards", `${count(14)} then ${count(16)} process(es)`);
+        const lastRead = linesRead(logOf(15).find((line) => /background build stopped/.test(line)));
+        report(lastRead >= 1 && !fs.existsSync(recordPath), 'and the lines that build had printed are not kept: nothing is filed once the stop has begun', `${lastRead} driver line(s) read`);
+        const ownWrites = ['Kit/Kit.swift', USES, GREETER, PROJECT_FILE, 'VSXcodeCheck.xcodeproj/project.xcworkspace'];
+        report(written([stored, ...results, ...again], ownWrites).length === 0, "and nothing but the check's own saves and xcodebuild's own folder is written in the workspace",
+            written([stored, ...results, ...again], ownWrites).join(', '));
     } finally {
         fs.rmSync(marker, { force: true });
+        fs.rmSync(afterMarker, { force: true });
         // Made by this run: there was no folder of the name before.
         fs.rmSync(schemeFolder, { recursive: true, force: true });
     }

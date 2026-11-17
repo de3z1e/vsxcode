@@ -8,15 +8,20 @@ export type UserActivityKind = 'build' | 'build-for-testing' | 'other-build' | '
 
 /** Who hears of the user's activity: the in-memory language support, while it runs. */
 export interface UserActivityListener {
-    /** Something is about to start: `ready` resolves once no background build runs, and `token` comes back when it ends. */
-    starting(): { ready: Promise<void>; token: number };
+    /**
+     * Something is about to start: `ready` resolves once no background build runs, `token` comes back when it ends,
+     * and `output` takes what a build prints, as bytes.
+     */
+    starting(): { ready: Promise<void>; token: unknown; output?: (bytes: Buffer) => void };
     /** It ended. The token is missing for one that began before this listener. `ranToItsEnd` is false for one killed or never started. */
-    ended(kind: UserActivityKind, token: number | undefined, ranToItsEnd: boolean): void;
+    ended(kind: UserActivityKind, token: unknown, ranToItsEnd: boolean): void;
 }
 
 export interface UserActivityBracket {
     /** There only with a listener: what is being bracketed starts once it has resolved. Without one it starts in the same step. */
     ready?: Promise<void>;
+    /** There only with a listener, and only for a build: takes what the build prints as it arrives. A run's console prints the app's own output, which nobody reads. */
+    output?: (bytes: Buffer) => void;
     /** Ends the activity; only the first call counts. */
     end(ranToItsEnd: boolean): void;
 }
@@ -50,7 +55,7 @@ export class UserActivity {
         // Counted before the listener is asked, so that nothing it hears from elsewhere starts a build meanwhile.
         this.count += 1;
         const listener = this.listener;
-        let started: { ready: Promise<void>; token: number } | undefined;
+        let started: { ready: Promise<void>; token: unknown; output?: (bytes: Buffer) => void } | undefined;
         try {
             started = listener?.starting();
         } catch {
@@ -58,8 +63,16 @@ export class UserActivity {
             started = undefined;
         }
         let ended = false;
+        const sink = kind === 'use' ? undefined : started?.output;
         return {
             ready: started?.ready.then(undefined, () => undefined),
+            output: sink && ((bytes: Buffer): void => {
+                try {
+                    sink(bytes);
+                } catch {
+                    // A listener that fails never reaches what the build's output is shown in.
+                }
+            }),
             end: (ranToItsEnd: boolean): void => {
                 if (ended) {
                     return;

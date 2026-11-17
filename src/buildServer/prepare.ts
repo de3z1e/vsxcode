@@ -20,20 +20,28 @@ const KILL_AFTER_MS = 500;
 const LATE_REPORT_MS = 1000;
 
 /**
- * Runs a build's command line the way the tasks run theirs (`/bin/zsh -c`, a process group of its own) and drops its
- * output. Aborting the signal stops it as a task is stopped: SIGTERM to the group, SIGKILL half a second later.
- * Resolves only once the process is gone, so whoever stopped it may start a build of their own.
+ * Runs a build's command line the way the tasks run theirs (`/bin/zsh -c`, a process group of its own). What it
+ * prints goes to `onOutput` as it arrives, and is dropped without one. Aborting the signal stops it as a task is
+ * stopped: SIGTERM to the group, SIGKILL half a second later. Resolves only once the process is gone, so whoever
+ * stopped it may start a build of their own.
  */
-export function runBackgroundBuild(commandLine: string, cwd: string, signal: AbortSignal): Promise<BackgroundBuildResult> {
+export function runBackgroundBuild(commandLine: string, cwd: string, signal: AbortSignal, onOutput?: (bytes: Buffer) => void): Promise<BackgroundBuildResult> {
     return new Promise((resolve) => {
         if (signal.aborted) {
             resolve({ exitCode: null, stopped: true });
             return;
         }
         const child = spawn('/bin/zsh', ['-c', commandLine], { cwd, env: process.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-        // Read and dropped: an unread pipe would stall the build once it is full.
-        child.stdout?.resume();
-        child.stderr?.resume();
+        // Read in any case: an unread pipe would stall the build once it is full.
+        const take = (bytes: Buffer): void => {
+            try {
+                onOutput?.(bytes);
+            } catch {
+                // What reads the output never stops the build.
+            }
+        };
+        child.stdout?.on('data', take);
+        child.stderr?.on('data', take);
 
         let stopped = false;
         let settled = false;
@@ -66,6 +74,13 @@ export function runBackgroundBuild(commandLine: string, cwd: string, signal: Abo
     });
 }
 
+/** What reads one build's output. */
+export interface BuildOutput {
+    write(bytes: Buffer): void;
+    /** The build has ended: the first lines of its output that named an error, and how many driver lines it printed. */
+    ended(): { errors: readonly string[]; driverLines: number };
+}
+
 /** The build to run in the background now. */
 export interface BackgroundBuild {
     commandLine: string;
@@ -87,8 +102,10 @@ export interface PrepareOptions {
     /** A build no request waited for ended, or one of the user's did: open files are to look at the output again. */
     lookAgain(): void;
     log(message: string): void;
+    /** Asked when a build starts: reads what that build prints. */
+    output?: () => BuildOutput;
     /** In place of `runBackgroundBuild`, for the check. */
-    run?: (commandLine: string, cwd: string, signal: AbortSignal) => Promise<BackgroundBuildResult>;
+    run?: (commandLine: string, cwd: string, signal: AbortSignal, onOutput?: (bytes: Buffer) => void) => Promise<BackgroundBuildResult>;
     /** In place of a look into the products folder, for the check. */
     hasOutput?: (productsFolder: string) => boolean;
     /** In place of the time a late report gets, for the check. */
@@ -107,7 +124,7 @@ export interface Prepare {
     readonly requests: number;
     /**
      * Something a build reads changed. `watched` says the editor's file watcher reported it: such a report comes
-     * about 150 ms after the write, and a write can be the build's own. A change that is not watched (another model,
+     * about 150 ms after the write, and a write can be the build's own. A change that is not watched (another translation,
      * another selection) is never taken for a build's doing.
      */
     changed(watched?: boolean): void;
@@ -184,7 +201,15 @@ export function createPrepare(options: PrepareOptions): Prepare {
         const entry: Running = { owed, controller, done: Promise.resolve() };
         // Before the build starts: whatever changes from here on changes while it runs.
         running = entry;
-        entry.done = Promise.resolve().then(() => run(command.commandLine, options.cwd, controller.signal)).then(
+        // What reads the output never keeps a build from starting or its end from being taken in.
+        let output: BuildOutput | undefined;
+        try {
+            output = options.output?.();
+        } catch {
+            output = undefined;
+        }
+        const reader = output;
+        entry.done = Promise.resolve().then(() => run(command.commandLine, options.cwd, controller.signal, reader && ((bytes) => reader.write(bytes)))).then(
             (result) => result,
             (error): BackgroundBuildResult => {
                 options.log(`[language] background build could not run: ${(error as { message?: string }).message || String(error)}`);
@@ -195,16 +220,24 @@ export function createPrepare(options: PrepareOptions): Prepare {
                 running = undefined;
             }
             const took = seconds(Date.now() - startedAt);
+            let read: ReturnType<BuildOutput['ended']> | undefined;
+            try {
+                read = reader?.ended();
+            } catch {
+                read = undefined;
+            }
             if (result.stopped) {
                 // What it was started for is still to do.
                 changedOutside = true;
-                options.log(`[language] background build stopped after ${took}: ${entry.stopReason ?? 'it was stopped'}`);
+                options.log(`[language] background build stopped after ${took}: ${entry.stopReason ?? 'it was stopped'}${read ? `; ${read.driverLines} driver line(s) read` : ''}`);
                 return;
             }
             const ownDoing = followUp && changes !== since && !changedOutside;
             builtAt = ownDoing ? changes : since;
             lastEnded = { at: Date.now(), followUp };
-            options.log(`[language] background build ended: exit ${result.exitCode ?? 'unknown'} after ${took}${ownDoing ? '; the workspace changed only while it ran, which is taken for the build\'s own doing' : ''}`);
+            // Its output is shown nowhere: a build that failed says why here.
+            const why = result.exitCode !== 0 && read && read.errors.length > 0 ? `: ${read.errors.join(' | ')}` : '';
+            options.log(`[language] background build ended: exit ${result.exitCode ?? 'unknown'} after ${took}${why}${ownDoing ? '; the workspace changed only while it ran, which is taken for the build\'s own doing' : ''}`);
             if (owed && !disposed) {
                 options.lookAgain();
             }

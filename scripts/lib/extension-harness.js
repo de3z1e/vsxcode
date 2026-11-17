@@ -8,9 +8,11 @@
  * registered command, or delivers watcher events; the child records dialogs, QuickPicks, setting and state updates,
  * watchers and their disposal, log lines and every file in the workspace, and prints one result per step. Asked for
  * `languageClient`, it also replaces vscode-languageclient with ./language-client-stand-in.js. With that, a step can
- * also start or end a debug session (`debug`), write or remove a file anywhere (`file`), count the processes whose
- * command line holds a text (`processes`) and run the extension's `deactivate`; `untilLog` on a step waits for a log
- * line before the step is taken for done; `languageClient.debugSession` starts with a debug session active,
+ * also start or end a debug session (`debug`), write or remove a file anywhere (`file`; with `exists` it records
+ * whether each named path is there, with `untilNewer` it waits until one of the named files is newer than another),
+ * count the processes whose command line holds a text (`processes`) and run the extension's `deactivate`; `untilLog`
+ * on a step waits for a log line before the step is taken for done; `languageClient.debugSession` starts with a debug
+ * session active,
  * `activeDocument` puts a Swift file of the workspace in front, and `watchGone` records when a path disappears.
  */
 
@@ -358,6 +360,22 @@ function runChild({ root, statePath, steps, languageClient }) {
                         fs.writeFileSync(joined(step.write), step.contents || '');
                     }
                     if (step.remove) { fs.rmSync(joined(step.remove), { force: true }); }
+                    if (step.exists) {
+                        record('exists', { found: step.exists.map((parts) => fs.existsSync(joined(parts))) });
+                    }
+                    if (step.untilNewer) {
+                        // Until a build has rewritten one of the files since the other was saved.
+                        const modified = (parts) => { try { return fs.statSync(joined(parts)).mtimeMs; } catch { return undefined; } };
+                        const newer = () => {
+                            const than = modified(step.untilNewer.than);
+                            return than !== undefined && step.untilNewer.files.some((parts) => (modified(parts) || 0) > than);
+                        };
+                        const deadline = Date.now() + (step.timeoutMs || 60000);
+                        while (!newer() && Date.now() < deadline) {
+                            await new Promise((resolve) => setTimeout(resolve, 100));
+                        }
+                        record('newer', { found: newer() });
+                    }
                 } else if (step.kind === 'processes') {
                     // Not this process nor the one that started it, whose command lines hold the steps.
                     const found = spawnSync('pgrep', ['-f', joined(step.named)], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean)

@@ -18,7 +18,10 @@
  *    SourceKit-LSP client sends and receives, in the file VS Code keeps for the client's output channel). The first
  *    background build starts and waits, and the importing file has no diagnostics meanwhile; VSXcode's Build command
  *    stops that build before its own starts and ends with exit code 0, after which the importing file is clean with
- *    no edit and nothing more is built. The probe file gets the simulator branch's error and one hover result;
+ *    no edit and nothing more is built; the lines that Build printed give Xcode's own arguments to the targets it
+ *    compiled and make the local package's target one of the build server's, so that at the window's end a file of
+ *    the package gets hover on a type from the package's other file. The probe file gets the simulator branch's
+ *    error and one hover result;
  *    go-to-definition on an SDK type opens a generated interface under VSXcode's own URI scheme; an Objective-C file
  *    gets hover; nothing about a file outside the folder is sent to the server; Expand Macro makes the server name
  *    its expansions, which open with their text; a file using a Core Data entity is type-checked against the class
@@ -31,6 +34,15 @@
  *    ~/Library/Developer/VSCode/Index.
  *  - A reopen, where the selection is already stored and the server starts beside the workspace setup: no request
  *    waits for a build, one build brings the output up to date, and open files are asked to look again after it.
+ *    The arguments kept by the window before are served from the start. Before it opens, the check puts two Swift
+ *    files where a remote package's checkout lies (under the scheme's build folder) and one elsewhere under that
+ *    folder, and adds a package target for the two to the kept arguments: the first gets hover on a type from the
+ *    second through VSXcode's client, the file elsewhere gets none and nothing about it reaches the server. This
+ *    window has the message trace on as well.
+ *    A package's file is opened last in its window, and what VSXcode's own server answered is read from the trace:
+ *    with the Swift extension installed, opening such a file makes that extension take the package's folder for
+ *    its own (a server of its own there, an index build in the folder's `.build`, answers for other Swift files
+ *    too). The check says which folder it took and removes that build folder before the next window.
  *  - A window for what would write in package mode: a project-file change and a device pick refresh the build graph
  *    and write nothing. It comes after the two above so that a pick of another kind of destination can't change
  *    what they build.
@@ -71,11 +83,24 @@ const PROBE_SETTING = '"PRODUCT_BUNDLE_IDENTIFIER": "com.example.check.probe",';
 /** The file that imports the second target and the package, and the second target's file. */
 const USES = 'Main/UsesKit.swift';
 const KIT = 'Kit/Kit.swift';
+/** A file of the local package; the type it uses is declared in the package's other file. */
+const GREETER = 'VSXcodeCheckPackage/Sources/VSXcodeCheckPackage/Greeter.swift';
+/** What stands in for a remote package's checkout in the scheme's build folder, and a file beside it that is no checkout's. */
+const CHECKOUT_ROOT = ['SourcePackages', 'checkouts', 'CheckedOut'];
+const CHECKOUT = [...CHECKOUT_ROOT, 'Sources', 'CheckedOut'];
+const CHECKOUT_MANIFEST = '// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(\n    name: "CheckedOut",\n    products: [.library(name: "CheckedOut", targets: ["CheckedOut"])],\n    targets: [.target(name: "CheckedOut")]\n)\n';
+const CHECKOUT_FILES = {
+    'One.swift': 'public struct CheckedOutThing {\n    public let other: CheckedOutOther? = nil\n}\n',
+    'Two.swift': 'public struct CheckedOutOther {\n    public let value = 1\n}\n'
+};
+const ELSEWHERE = ['SourcePackages', 'elsewhere', 'NotServed.swift'];
 /** VSXcode's log lines about its background builds. */
 const STARTED = 'background build started';
 const ENDED = 'background build ended';
 const STOPPED = 'background build stopped';
 const LOOKED = 'open files asked to look at the build output again';
+/** The refresh a build's lines bring when they changed what is kept of Xcode's arguments. */
+const RECORDED = '\\[xcode-arguments\\]: build graph refreshed';
 const HELPER = path.join(__dirname, 'helper');
 const IN_MEMORY = process.env.VSXCODE_IN_MEMORY === '1';
 const REQUIRED_EXTENSIONS = ['swiftlang.swift-vscode', 'llvm-vs-code-extensions.lldb-dap'];
@@ -231,8 +256,8 @@ function readTrace(text) {
     for (const line of text.split('\n')) {
         const match = header.exec(line);
         if (match) {
-            const message = /^(Sending request|Sending notification|Received request|Received notification|Received response|Sending response) '([^']+?)(?: - \([^)]*\))?'/.exec(match[1]);
-            current = { kind: message?.[1], method: message?.[2], lines: [] };
+            const message = /^(Sending request|Sending notification|Received request|Received notification|Received response|Sending response) '([^']+?)(?: - \(([^)]*)\))?'/.exec(match[1]);
+            current = { kind: message?.[1], method: message?.[2], id: message?.[3], lines: [] };
             entries.push(current);
         } else if (current) {
             current.lines.push(line);
@@ -288,10 +313,11 @@ function prepare(installed) {
     const projectFile = path.join(setup.workspace, PROJECT);
     fs.mkdirSync(path.dirname(projectFile), { recursive: true });
     const project = fs.readFileSync(path.join(PROJECT_FIXTURE, 'VSXcodeCheck.xcproj.txt'), 'utf8');
-    if (project.split('__WAIT_MARKER__').length !== 2 || project.split(PROBE_SETTING).length !== 2) {
-        throw new Error('the project fixture does not hold its marker placeholder and the probe target\'s setting once each');
+    if (project.split('__WAIT_MARKER__').length !== 2 || project.split('__WAIT_AFTER_MARKER__').length !== 2 || project.split(PROBE_SETTING).length !== 2) {
+        throw new Error('the project fixture does not hold its two marker placeholders and the probe target\'s setting once each');
     }
-    fs.writeFileSync(projectFile, project.replace('__WAIT_MARKER__', () => setup.marker));
+    // The second marker is never made here: the main target's own script phase, which another check waits in, ends at once.
+    fs.writeFileSync(projectFile, project.replace('__WAIT_MARKER__', () => setup.marker).replace('__WAIT_AFTER_MARKER__', () => `${setup.marker}-after`));
     const sources = {
         ...JSON.parse(fs.readFileSync(path.join(FIXTURE, 'sources.json'), 'utf8')).files,
         ...JSON.parse(fs.readFileSync(path.join(PROJECT_FIXTURE, 'sources.json'), 'utf8')).files,
@@ -366,8 +392,42 @@ async function openWindow(setup, label, { steps, environment = {}, trace = false
     return {
         result: (name) => results.find((entry) => entry.name === name) || {},
         log: read((name) => /VSXcode\.log$/.test(name)),
+        swiftExtensionLog: read((name) => name === 'swift-vscode-extension.log'),
         trace: readTrace(read((name) => name === CHANNEL_FILE))
     };
+}
+
+/**
+ * Lays out the files that stand in for a package's checkout and files a target for the two of them in what VSXcode
+ * keeps of Xcode's arguments for this workspace: the local package's own entry, under another module name and with
+ * the checkout's files. Returns what is wrong when there is no such entry to start from.
+ */
+async function addCheckoutTarget(setup) {
+    const { readRecord, recordFile, writeRecord } = require(path.join(REPO, 'out', 'buildServer', 'xcodeArguments.js'));
+    const { workspaceKey } = require(path.join(REPO, 'out', 'utils', 'coreDataCodegen.js'));
+    const file = recordFile(setup.derivedData, workspaceKey(setup.workspace));
+    const record = readRecord(file);
+    const folder = record.folders['Debug-iphonesimulator'] || {};
+    const local = Object.entries(folder).find(([key]) => key.startsWith('VSXcodeCheckPackage\tVSXcodeCheckPackage\t'));
+    if (!local) {
+        return `the window before kept no arguments for the local package's target in ${path.basename(file)}`;
+    }
+    const files = Object.keys(CHECKOUT_FILES).map((name) => path.join(setup.derivedData, ...CHECKOUT, name));
+    for (const [name, text] of Object.entries(CHECKOUT_FILES)) {
+        fs.mkdirSync(path.join(setup.derivedData, ...CHECKOUT), { recursive: true });
+        fs.writeFileSync(path.join(setup.derivedData, ...CHECKOUT, name), text);
+    }
+    // As a checkout has: its package's manifest.
+    fs.writeFileSync(path.join(setup.derivedData, ...CHECKOUT_ROOT, 'Package.swift'), CHECKOUT_MANIFEST);
+    fs.mkdirSync(path.dirname(path.join(setup.derivedData, ...ELSEWHERE)), { recursive: true });
+    fs.writeFileSync(path.join(setup.derivedData, ...ELSEWHERE), 'struct NotServedThing {\n    let value = 1\n}\n');
+    const [key, entry] = local;
+    folder[`CheckedOut\tCheckedOut\t${key.split('\t')[2]}`] = {
+        arguments: entry.arguments.map((argument, index) => (entry.arguments[index - 1] === '-module-name' ? 'CheckedOut' : argument)),
+        files
+    };
+    await writeRecord(file, record);
+    return undefined;
 }
 
 /** After a window closed: the server VSXcode started is gone within 10 s, and so is the build server's folder. */
@@ -381,6 +441,32 @@ async function reportClosed(processId, foldersBefore) {
 }
 
 const servedProcess = (log) => Number(/sourcekit-lsp \(process (\d+)\) serves/.exec(log)?.[1]);
+/**
+ * What VSXcode's own server answered to the hover requests its client sent for a file, from the client's message
+ * trace: the window's hover count is every provider's, and the Swift extension answers too for a package it took.
+ */
+function hoversThrough(trace, file) {
+    return trace
+        .filter((entry) => entry.kind === 'Sending request' && entry.method === 'textDocument/hover' && decodeURIComponent(entry.body?.textDocument?.uri || '').endsWith(file))
+        .map((request) => trace.find((entry) => entry.kind === 'Received response' && entry.method === 'textDocument/hover' && entry.id === request.id)?.body?.contents?.value)
+        .filter((value) => typeof value === 'string');
+}
+/** The package folders the Swift extension took for its own in a window, from its log. */
+const takenBySwiftExtension = (log) => [...log.matchAll(/Focus package uri: adding new package folder (.+)/g)].map((match) => match[1].trim());
+/**
+ * With the Swift extension installed, opening a file of a package makes that extension take the package's folder: it
+ * starts a server of its own there, which builds an index into the folder's `.build` and answers for other Swift
+ * files too. That is its doing, not VSXcode's: the check says so and removes the folder, so that the windows after
+ * hold only what VSXcode leaves.
+ */
+function removeSwiftExtensionBuild(setup, window) {
+    const taken = takenBySwiftExtension(window.swiftExtensionLog);
+    const built = path.join(setup.workspace, 'VSXcodeCheckPackage', '.build');
+    if (taken.length > 0 || fs.existsSync(built)) {
+        note(`the Swift extension took ${taken.map((folder) => path.basename(folder)).join(', ') || 'no folder it logged'} for its own when a file of it was opened${fs.existsSync(built) ? "; its build folder in the local package's folder is removed" : ''}`);
+    }
+    fs.rmSync(built, { recursive: true, force: true });
+}
 const hasPackage = (setup) => fs.existsSync(path.join(setup.workspace, 'Package.swift'))
     && fs.readFileSync(path.join(setup.workspace, 'Package.swift'), 'utf8').includes('// Managed by VSXcode');
 
@@ -427,6 +513,10 @@ async function checkInMemory(setup) {
             { do: 'diagnostics', name: 'clean', file: USES, lines: [], timeoutMs: 60000 },
             { do: 'wait', ms: 3000 },
             { do: 'logCount', name: 'afterBuild', patterns: { started: STARTED, looked: LOOKED } },
+            // The Build printed the driver's lines: Xcode's arguments for the two targets it compiled, and the package's target.
+            { do: 'waitForLog', name: 'recorded', pattern: `${RECORDED}, 4 target\\(s\\), 3 with Xcode's arguments, changed`, timeoutMs: 30000 },
+            { do: 'wait', ms: 2000 },
+            { do: 'logCount', name: 'afterRecorded', patterns: { started: STARTED } },
             // The probe target's files.
             { do: 'open', file: 'One/Probe.swift' },
             { do: 'diagnostics', name: 'diagnostics', file: 'One/Probe.swift', lines: [simulatorLine], timeoutMs: 120000 },
@@ -475,6 +565,10 @@ async function checkInMemory(setup) {
             { do: 'logCount', name: 'afterAdded', patterns: { built: `${ENDED}: exit 0` } },
             { do: 'files', name: 'files' },
             { do: 'loaded', name: 'loaded', modules: IN_MEMORY_MODULES },
+            // A file of the local package, after every look at what the window holds and at what answers in it: with
+            // the Swift extension installed, opening it makes that extension take the package's folder for its own.
+            { do: 'open', file: GREETER },
+            { do: 'hover', name: 'packageHover', file: GREETER, find: 'PackageWords', offset: 2, atLeast: 1, timeoutMs: 60000 },
             // The window closes while a background build waits: the marker is back, a file of the second target is
             // saved, and the importing file comes to the front.
             { do: 'buildsSettled', name: 'settledBeforeClose' },
@@ -510,6 +604,10 @@ async function checkInMemory(setup) {
     const afterBuild = result('afterBuild').counts || {};
     report(afterBuild.started === 1 && afterBuild.looked >= 1, "no background build follows: the user's Build did what one would do",
         `${afterBuild.started} background build(s) started, open files asked to look ${afterBuild.looked} time(s)`);
+    const afterRecorded = result('afterRecorded').counts || {};
+    report(result('recorded').found === true, "the lines that Build printed give the two targets it compiled Xcode's own arguments and add the package's target",
+        "4 targets, 3 of them with Xcode's arguments");
+    report(afterRecorded.started === 1, 'and still no background build follows that Build', `${afterRecorded.started} background build(s) started`);
 
     const diagnostics = result('diagnostics');
     report(diagnostics.matched === true && (diagnostics.found || []).every((entry) => entry.source === 'SourceKit'),
@@ -588,6 +686,10 @@ async function checkInMemory(setup) {
 
     const files = result('files').files || [];
     report(files.length > 0 && written(files).length === 0, 'the workspace folder gets no Package.swift, .build or settings file', written(files).join(', '));
+    const packageHovers = hoversThrough(trace, GREETER);
+    report(result('packageHover').count >= 1 && packageHovers.some((text) => /enum PackageWords/.test(text)),
+        "a file of the local package gets hover on a type from the package's other file, answered by VSXcode's own server",
+        `${result('packageHover').count} result(s) in the window; VSXcode's: ${(packageHovers[0] || 'none').replace(/\s+/g, ' ').slice(0, 60)}`);
 
     report(result('waitingAtClose').found === true && buildsAfterClose === 0,
         'closing the window while a background build waits leaves no xcodebuild for the build folder',
@@ -595,11 +697,18 @@ async function checkInMemory(setup) {
     await reportClosed(revived ?? firstProcess, foldersBefore);
     report(fs.existsSync(path.join(setup.indexRoot, 'workspace.json')) && fs.readdirSync(setup.indexRoot).length > 1,
         'the index is kept outside the workspace, under ~/Library/Developer/VSCode/Index', path.basename(setup.indexRoot));
+    removeSwiftExtensionBuild(setup, first);
 
     // ── A reopen: the selection is stored, so the server starts beside the workspace setup; build output exists ──
+    // A remote package's sources lie in the scheme's build folder, where no build of this project puts any: the check
+    // lays out two files there and files a target for them with the module's own writer, as a build's lines would.
+    const checkoutOne = path.join(setup.derivedData, ...CHECKOUT, 'One.swift');
+    const elsewhere = path.join(setup.derivedData, ...ELSEWHERE);
+    const kept = await addCheckoutTarget(setup);
     foldersBefore = buildServerFolders();
     const reopened = await openWindow(setup, 'the same folder opened again', {
         environment: inMemory,
+        trace: true,
         steps: [
             { do: 'open', file: 'One/Probe.swift' },
             { do: 'diagnostics', name: 'diagnostics', file: 'One/Probe.swift', lines: [simulatorLine], timeoutMs: 120000 },
@@ -611,7 +720,18 @@ async function checkInMemory(setup) {
             { do: 'open', file: USES },
             { do: 'diagnostics', name: 'uses', file: USES, lines: [], timeoutMs: 60000 },
             { do: 'wait', ms: 2000 },
-            { do: 'files', name: 'files' }
+            { do: 'files', name: 'files' },
+            // The file that is no checkout's first, while nothing else in the window answers for a Swift file: the
+            // Swift extension takes a package's folder for its own once a file of it is opened.
+            { do: 'open', file: elsewhere },
+            { do: 'wait', ms: 3000 },
+            { do: 'hover', name: 'elsewhere', file: elsewhere, find: 'NotServedThing', offset: 2 },
+            // The targets that only Xcode's lines give: the one filed for the checkout, and the local package's.
+            { do: 'open', file: checkoutOne },
+            { do: 'hover', name: 'checkout', file: checkoutOne, find: 'CheckedOutOther', offset: 2, atLeast: 1, timeoutMs: 60000 },
+            { do: 'open', file: GREETER },
+            { do: 'hover', name: 'packageHover', file: GREETER, find: 'PackageWords', offset: 2, atLeast: 1, timeoutMs: 60000 },
+            { do: 'wait', ms: 2000 }
         ]
     });
     const again = reopened.result('diagnostics');
@@ -624,9 +744,25 @@ async function checkInMemory(setup) {
     report(reopened.result('built').found === true && reopened.result('looked').found === true && reopened.log.indexOf(LOOKED) > reopened.log.indexOf(ENDED),
         'and open files are asked to look again when it has ended');
     report(reopened.result('uses').matched === true, 'the importing file is clean');
+    report(kept === undefined && /serves .* from VSXcode's build server: 5 target\(s\), 4 with Xcode's arguments for simulator/.test(reopened.log),
+        "the arguments kept by the window before are served from the start: Xcode's for the two targets it compiled, the package's target and the checkout's",
+        kept || (/serves [^\n]* from VSXcode's build server: ([^;\n]*)/.exec(reopened.log) || [])[1]);
+    const reopenedSent = reopened.trace.filter((entry) => entry.kind === 'Sending request' || entry.kind === 'Sending notification');
+    const aboutElsewhere = reopenedSent.filter((entry) => entry.text.includes(ELSEWHERE.join('/')));
+    report(reopened.result('elsewhere').count === 0 && reopenedSent.length > 0 && aboutElsewhere.length === 0,
+        "a Swift file in the scheme's build folder that is no checkout's gets no hover, and nothing about it is sent to the server",
+        reopenedSent.length === 0 ? 'no message trace' : `${reopened.result('elsewhere').count} result(s); ${[...new Set(aboutElsewhere.map((entry) => entry.method))].join(', ')}`);
+    const checkoutHovers = hoversThrough(reopened.trace, path.join(...CHECKOUT, 'One.swift'));
+    report(reopened.result('checkout').count >= 1 && checkoutHovers.some((text) => /struct CheckedOutOther/.test(text)),
+        "a file of a package's checkout there gets hover on a type from the target's other file, answered by VSXcode's own server",
+        `${reopened.result('checkout').count} result(s) in the window; VSXcode's: ${(checkoutHovers[0] || 'none').replace(/\s+/g, ' ').slice(0, 60)}`);
+    const packageHoversAgain = hoversThrough(reopened.trace, GREETER);
+    report(reopened.result('packageHover').count >= 1 && packageHoversAgain.some((text) => /enum PackageWords/.test(text)),
+        "and so does a file of the local package", `${reopened.result('packageHover').count} result(s) in the window; VSXcode's: ${(packageHoversAgain[0] || 'none').replace(/\s+/g, ' ').slice(0, 60)}`);
     report((reopened.result('files').files || []).every((file) => !GENERATED.some((name) => file === name || file.startsWith(`${name}/`))),
         'still nothing generated in the workspace folder');
     await reportClosed(servedProcess(reopened.log), foldersBefore);
+    removeSwiftExtensionBuild(setup, reopened);
 
     // ── What would regenerate Package.swift or write the settings block in package mode: a project-file change, a device pick ──
     foldersBefore = buildServerFolders();
@@ -643,7 +779,9 @@ async function checkInMemory(setup) {
         ]
     });
     report(picking.result('pick').settled === 'resolved', 'a device is picked through the device picker', picking.result('pick').settled);
-    report(/\[file-watcher\]: build graph refreshed, 3 target\(s\), unchanged/.test(picking.log), 'a project-file change that changes nothing refreshes the graph and tells the server nothing');
+    report(/\[file-watcher\]: build graph refreshed, 5 target\(s\), 4 with Xcode's arguments, unchanged/.test(picking.log),
+        'a project-file change that changes nothing refreshes the graph and tells the server nothing',
+        (/\[file-watcher\]: build graph refreshed[^\n]*/.exec(picking.log) || [])[0]);
     report(/\[selection\]: build graph refreshed/.test(picking.log), 'the device pick refreshes the graph');
     const pickedFiles = picking.result('files').files || [];
     report(pickedFiles.length > 0 && written(pickedFiles).length === 0, 'and neither writes a file in the workspace folder', written(pickedFiles).join(', '));

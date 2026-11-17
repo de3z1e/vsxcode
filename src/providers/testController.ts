@@ -69,21 +69,21 @@ export class XCTestController implements vscode.Disposable {
         this.controller.createRunProfile(
             'Run',
             vscode.TestRunProfileKind.Run,
-            (request, token) => this.asUserActivity(() => this.runHandler(request, token)),
+            (request, token) => this.asUserActivity((output) => this.runHandler(request, token, undefined, output)),
             true
         );
 
         this.controller.createRunProfile(
             'Debug',
             vscode.TestRunProfileKind.Debug,
-            (request, token) => this.asUserActivity(() => this.debugHandler(request, token)),
+            (request, token) => this.asUserActivity((output) => this.debugHandler(request, token, output)),
             true
         );
 
         const coverageProfile = this.controller.createRunProfile(
             'Run with Coverage',
             vscode.TestRunProfileKind.Coverage,
-            (request, token) => this.asUserActivity(() => this.runHandler(request, token, { coverage: true })),
+            (request, token) => this.asUserActivity((output) => this.runHandler(request, token, { coverage: true }, output)),
             true
         );
         coverageProfile.loadDetailedCoverage = (_run, fileCoverage, _token) => {
@@ -195,14 +195,17 @@ export class XCTestController implements vscode.Disposable {
 
     // ── Test execution ───────────────────────────────────────────
 
-    /** The whole run counts as one build: between its build and its test run no process of its own is alive. */
-    private async asUserActivity(run: () => Promise<void>): Promise<void> {
+    /**
+     * The whole run counts as one build: between its build and its test run no process of its own is alive. `run`
+     * gets where to pass what its builds print, when the in-memory mode reads it.
+     */
+    private async asUserActivity(run: (output?: (bytes: Buffer) => void) => Promise<void>): Promise<void> {
         const bracket = this.userActivity?.begin('other-build');
         try {
             if (bracket?.ready) {
                 await bracket.ready;
             }
-            await run();
+            await run(bracket?.output);
         } finally {
             bracket?.end(true);
         }
@@ -211,7 +214,8 @@ export class XCTestController implements vscode.Disposable {
     private async runHandler(
         request: vscode.TestRunRequest,
         token: vscode.CancellationToken,
-        options?: { coverage?: boolean }
+        options?: { coverage?: boolean },
+        output?: (bytes: Buffer) => void
     ): Promise<void> {
         const config = this.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
         if (!config) {
@@ -233,7 +237,7 @@ export class XCTestController implements vscode.Disposable {
 
         const leafItems = this.collectLeafItems(itemsToRun);
         const commandLine = this.buildCommand(config, includeFilters, excludeFilters, options);
-        const reportedItems = await this.executeAndParse(run, commandLine, token);
+        const reportedItems = await this.executeAndParse(run, commandLine, token, output);
 
         // Mark enqueued items that never received results as skipped
         for (const item of leafItems) {
@@ -251,7 +255,8 @@ export class XCTestController implements vscode.Disposable {
 
     private async debugHandler(
         request: vscode.TestRunRequest,
-        token: vscode.CancellationToken
+        token: vscode.CancellationToken,
+        output?: (bytes: Buffer) => void
     ): Promise<void> {
         const config = this.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
         if (!config) {
@@ -291,9 +296,11 @@ export class XCTestController implements vscode.Disposable {
                 env: process.env,
             });
             proc.stdout?.on('data', (data: Buffer) => {
+                output?.(data);
                 run.appendOutput(data.toString().replace(/\r?\n/g, '\r\n'));
             });
             proc.stderr?.on('data', (data: Buffer) => {
+                output?.(data);
                 run.appendOutput(data.toString().replace(/\r?\n/g, '\r\n'));
             });
             proc.on('close', (code) => settle(code ?? 1));
@@ -386,7 +393,7 @@ export class XCTestController implements vscode.Disposable {
 
         // Run test-without-building (this launches the app, the attach catches it)
         const leafItems = this.collectLeafItems(itemsToRun);
-        const reportedItems = await this.executeAndParse(run, testCmd, token);
+        const reportedItems = await this.executeAndParse(run, testCmd, token, output);
 
         // Let an in-flight attach settle so the stop below sees a registered session.
         attachAbort.abort();
@@ -461,7 +468,8 @@ export class XCTestController implements vscode.Disposable {
     private executeAndParse(
         run: vscode.TestRun,
         commandLine: string,
-        token: vscode.CancellationToken
+        token: vscode.CancellationToken,
+        output?: (bytes: Buffer) => void
     ): Promise<Set<string>> {
         this.activeSpawns++;
         return new Promise<Set<string>>((resolve) => {
@@ -480,6 +488,7 @@ export class XCTestController implements vscode.Disposable {
             let buffer = '';
 
             const handleData = (data: Buffer) => {
+                output?.(data);
                 buffer += data.toString();
                 const lines = buffer.split('\n');
                 buffer = lines.pop() || '';

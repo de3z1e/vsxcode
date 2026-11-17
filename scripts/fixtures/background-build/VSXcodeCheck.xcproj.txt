@@ -44,6 +44,12 @@
         "compile-sources",
         "frameworks",
         "resources",
+        {
+          "kind": "script",
+          "name": "Wait after compiling while the check says so",
+          "shell": "/bin/sh",
+          "script": "i=0; while [ -e \"__WAIT_AFTER_MARKER__\" ] && [ $i -lt 300 ]; do sleep 0.2; i=$((i+1)); done",
+        },
       ],
       "package-product-members": [
         {

@@ -94,8 +94,12 @@ export class TaskTerminal implements vscode.Pseudoterminal {
             this.writeEmitter.fire(text);
         };
 
-        this.process.stdout?.on('data', handleData);
-        this.process.stderr?.on('data', handleData);
+        const read = (data: Buffer): void => {
+            bracket?.output?.(data);
+            handleData(data);
+        };
+        this.process.stdout?.on('data', read);
+        this.process.stderr?.on('data', read);
 
         this.process.on('close', (code, signal) => {
             bracket?.end(signal === null);

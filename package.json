@@ -302,6 +302,7 @@
         "test:build-graph": "npm run compile && node scripts/build-graph-check.js",
         "test:build-server": "npm run compile && node scripts/build-server-check.js",
         "test:prepare": "npm run compile && node scripts/prepare-check.js",
+        "test:xcode-arguments": "npm run compile && node scripts/xcode-arguments-check.js",
         "test:package": "npm run compile && node scripts/package-check.js",
         "test:editor": "npm run compile && node scripts/editor-check/run.js",
         "test:language-support": "npm run compile && node scripts/language-support-check.js"
