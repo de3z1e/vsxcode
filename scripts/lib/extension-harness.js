@@ -19,8 +19,22 @@
  * for (every other id is there), and an `extensions` step makes some of them appear and tells the listeners of
  * `vscode.extensions.onDidChange`, or tells them with nothing changed. A notice with buttons
  * (`showInformationMessage`) is answered from the step's `notices`, as modal dialogs are from its `answers`; the
- * commands that show or install an extension are recorded. `globalStatePath` names a file the global state is kept
- * in between activations; without it every activation starts with an empty one, as before.
+ * commands that show or install an extension are recorded, and so is `swift.restartLSPServer`. `globalStatePath`
+ * names a file the global state is kept in between activations; without it every activation starts with an empty one,
+ * as before.
+ *
+ * The Swift extension's public API: `swiftExtension` gives `getExtension` a Swift extension that holds `folders`
+ * (paths relative to the workspace, '' for its root) and hands out a workspace context with the folder event, to which
+ * it replays the folders it holds as the real one does. Its `activation` may be 'rejects' or 'never', its `context`
+ * 'rejects', 'never', 'none' (an API without one) or 'property' (the older property instead of the function). A
+ * `swiftFolder` step makes it take a folder and tell its listeners in turn, awaiting each as the extension's own
+ * `fireEvent` does, and records whether they returned within 2 s. A notice answered with `{ pending: true }` stays
+ * open: whoever awaits its answer keeps waiting, until a `releaseNotices` step answers every open notice with its
+ * `releaseWith` (or closes it without a choice). An `extensions` step can also make extensions go (`disappear`).
+ *
+ * Settings: `getConfiguration(…).get` gives the value the fixture's `.vscode/settings.json` holds, else the fallback;
+ * an `update` is recorded with its value, or as a removal, and never written; `failingSettings` names the settings
+ * whose update is refused in VS Code's words.
  */
 
 const fs = require('fs');
@@ -80,7 +94,7 @@ function changedFiles(before, after) {
 
 // ── Child: one activation against the stub ───────────────────────────────────────────
 
-function runChild({ root, statePath, steps, languageClient, missingExtensions, globalStatePath }) {
+function runChild({ root, statePath, steps, languageClient, missingExtensions, globalStatePath, swiftExtension, failingSettings }) {
     const events = [];
     let lastActivity = Date.now();
     const record = (type, detail) => {
@@ -140,9 +154,48 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
     let inputs = [];
     // Answers for notices with buttons: a label, or { answer, when } for a notice whose message holds `when`.
     let notices = [];
+    // Notices left open by a `{ pending: true }` answer, each with the way to answer it later.
+    let openNotices = 0;
+    const pendingNotices = [];
+    const never = new Promise(() => {});
     // Extensions that are not there, and who wants to hear when that changes.
     const missing = new Set(missingExtensions || []);
     const extensionListeners = [];
+    const failing = new Set(failingSettings || []);
+    // The Swift extension with its public API, where a scenario names one: the folders it holds and who listens for more.
+    const SWIFT_EXTENSION = 'swiftlang.swift-vscode';
+    const swiftFolder = (relativePath) => ({
+        name: path.basename(relativePath) || path.basename(root), relativePath, isRootFolder: relativePath === '',
+        folder: { fsPath: path.join(root, relativePath), scheme: 'file' }
+    });
+    const swift = swiftExtension && { folders: (swiftExtension.folders || []).map(swiftFolder), observers: new Set() };
+    const swiftContext = swift && {
+        get folders() { return swift.folders; },
+        onDidChangeFolders: (listener) => {
+            swift.observers.add(listener);
+            // As the extension itself does: the folders it holds are replayed to a new listener, unawaited and unguarded.
+            for (const folder of swift.folders) { listener({ folder, operation: 'add', workspace: swiftContext }); }
+            return { dispose: () => { swift.observers.delete(listener); } };
+        }
+    };
+    const swiftExports = () => {
+        switch (swiftExtension.context) {
+            case 'none': return { version: '1.0.0' };
+            case 'never': return { waitForWorkspaceContext: () => never };
+            case 'rejects': return { waitForWorkspaceContext: () => Promise.reject(new Error('the workspace context failed to load')) };
+            case 'property': return { workspaceContext: swiftContext };
+            default: return { waitForWorkspaceContext: () => Promise.resolve(swiftContext) };
+        }
+    };
+    const swiftStandIn = swift && {
+        id: SWIFT_EXTENSION,
+        activate: () => {
+            record('swiftExtension', { what: 'activate' });
+            if (swiftExtension.activation === 'never') { return never; }
+            if (swiftExtension.activation === 'rejects') { return Promise.reject(new Error('the Swift extension failed to activate')); }
+            return Promise.resolve(swiftExports());
+        }
+    };
     let stepStart = {};
     const watchers = [];
     const commands = new Map();
@@ -168,10 +221,19 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
             workspaceFolders: [{ uri: { fsPath: root, path: root, scheme: 'file' }, name: path.basename(root), index: 0 }],
             workspaceFile: undefined,
             getConfiguration: (section) => ({
-                get: (key, fallback) => fallback,
+                get: (key, fallback) => {
+                    const value = readSettings()[`${section}.${key}`];
+                    return value === undefined ? fallback : value;
+                },
                 has: () => false,
                 inspect: (key) => ({ key: `${section}.${key}`, globalValue: undefined, workspaceValue: readSettings()[`${section}.${key}`] }),
-                update: async (key) => { record('setting', { key: `${section}.${key}` }); }
+                update: async (key, value) => {
+                    const setting = `${section}.${key}`;
+                    if (failing.has(setting)) {
+                        throw new Error('Unable to write into workspace settings. Please open the workspace settings to correct errors/warnings in the file and try again.');
+                    }
+                    record('setting', { key: setting, ...(value === undefined ? { removed: true } : { value }) });
+                }
             }),
             createFileSystemWatcher: (glob) => {
                 const label = typeof glob === 'string' ? glob : '(relative pattern)';
@@ -224,7 +286,14 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                 if (buttons.length > 0) {
                     const next = notices.shift();
                     const given = next !== null && typeof next === 'object' ? next : { answer: next };
-                    answer = given.when !== undefined && !String(message).includes(given.when) ? undefined : given.answer;
+                    const meant = given.when === undefined || String(message).includes(given.when);
+                    if (meant && given.pending) {
+                        // Left open: nobody has answered, and whoever awaits the answer keeps waiting.
+                        openNotices += 1;
+                        record('info', { message: String(message), items: buttons, answer: '(open)' });
+                        return new Promise((resolve) => { pendingNotices.push({ resolve, answer: given.releaseWith }); });
+                    }
+                    answer = meant ? given.answer : undefined;
                 }
                 record('info', { message: String(message), items: buttons, answer: answer === undefined ? null : answer });
                 return answer === null ? undefined : answer;
@@ -273,13 +342,14 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
         commands: {
             registerCommand: (id, handler) => { commands.set(id, handler); return disposable; },
             executeCommand: async (id, ...args) => {
-                // What shows or installs another extension is recorded; every other command is taken and dropped.
-                if (/^(extension\.open|workbench\.extensions\.)/.test(String(id))) { record('command', { id: String(id), args }); }
+                // What shows or installs another extension is recorded, and a restart of the Swift extension's
+                // language server; every other command is taken and dropped.
+                if (/^(extension\.open$|workbench\.extensions\.|swift\.restartLSPServer$)/.test(String(id))) { record('command', { id: String(id), args }); }
                 return undefined;
             }
         },
         extensions: {
-            getExtension: (id) => (missing.has(id) ? undefined : universal(`extension ${id}`)),
+            getExtension: (id) => (missing.has(id) ? undefined : (id === SWIFT_EXTENSION && swiftStandIn) || universal(`extension ${id}`)),
             onDidChange: (listener) => { extensionListeners.push(listener); return disposable; }
         },
         Uri: {
@@ -388,9 +458,26 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                         if (event.afterMs) { setTimeout(() => fire(event), event.afterMs); } else { fire(event); }
                     }
                 } else if (step.kind === 'extensions') {
-                    // Some extensions appear (installed, or enabled), and VS Code tells who listens; with none named it only tells.
+                    // Some extensions appear (installed, or enabled) or go, and VS Code tells who listens; with none named it only tells.
                     for (const id of step.appear || []) { missing.delete(id); }
+                    for (const id of step.disappear || []) { missing.add(id); }
                     for (const listener of extensionListeners) { listener(); }
+                } else if (step.kind === 'swiftFolder') {
+                    // The Swift extension takes a folder and tells its listeners one after the other, awaiting each as
+                    // its fireEvent does: a listener that waits for a notice's answer shows here as not returned.
+                    const folder = swiftFolder(step.add);
+                    swift.folders.push(folder);
+                    const told = (async () => {
+                        for (const observer of swift.observers) { await observer({ folder, operation: 'add', workspace: swiftContext }); }
+                    })();
+                    const returned = await Promise.race([told.then(() => true), new Promise((resolve) => setTimeout(() => resolve(false), 2000))]);
+                    record('swiftFolder', { added: step.add, listeners: swift.observers.size, returned, openNotices });
+                } else if (step.kind === 'releaseNotices') {
+                    // The user answers the notices that were left open, each as its `releaseWith` says.
+                    const released = pendingNotices.splice(0);
+                    openNotices -= released.length;
+                    for (const notice of released) { notice.resolve(notice.answer); }
+                    record('released', { count: released.length });
                 } else if (step.kind === 'debug') {
                     setDebugSession(step.active);
                 } else if (step.kind === 'file') {
@@ -468,7 +555,8 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
  */
 function runSteps(workspace, steps, options = {}) {
     const child = spawnSync(process.execPath, [__filename, '--child', JSON.stringify({
-        ...workspace, steps, languageClient: options.languageClient, missingExtensions: options.missingExtensions, globalStatePath: options.globalStatePath
+        ...workspace, steps, languageClient: options.languageClient, missingExtensions: options.missingExtensions, globalStatePath: options.globalStatePath,
+        swiftExtension: options.swiftExtension, failingSettings: options.failingSettings
     })], {
         encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: options.timeoutMs || 240000, env: { ...process.env, ...options.environment }
     });

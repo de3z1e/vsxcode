@@ -106,6 +106,8 @@ async function runSteps(root, check, startedAt) {
     const hoversAt = async (step) => (await vscode.commands.executeCommand('vscode.executeHoverProvider', uriOf(step.file), positionOf(step))) || [];
 
     const results = [];
+    // The Swift extension's folder events since the first `swiftFolders` step.
+    let swiftFolderEvents;
     const runStep = async (step) => {
         const result = { do: step.do, name: step.name };
         try {
@@ -207,6 +209,13 @@ async function runSteps(root, check, startedAt) {
                             return found.length >= step.atLeast ? found : undefined;
                         }, step.timeoutMs || 30000)) || await hoversAt(step);
                     }
+                    if (step.exactly !== undefined) {
+                        // Until the place has that many results and no more, as once a second server has gone.
+                        hovers = (await until(async () => {
+                            const found = await hoversAt(step);
+                            return found.length === step.exactly ? found : undefined;
+                        }, step.timeoutMs || 30000)) || await hoversAt(step);
+                    }
                     result.count = hovers.length;
                     result.text = hovers.map((hover) => hover.contents.map(textOf).join(' ')).join(' || ').replace(/\s+/g, ' ').slice(0, 200);
                     break;
@@ -290,6 +299,45 @@ async function runSteps(root, check, startedAt) {
                 }
                 case 'servers':
                     result.servers = vsxcodeServers();
+                    break;
+                case 'languageServers': {
+                    // Every sourcekit-lsp this window's extension host started, by its arguments: the Swift extension's
+                    // carries the workspace's swift.buildArguments. With `atLeast`, once that many run.
+                    const NAME = '/sourcekit-lsp';
+                    const read = () => spawnSync('ps', ['-axww', '-o', 'pid=,ppid=,command='], { encoding: 'utf8' }).stdout.split('\n')
+                        .map((line) => line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/))
+                        .filter((match) => match && Number(match[2]) === process.pid && new RegExp(`${NAME}( |$)`).test(match[3]))
+                        .map((match) => match[3].slice(match[3].indexOf(NAME) + NAME.length).trim());
+                    if (step.atLeast) { await until(() => read().length >= step.atLeast, step.timeoutMs || 30000); }
+                    result.servers = read();
+                    break;
+                }
+                case 'swiftFolders': {
+                    // The folders the Swift extension holds, by its public API, and every folder event it has fired since
+                    // the first step of this kind, which subscribes with a listener that returns at once. With
+                    // `awaitEvent`, once an event of that operation for that folder is among them.
+                    const extension = vscode.extensions.getExtension('swiftlang.swift-vscode');
+                    const context = extension ? await (await extension.activate()).waitForWorkspaceContext() : undefined;
+                    if (context && !swiftFolderEvents) {
+                        swiftFolderEvents = [];
+                        context.onDidChangeFolders((event) => {
+                            swiftFolderEvents.push({ operation: String(event.operation), folder: event.folder ? event.folder.relativePath : null, at: Date.now() - startedAt });
+                        });
+                    }
+                    if (step.awaitEvent && swiftFolderEvents) {
+                        const wanted = (event) => event.operation === step.awaitEvent.operation && event.folder === step.awaitEvent.folder;
+                        await until(() => swiftFolderEvents.some(wanted), step.timeoutMs || 10000, 100);
+                    }
+                    result.held = context ? context.folders.map((folder) => folder.relativePath) : null;
+                    result.events = swiftFolderEvents ? [...swiftFolderEvents] : null;
+                    break;
+                }
+                case 'acceptNotice':
+                    // Presses the first button of the notice in front; VS Code offers no way to press another. The two
+                    // commands follow each other at once: with 0.4 s between them, a press made just after the Swift
+                    // extension's `focus` event did nothing (the keyboard focus had left the notice again).
+                    await vscode.commands.executeCommand('notifications.focusToasts');
+                    await vscode.commands.executeCommand('notification.acceptPrimaryAction');
                     break;
                 case 'waitForFile':
                     result.found = Boolean(await until(() => fs.existsSync(fileOf(step.file)), step.timeoutMs || 90000));

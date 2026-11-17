@@ -13,7 +13,7 @@
  * the check builds compiles. The second target's build waits in a script phase while a marker file outside the
  * workspace exists, so the check decides when a build ends.
  *
- * With VSXCODE_IN_MEMORY=1 it checks the in-memory mode, in five windows on one profile:
+ * With VSXCODE_IN_MEMORY=1 it checks the in-memory mode, in nine windows on one profile:
  *  - A first open with nothing built, with the client library's message trace on (every message VSXcode's
  *    SourceKit-LSP client sends and receives, in the file VS Code keeps for the client's output channel). The first
  *    background build starts and waits, and the importing file has no diagnostics meanwhile; VSXcode's Build command
@@ -42,7 +42,15 @@
  *    A package's file is opened last in its window, and what VSXcode's own server answered is read from the trace:
  *    with the Swift extension installed, opening such a file makes that extension take the package's folder for
  *    its own (a server of its own there, an index build in the folder's `.build`, answers for other Swift files
- *    too). The check says which folder it took and removes that build folder before the next window.
+ *    too). The check says which folder it took and removes that build folder before the next window. The window
+ *    ends on a project file: the next one restores its editors, and with a package's file in front the Swift
+ *    extension would take the package before that window's first step.
+ *  - A window beside the Swift extension. It opens with no folder held by that extension and one hover result for a
+ *    project file's own symbol. Once a file of the local package is opened that extension takes the folder and the
+ *    symbol has two; its next folder event follows within 3 s, VSXcode's notice still open, so VSXcode's listener
+ *    holds nothing up. The helper presses the notice's first button: the workspace settings then hold
+ *    `swift.sourcekit-lsp.disable: true` and nothing else, and the symbol has one result again. The check removes
+ *    the settings file afterwards; what says that VSXcode wrote the entry stays in the profile.
  *  - A window for what would write in package mode: a project-file change and a device pick refresh the build graph
  *    and write nothing. It comes after the two above so that a pick of another kind of destination can't change
  *    what they build.
@@ -55,6 +63,9 @@
  *    Build made to fail leaves the failing file's error in the Problems view. Package mode (it comes after the
  *    in-memory windows, since it generates): Package.swift is generated, none of the Swift extension's settings is
  *    written, and VSXcode's log says why and holds no failed write.
+ *  - A window in package mode with the Swift extension, after the one above, for which the check puts the entry
+ *    back as the notice's choice left it: VSXcode removes the entry it wrote and restarts nothing, and the Swift
+ *    extension's server runs with the workspace's swift.buildArguments, as they are then, on its command line.
  * Without the variable it checks that a window gets what the released extension gives, the generated Package.swift
  * and the swift.buildArguments block, loads none of the in-memory mode's code, and that a Build made to fail leaves
  * the failing file's error in the Problems view, once and as the build tasks always reported it, which the Build
@@ -105,6 +116,9 @@ const ELSEWHERE = ['SourcePackages', 'elsewhere', 'NotServed.swift'];
 /** A line that makes the second target's file fail to compile, for the builds that are to fail. */
 const BROKEN_LINE = '\nlet brokenForTheCheck: Int = "text"\n';
 const SWIFT_EXTENSION = 'swiftlang.swift-vscode';
+/** The Swift extension's switch for its own language server, and the local package's folder as that extension names it. */
+const SERVER_OFF = 'swift.sourcekit-lsp.disable';
+const PACKAGE_FOLDER = 'VSXcodeCheckPackage';
 /** VSXcode's log lines about its background builds. */
 const STARTED = 'background build started';
 const ENDED = 'background build ended';
@@ -748,7 +762,11 @@ async function checkInMemory(setup) {
             { do: 'hover', name: 'checkout', file: checkoutOne, find: 'CheckedOutOther', offset: 2, atLeast: 1, timeoutMs: 60000 },
             { do: 'open', file: GREETER },
             { do: 'hover', name: 'packageHover', file: GREETER, find: 'PackageWords', offset: 2, atLeast: 1, timeoutMs: 60000 },
-            { do: 'wait', ms: 2000 }
+            { do: 'wait', ms: 2000 },
+            // The window ends on a project file: the next one restores this window's editors, and with a package's
+            // file in front the Swift extension would take the package before that window's first step.
+            { do: 'open', file: USES },
+            { do: 'wait', ms: 1000 }
         ]
     });
     const again = reopened.result('diagnostics');
@@ -780,6 +798,53 @@ async function checkInMemory(setup) {
         'still nothing generated in the workspace folder');
     await reportClosed(servedProcess(reopened.log), foldersBefore);
     removeSwiftExtensionBuild(setup, reopened);
+
+    // ── Beside the Swift extension: once it takes the local package its own server answers too, and VSXcode offers to turn it off ──
+    foldersBefore = buildServerFolders();
+    const beside = await openWindow(setup, "the Swift extension's server starts beside VSXcode's", {
+        environment: inMemory,
+        steps: [
+            { do: 'swiftFolders', name: 'atStart' },
+            { do: 'hover', name: 'served', file: USES, find: 'UsesKit', offset: 2, atLeast: 1, timeoutMs: 120000 },
+            // Long enough for a second server to answer, were one running.
+            { do: 'wait', ms: 4000 },
+            { do: 'hover', name: 'before', file: USES, find: 'UsesKit', offset: 2 },
+            { do: 'open', file: GREETER },
+            { do: 'hover', name: 'doubled', file: USES, find: 'UsesKit', offset: 2, atLeast: 2, timeoutMs: 30000 },
+            // The folder event that follows the one the notice answers; a listener that waited for the notice's
+            // answer would hold it back until the button is pressed, so the step would run into its limit.
+            { do: 'swiftFolders', name: 'taken', awaitEvent: { operation: 'focus', folder: PACKAGE_FOLDER }, timeoutMs: 10000 },
+            { do: 'acceptNotice', name: 'pressed' },
+            { do: 'waitForFile', name: 'settings', file: '.vscode/settings.json', timeoutMs: 15000 },
+            { do: 'hover', name: 'after', file: USES, find: 'UsesKit', offset: 2, exactly: 1, timeoutMs: 20000 },
+            { do: 'wait', ms: 1000 }
+        ]
+    });
+    const heldAtStart = beside.result('atStart').held;
+    report(Array.isArray(heldAtStart) && heldAtStart.length === 0 && beside.result('before').count === 1,
+        "the window opens with no folder held by the Swift extension, and a project file's own symbol has one hover result",
+        `${JSON.stringify(heldAtStart)}; ${beside.result('before').count} result(s)`);
+    const folderEvents = beside.result('taken').events || [];
+    const taken = folderEvents.find((event) => event.operation === 'add' && event.folder === PACKAGE_FOLDER);
+    const focused = taken && folderEvents.find((event) => event.operation === 'focus' && event.folder === PACKAGE_FOLDER && event.at >= taken.at);
+    report(taken !== undefined && beside.result('doubled').count === 2,
+        'once a file of the local package is opened the Swift extension takes its folder, and the same symbol has two',
+        `${beside.result('doubled').count} result(s); ${folderEvents.map((event) => event.operation).join(', ') || 'no folder event'}`);
+    report(/\[swift-extension\] the Swift extension holds a folder here and its language server is on/.test(beside.log), 'VSXcode sees it and says so');
+    report(focused !== undefined && focused.at - taken.at <= 3000 && focused.at < (beside.result('pressed').at || 0),
+        "the Swift extension's next folder event is not held up by the notice, which is still open",
+        focused ? `${focused.at - taken.at} ms after it took the folder, ${seconds((beside.result('pressed').at || 0) - focused.at)} before the notice was answered` : 'no focus event for the folder');
+    let besideSettings;
+    try { besideSettings = JSON.parse(fs.readFileSync(path.join(setup.workspace, '.vscode', 'settings.json'), 'utf8')); } catch { /* reported below */ }
+    report(beside.result('settings').found === true && besideSettings !== undefined && besideSettings[SERVER_OFF] === true && Object.keys(besideSettings).length === 1,
+        `the notice's first choice writes ${SERVER_OFF} to the workspace settings and nothing else`, besideSettings ? Object.keys(besideSettings).join(', ') : 'no settings file');
+    report(new RegExp(`\\[swift-extension\\] wrote ${SERVER_OFF.replace(/\./g, '\\.')} to the workspace settings`).test(beside.log), "VSXcode's log says so");
+    report(beside.result('after').count === 1, 'and the symbol has one hover result again', `${beside.result('after').count} result(s)`);
+    await reportClosed(servedProcess(beside.log), foldersBefore);
+    // The windows after find the folder as before: the entry goes (VSXcode's own mark of it stays in the profile, for
+    // the package-mode window further down), and so does what the Swift extension built.
+    fs.rmSync(path.join(setup.workspace, '.vscode'), { recursive: true, force: true });
+    removeSwiftExtensionBuild(setup, beside);
 
     // ── Without the Swift extension: VSXcode's own client is the only one, also for the local package's files ──
     foldersBefore = buildServerFolders();
@@ -864,6 +929,31 @@ async function checkInMemory(setup) {
         (packageAlone.result('files').files || []).filter((file) => file.startsWith('.vscode/')).join(', '));
     report(/the Swift extension is not installed or not enabled/.test(packageAlone.log) && !/could not write|restart failed/.test(packageAlone.log),
         "VSXcode's log says why, and holds no failed write or restart");
+
+    // ── Package mode with the Swift extension, after VSXcode turned its server off in in-memory mode ──
+    // The entry as the notice's choice left it; what says that VSXcode wrote it is in the profile since that window.
+    fs.mkdirSync(path.join(setup.workspace, '.vscode'), { recursive: true });
+    fs.writeFileSync(path.join(setup.workspace, '.vscode', 'settings.json'), JSON.stringify({ [SERVER_OFF]: true }, null, 4));
+    const serverBack = await openWindow(setup, "package mode after the Swift extension's server was turned off", {
+        steps: [
+            { do: 'process', name: 'process' },
+            { do: 'waitForLog', name: 'removed', pattern: `removed ${SERVER_OFF.replace(/\./g, '\\.')}, which VSXcode wrote here`, timeoutMs: 120000 },
+            { do: 'languageServers', name: 'servers', atLeast: 1, timeoutMs: 30000 },
+            { do: 'wait', ms: 2000 }
+        ]
+    });
+    report(serverBack.result('process').swiftExtension === true && serverBack.result('process').inMemory === null, 'the window has the Swift extension and no variable');
+    report(serverBack.result('removed').found === true && !/destination arguments changed; restarting the language server|restart failed/.test(serverBack.log),
+        'VSXcode removes the entry it wrote, and restarts nothing in that window');
+    let backSettings = {};
+    try { backSettings = JSON.parse(fs.readFileSync(path.join(setup.workspace, '.vscode', 'settings.json'), 'utf8')); } catch { /* reported below */ }
+    report(!(SERVER_OFF in backSettings), 'the workspace settings no longer hold it', Object.keys(backSettings).join(', ') || 'no settings');
+    // Whatever destination the pick window stored: for a simulator or a device VSXcode's block, for My Mac none of its own.
+    const block = Array.isArray(backSettings['swift.buildArguments']) ? backSettings['swift.buildArguments'] : [];
+    const servers = serverBack.result('servers').servers || [];
+    report(servers.length >= 1 && servers.every((given) => (block.length > 0 ? given.includes(block.join(' ')) : !given.includes('-Xswiftc'))),
+        "and the Swift extension's server runs with the workspace's swift.buildArguments as they are now",
+        `${servers.length} server(s); ${block.length} argument(s) in the settings; the first got ${(servers[0] || '').split(' ').length} word(s)`);
 
     // ── The fallbacks: no SourceKit-LSP to find, then one that exits at once ──
     const fallback = async (label, server, expected, reason) => {

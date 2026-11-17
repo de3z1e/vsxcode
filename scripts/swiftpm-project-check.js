@@ -23,6 +23,12 @@
  * from; "Don't Show Again" is remembered across activations; when the extension appears while the window is open the
  * settings are written, once, and not at all in a workspace kept as a SwiftPM package.
  *
+ * Package mode also undoes what the in-memory mode may have written for it: where workspace state says VSXcode turned
+ * the Swift extension's language server off (`swift.sourcekit-lsp.disable` in the workspace settings) and the entry
+ * is still on, the pass writes the destination's arguments, then removes the entry, and restarts nothing; an entry
+ * VSXcode did not write is left alone; a mark whose entry is gone or changed is only cleared; a removal VS Code
+ * refuses keeps the mark.
+ *
  * Usage: npm run test:swiftpm-project
  */
 'use strict';
@@ -44,6 +50,9 @@ const NOT_AGAIN = "Don't Show Again";
 /** The notices about the Swift extension, and the updates of settings that are its own. */
 const swiftNotices = (result) => of(result, 'info').filter((event) => event.message.includes('Swift extension'));
 const swiftSettings = (result) => of(result, 'setting').map((event) => event.key).filter((key) => key.startsWith('swift.'));
+/** The Swift extension's switch for its language server, and the workspace state that says VSXcode wrote it (in in-memory mode). */
+const SERVER_OFF = 'swift.sourcekit-lsp.disable';
+const TURNED_OFF_KEY = 'swiftExtensionServerTurnedOff';
 
 // ── Parent: fixtures and assertions ──────────────────────────────────────────────────
 
@@ -551,6 +560,73 @@ const SCENARIOS = [
             const after = changedFiles(initial, hashFiles(workspace.root));
             expect.that(after.length === 0, `files changed: ${after}`);
             return { workspace, problems: expect.problems, logs: [open, picked, appeared] };
+        }
+    },
+    {
+        name: "package mode after VSXcode turned the Swift extension's server off: the entry goes, after the arguments and with no restart",
+        run() {
+            const expect = expectations('server back');
+            const made = [];
+            const prepared = (settings, state) => {
+                const workspace = makeWorkspace('ordinary');
+                if (settings) { fs.writeFileSync(path.join(workspace.root, '.vscode', 'settings.json'), JSON.stringify(settings, null, 4)); }
+                if (state) { fs.writeFileSync(workspace.statePath, JSON.stringify(state)); }
+                made.push(workspace);
+                return workspace;
+            };
+            const stored = (workspace) => { try { return JSON.parse(fs.readFileSync(workspace.statePath, 'utf8')); } catch { return {}; } };
+            const serverWrites = (result) => of(result, 'setting').filter((event) => event.key === SERVER_OFF);
+            const restarts = (result) => of(result, 'command').filter((event) => event.id === 'swift.restartLSPServer');
+
+            // The entry and the mark, as the choice in in-memory mode left them.
+            const marked = prepared({ [SERVER_OFF]: true }, { [TURNED_OFF_KEY]: true });
+            const [back] = runSteps(marked, [{ kind: 'activate' }]);
+            checkNoCrash(back, expect);
+            const keys = swiftSettings(back);
+            expect.that(serverWrites(back).length === 1 && serverWrites(back)[0].removed === true,
+                `the entry was updated ${serverWrites(back).length} time(s): ${JSON.stringify(serverWrites(back))}`);
+            expect.that(keys.includes('swift.buildArguments') && keys.indexOf('swift.buildArguments') < keys.indexOf(SERVER_OFF), `the settings were written in the order ${keys}`);
+            expect.that(restarts(back).length === 0, `the language server was restarted ${restarts(back).length} time(s) by the pass that turned it back on`);
+            expect.that(!(TURNED_OFF_KEY in stored(marked)), 'the mark was not cleared');
+            expect.that(logLines(back, `removed ${SERVER_OFF}, which VSXcode wrote here`).length === 1, 'the log does not say once that the entry was removed');
+
+            // The control: with neither, the pass writes the arguments and restarts, so a restart is something the check sees.
+            const plain = prepared(undefined, undefined);
+            const [usual] = runSteps(plain, [{ kind: 'activate' }]);
+            checkNoCrash(usual, expect);
+            expect.that(swiftSettings(usual).includes('swift.buildArguments') && serverWrites(usual).length === 0 && restarts(usual).length >= 1,
+                `without the entry the pass wrote ${swiftSettings(usual)} and restarted ${restarts(usual).length} time(s)`);
+
+            // The entry without the mark: the user's own, or one that came with the checkout.
+            const theirs = prepared({ [SERVER_OFF]: true }, undefined);
+            const [left] = runSteps(theirs, [{ kind: 'activate' }]);
+            checkNoCrash(left, expect);
+            expect.that(serverWrites(left).length === 0, 'an entry VSXcode did not write was updated');
+            expect.that(logLines(left, `${SERVER_OFF} is on and VSXcode did not write it`).length === 1, 'the log does not say once that the language server stays off');
+
+            // The mark without the entry, and with an entry the user changed: theirs now.
+            const stale = [];
+            for (const settings of [undefined, { [SERVER_OFF]: false }]) {
+                const workspace = prepared(settings, { [TURNED_OFF_KEY]: true });
+                const [forgot] = runSteps(workspace, [{ kind: 'activate' }]);
+                checkNoCrash(forgot, expect);
+                expect.that(serverWrites(forgot).length === 0, `with ${JSON.stringify(settings)} in the settings the entry was updated`);
+                expect.that(!(TURNED_OFF_KEY in stored(workspace)), `with ${JSON.stringify(settings)} in the settings the mark was kept`);
+                stale.push(forgot);
+            }
+
+            // A removal VS Code refuses: the mark stays, for the next pass.
+            const refused = prepared({ [SERVER_OFF]: true }, { [TURNED_OFF_KEY]: true });
+            const [kept] = runSteps(refused, [{ kind: 'activate' }], { failingSettings: [SERVER_OFF] });
+            checkNoCrash(kept, expect);
+            expect.that(serverWrites(kept).length === 0 && stored(refused)[TURNED_OFF_KEY] === true, 'a removal that was refused cleared the mark');
+            expect.that(logLines(kept, `could not remove ${SERVER_OFF}`).length >= 1, 'the log does not say that the removal was refused');
+
+            for (const workspace of made.slice(1)) {
+                fs.rmSync(workspace.root, { recursive: true, force: true });
+                fs.rmSync(workspace.statePath, { force: true });
+            }
+            return { workspace: made[0], problems: expect.problems, logs: [back, usual, left, ...stale, kept] };
         }
     },
     {

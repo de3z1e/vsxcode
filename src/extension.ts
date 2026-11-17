@@ -56,6 +56,7 @@ import {
 import { XcodeBuildTaskProvider, TASK_TYPE } from './providers/taskProvider';
 import { backgroundBuildCommandLine } from './generators/buildTasks';
 import { UserActivity } from './utils/userActivity';
+import { SWIFT_EXTENSION_ID, restoreSwiftExtensionServer, swiftExtensionWatchWanted, watchSwiftExtension } from './providers/swiftExtensionWatch';
 import { XcodeDebugConfigProvider } from './providers/debugConfigProvider';
 import { SidebarProvider, autoConfigureBuildTasks, promptXcodeFirstLaunch } from './providers/sidebarProvider';
 import { XCTestController } from './providers/testController';
@@ -131,12 +132,12 @@ function currentDestinationType(workspaceState: vscode.Memento): DestinationType
     return config ? getDestinationType(config) : 'simulator';
 }
 
-/** The Swift extension: package mode's language server is its SourceKit-LSP, and the settings below are its own. */
-const SWIFT_EXTENSION_ID = 'swiftlang.swift-vscode';
 /** Global state: the user asked not to be told again that the Swift extension isn't there. */
 const SWIFT_EXTENSION_NOTICE_KEY = 'swiftExtensionNoticeDismissed';
 /** Says once per window that package mode has no language server without the Swift extension; set at activation, where the global state is. */
 let noteSwiftExtensionMissing: () => void = () => undefined;
+/** Removes the entry with which VSXcode turned the Swift extension's server off in in-memory mode; set at activation, where the workspace state is. */
+let restoreSwiftServer: (logger: (message: string) => void) => Promise<boolean> = async () => false;
 
 /** SourceKit-LSP reads its arguments only at launch; not awaited, since stopping the old server can take seconds. */
 function restartSourceKitLSP(logger: (message: string) => void): void {
@@ -229,7 +230,9 @@ async function configureSourceKitLSP(dest: DestinationType, platforms: Deploymen
         await write('swift.sourcekit-lsp', 'serverArguments', serverOwn.length > 0 ? serverOwn : undefined);
     }
 
-    if (changed) {
+    // Last, so the server the removal starts reads the arguments above; no restart then: one meeting a client still starting fails.
+    const turnedOn = await restoreSwiftServer(logger);
+    if (changed && !turnedOn) {
         restartSourceKitLSP(logger);
     }
 }
@@ -1285,6 +1288,23 @@ export function activate(context: vscode.ExtensionContext): void {
             }
         });
     };
+    restoreSwiftServer = (logger) => restoreSwiftExtensionServer(context.workspaceState, logger);
+    // In-memory mode: the watch for the Swift extension's second language server, begun once VSXcode's client runs, never awaited.
+    let swiftExtensionWatch: vscode.Disposable | undefined;
+    let swiftExtensionWatched = false;
+    const watchSwiftExtensionServer = (): void => {
+        swiftExtensionWatch?.dispose();
+        swiftExtensionWatched = true;
+        swiftExtensionWatch = swiftExtensionWatchWanted(context.workspaceState)
+            ? watchSwiftExtension(context.workspaceState, log, () => languageMode === 'in-memory')
+            : undefined;
+    };
+    const endSwiftExtensionWatch = (): void => {
+        swiftExtensionWatch?.dispose();
+        swiftExtensionWatch = undefined;
+        swiftExtensionWatched = false;
+    };
+    context.subscriptions.push({ dispose: endSwiftExtensionWatch });
     // The gated regeneration, so a workspace VSXcode doesn't manage stays untouched; it writes the settings too.
     let swiftExtensionThere = vscode.extensions.getExtension(SWIFT_EXTENSION_ID) !== undefined;
     context.subscriptions.push(vscode.extensions.onDidChange(() => {
@@ -1294,6 +1314,9 @@ export function activate(context: vscode.ExtensionContext): void {
         if (appeared && languageMode === 'package') {
             log('[sourcekit-lsp] the Swift extension is there now: generating the package and its settings again');
             regeneratePackageSwift('[swift-extension]');
+        } else if (appeared && languageMode === 'in-memory' && swiftExtensionWatched) {
+            // An extension that was missing brings a new API to watch.
+            watchSwiftExtensionServer();
         }
     }));
 
@@ -1504,11 +1527,13 @@ export function activate(context: vscode.ExtensionContext): void {
         if (languageToolchain) {
             try {
                 await (early ?? beginLanguageSupport(languageToolchain));
-                return;
             } catch (error) {
                 await fallBackToPackage(error, 'could not start');
                 return;
             }
+            // Beside the client, not part of its start: refreshes and the stop chain on that, and this may never settle.
+            watchSwiftExtensionServer();
+            return;
         }
         // A Generate command can switch the workspace to keep while build tasks are configured, so the run checks again.
         await generatePackageSwift(projectRoot, 'Debug', true, currentDestinationType(context.workspaceState), log, { onlyIf: () => workspaceManaged }).catch(() => {});
@@ -1527,6 +1552,7 @@ export function activate(context: vscode.ExtensionContext): void {
         languageMode = 'package';
         diskWatcher?.dispose();
         diskWatcher = undefined;
+        endSwiftExtensionWatch();
         log(`[language] in-memory mode ${what}: ${(error as { message?: string }).message || String(error)}; using the generated package`);
         // A Generate command can switch the workspace to keep meanwhile, so the run checks again.
         await generatePackageSwift(projectRoot, 'Debug', true, currentDestinationType(context.workspaceState), log, { onlyIf: () => workspaceManaged }).catch(() => {});

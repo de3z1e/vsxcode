@@ -10,6 +10,14 @@
  * each it looks at the targets, sources and arguments the stand-in got, at the change notices, and at the files in
  * the workspace: nothing may be written there but the project file's own edits.
  *
+ * Beside the Swift extension (a stand-in of the harness's with that extension's public API: it holds folders, replays
+ * them to a new listener and awaits each listener when it takes another, as the real one does), VSXcode watches for
+ * that extension's own language server and offers to end the doubled answers: one notice per window once a folder is
+ * held, unless that extension's server is off; a listener that returns while the notice is open; the three choices
+ * (the setting written and then marked as VSXcode's, the extension's page, both kept and not asked again); an API
+ * that fails, differs or never answers, which must hold nothing up; an extension that appears later; and the watch
+ * gone once the mode has gone back to the package.
+ *
  * One case runs without the variable: a model with generated classes must still reach Package.swift as before.
  *
  * The background builds, and what VSXcode keeps of the compiler arguments Xcode prints, are checked on a temp copy of
@@ -97,6 +105,8 @@ const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 /** The graph lists sources by full path, which puts generated files (under the home folder) wherever that falls: only the set is compared. */
 const sameSources = (sources, expected) => same([...(sources || [])].sort(), [...expected].sort());
 const run = (workspace, steps, standIn = {}) => runSteps(workspace, steps, { environment: IN_MEMORY, languageClient: standIn });
+/** The same beside a Swift extension that has its public API (the harness's `swiftExtension`). */
+const runBeside = (workspace, steps, swiftExtension, more = {}) => runSteps(workspace, steps, { environment: IN_MEMORY, languageClient: {}, swiftExtension, ...more });
 /** The generated classes of the workspace's one target, with their modification times. */
 function generatedTimes(workspace) {
     const folder = path.join(derivedSourcesPathForWorkspace(workspace.root), 'SyncApp');
@@ -284,6 +294,179 @@ function coreData() {
     report(written(all, [PROJECT, MODEL, 'SyncApp/Later.swift']).length === 0, 'and nothing but the project file is written in the workspace', written(all, [PROJECT, MODEL, 'SyncApp/Later.swift']).join(', '));
 }
 
+// ── Beside the Swift extension: its own language server answers too once it holds a folder ──
+
+const SWIFT_EXTENSION = 'swiftlang.swift-vscode';
+const SERVER_OFF = 'swift.sourcekit-lsp.disable';
+const TURN_OFF = 'Turn Its Server Off Here';
+const SHOW_EXTENSION = 'Show Extension';
+const KEEP_BOTH = 'Keep Both';
+const TURNED_OFF_KEY = 'swiftExtensionServerTurnedOff';
+const KEEP_BOTH_KEY = 'swiftExtensionKeepBoth';
+const ANSWERS_TWICE = "Swift extension's language server is running";
+const typed = (result, type) => (result.events || []).filter((event) => event.type === type);
+/** The notices about the second language server. */
+const doubled = (result) => typed(result, 'info').filter((event) => event.message.includes(ANSWERS_TWICE));
+/** How often the Swift extension was activated for its API. */
+const asked = (result) => typed(result, 'swiftExtension').filter((event) => event.what === 'activate').length;
+const storedKeys = (workspace) => { try { return Object.keys(JSON.parse(fs.readFileSync(workspace.statePath, 'utf8'))); } catch { return []; } };
+const swiftWrites = (result) => typed(result, 'setting').filter((event) => event.key.startsWith('swift.'));
+
+function besideTheSwiftExtension() {
+    console.log('beside the Swift extension');
+    const PACKAGE = 'Packages/Kit';
+    const HELD = { folders: [PACKAGE] };
+    const answer = (label) => [{ answer: label, when: ANSWERS_TWICE }];
+
+    // No folder held when the window opens; the extension takes one, then another.
+    let workspace = makeWorkspace();
+    let results = runBeside(workspace, [
+        { kind: 'activate' },
+        { kind: 'swiftFolder', add: PACKAGE, notices: [{ pending: true, when: ANSWERS_TWICE }] },
+        { kind: 'swiftFolder', add: 'Packages/Other' }
+    ], { folders: [] });
+    noCrash(results, 'beside the Swift extension');
+    const [open, first, second] = results;
+    report(open !== undefined && views(open).length === 1 && asked(open) === 1 && doubled(open).length === 0,
+        'with no folder held, the Swift extension is asked for its folders once and nothing is shown',
+        open ? `${asked(open)} activation(s), ${doubled(open).length} notice(s)` : 'no result');
+    const shown = first ? doubled(first) : [];
+    report(shown.length === 1 && same(shown[0].items, [TURN_OFF, SHOW_EXTENSION, KEEP_BOTH]), 'a folder it takes brings one notice with the three choices',
+        shown.map((event) => event.items.join(' / ')).join(' | ') || 'no notice');
+    const told = first ? typed(first, 'swiftFolder')[0] : undefined;
+    report(told !== undefined && told.listeners === 1 && told.returned === true && told.openNotices === 1,
+        "and VSXcode's listener has returned while that notice is still open", told ? `${told.listeners} listener(s), returned ${told.returned}, ${told.openNotices} notice(s) open` : 'no step');
+    report(second !== undefined && doubled(second).length === 0 && (typed(second, 'swiftFolder')[0] || {}).returned === true, 'a second folder brings no second notice');
+    report(written(results, []).length === 0 && results.flatMap(swiftWrites).length === 0 && !storedKeys(workspace).some((key) => [TURNED_OFF_KEY, KEEP_BOTH_KEY].includes(key)),
+        'and nothing is written or remembered while nobody answers', [...written(results, []), ...results.flatMap(swiftWrites).map((event) => event.key)].join(', '));
+
+    // The Swift extension's server is off already: nothing answers twice.
+    workspace = makeWorkspace();
+    workspace.write('.vscode/settings.json', JSON.stringify({ [SERVER_OFF]: true }));
+    results = runBeside(workspace, [{ kind: 'activate' }, { kind: 'swiftFolder', add: PACKAGE }], { folders: [] });
+    noCrash(results, 'its server off already');
+    report(results.length === 2 && results.every((result) => doubled(result).length === 0) && (typed(results[1], 'swiftFolder')[0] || {}).listeners === 1,
+        `with ${SERVER_OFF} on, a folder it takes brings no notice`);
+
+    // A folder held when the watch begins (a package at the root, say), and the first choice.
+    workspace = makeWorkspace();
+    results = runBeside(workspace, [{ kind: 'activate', notices: answer(TURN_OFF) }], HELD);
+    noCrash(results, 'a folder held at the start');
+    const [held] = results;
+    const order = held ? (held.events || []).filter((event) => (event.type === 'setting' && event.key === SERVER_OFF) || (event.type === 'state' && event.key === TURNED_OFF_KEY)) : [];
+    report(held !== undefined && doubled(held).length === 1 && doubled(held)[0].answer === TURN_OFF, 'a folder held when the watch begins brings the notice at the start');
+    report(same(order.map((event) => `${event.type}:${event.value === true ? 'true' : event.removed ? 'removed' : ''}`), ['setting:true', 'state:']) && storedKeys(workspace).includes(TURNED_OFF_KEY),
+        `${TURN_OFF} writes ${SERVER_OFF}: true to the workspace settings, then remembers that VSXcode wrote it`, order.map((event) => event.type).join(', ') || 'neither');
+    report(held !== undefined && typed(held, 'command').length === 0 && swiftWrites(held).length === 1 && typed(held, 'notice').length === 0, 'and does nothing else');
+
+    // The same choice where VS Code refuses the write.
+    workspace = makeWorkspace();
+    results = runBeside(workspace, [{ kind: 'activate', notices: answer(TURN_OFF) }], HELD, { failingSettings: [SERVER_OFF] });
+    noCrash(results, 'a write that is refused');
+    const warned = results[0] ? typed(results[0], 'notice').filter((event) => event.message.includes("could not turn the Swift extension's language server off")) : [];
+    report(warned.length === 1 && warned[0].message.includes('Unable to write into workspace settings') && !storedKeys(workspace).includes(TURNED_OFF_KEY)
+        && (results[0].log || []).some((line) => line.includes(`could not write ${SERVER_OFF}`)),
+        "a write VS Code refuses is shown with VS Code's reason and logged, and nothing is remembered", warned.map((event) => event.message.slice(0, 90)).join(' | ') || 'no warning');
+
+    // The second choice.
+    workspace = makeWorkspace();
+    results = runBeside(workspace, [{ kind: 'activate', notices: answer(SHOW_EXTENSION) }], HELD);
+    noCrash(results, 'Show Extension');
+    const opened = results[0] ? typed(results[0], 'command') : [];
+    report(opened.length === 1 && opened[0].id === 'extension.open' && same(opened[0].args, [SWIFT_EXTENSION]) && swiftWrites(results[0]).length === 0
+        && !storedKeys(workspace).some((key) => [TURNED_OFF_KEY, KEEP_BOTH_KEY].includes(key)),
+        `${SHOW_EXTENSION} opens the Swift extension's page and writes nothing`, opened.map((event) => `${event.id} ${JSON.stringify(event.args)}`).join(', ') || 'no command');
+
+    // The third, and the window after it.
+    workspace = makeWorkspace();
+    results = runBeside(workspace, [{ kind: 'activate', notices: answer(KEEP_BOTH) }], HELD);
+    noCrash(results, 'Keep Both');
+    report(storedKeys(workspace).includes(KEEP_BOTH_KEY) && !storedKeys(workspace).includes(TURNED_OFF_KEY) && swiftWrites(results[0]).length === 0,
+        `${KEEP_BOTH} is remembered for the workspace and writes nothing`);
+    results = runBeside(workspace, [{ kind: 'activate' }, { kind: 'swiftFolder', add: 'Packages/Other' }], HELD);
+    noCrash(results, 'a window after Keep Both');
+    report(results.length === 2 && views(results[0]).length === 1 && results.every((result) => asked(result) === 0 && doubled(result).length === 0)
+        && (typed(results[1], 'swiftFolder')[0] || {}).listeners === 0,
+        'a later window neither activates the Swift extension nor shows the notice', `${results.map(asked).join('+')} activation(s)`);
+
+    // Closed without a choice: asked again in the next window.
+    workspace = makeWorkspace();
+    const [unanswered] = runBeside(workspace, [{ kind: 'activate' }], HELD);
+    const [again] = runBeside(workspace, [{ kind: 'activate' }], HELD);
+    noCrash([unanswered, again], 'a notice closed without a choice');
+    report(unanswered !== undefined && again !== undefined && doubled(unanswered).length === 1 && doubled(unanswered)[0].answer === null && doubled(again).length === 1
+        && !storedKeys(workspace).some((key) => [TURNED_OFF_KEY, KEEP_BOTH_KEY].includes(key)),
+        'a notice closed without a choice is shown again in the next window');
+
+    // What the Swift extension may answer instead of its folders.
+    for (const [label, standIn, line] of [
+        ['an activation of the Swift extension that fails', { ...HELD, activation: 'rejects' }, /\[swift-extension\] could not be asked for the folders it holds: the Swift extension failed to activate/],
+        ['a workspace context that fails', { ...HELD, context: 'rejects' }, /\[swift-extension\] could not be asked for the folders it holds: the workspace context failed to load/],
+        ['an API without the folder event', { ...HELD, context: 'none' }, /\[swift-extension\] its API has no folder events/]
+    ]) {
+        workspace = makeWorkspace();
+        results = runBeside(workspace, [{ kind: 'activate' }], standIn);
+        noCrash(results, label);
+        const lines = results[0] ? (results[0].log || []).filter((entry) => line.test(entry)) : [];
+        report(results[0] !== undefined && views(results[0]).length === 1 && doubled(results[0]).length === 0 && lines.length === 1,
+            `${label} shows nothing and is logged once`, `${lines.length} line(s)`);
+    }
+    workspace = makeWorkspace();
+    results = runBeside(workspace, [{ kind: 'activate' }], { ...HELD, context: 'property' });
+    noCrash(results, 'the context as a property');
+    report(results[0] !== undefined && doubled(results[0]).length === 1, 'an API that gives its context as a property is watched as well');
+
+    // The watch is no part of the start: what never settles holds nothing up.
+    const edited = replaceOnce(SYNC_APP, '    "SDKROOT": "iphoneos",\n', '    "SDKROOT": "iphoneos",\n    "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "LATE",\n');
+    for (const [label, standIn] of [
+        ['an activation of the Swift extension that never settles', { ...HELD, activation: 'never' }],
+        ['a workspace context that never settles', { ...HELD, context: 'never' }]
+    ]) {
+        workspace = makeWorkspace();
+        results = runBeside(workspace, [
+            { kind: 'activate' },
+            { kind: 'fire', write: { relative: PROJECT, contents: edited }, ...PROJECT_CHANGED },
+            { kind: 'deactivate' }
+        ], standIn);
+        noCrash(results, label);
+        const served = results[1] ? lastView(results[1]) : undefined;
+        report(results.length === 3 && views(results[0]).length === 1 && asked(results[0]) === 1 && served !== undefined && served.conditions.includes('LATE')
+            && refreshed(results[1]).length === 1 && results.every((result) => doubled(result).length === 0),
+            `${label}: the start completes, a project-file change is served and the window closes`,
+            `${results.length} step(s); ${served ? served.conditions.join('+') || 'no condition' : 'no view after the change'}`);
+    }
+
+    // The extension appears while the window is open.
+    workspace = makeWorkspace();
+    results = runSteps(workspace, [
+        { kind: 'activate' },
+        { kind: 'extensions', appear: [SWIFT_EXTENSION], notices: [{ pending: true, when: ANSWERS_TWICE }] }
+    ], { environment: IN_MEMORY, languageClient: {}, swiftExtension: HELD, missingExtensions: [SWIFT_EXTENSION] });
+    noCrash(results, 'the Swift extension appears');
+    report(results.length === 2 && asked(results[0]) === 0 && doubled(results[0]).length === 0 && asked(results[1]) === 1 && doubled(results[1]).length === 1,
+        'a Swift extension that appears while the window is open is watched from then on',
+        results.map((result) => `${asked(result)} activation(s), ${doubled(result).length} notice(s)`).join('; '));
+
+    // A second watch in a window that has spoken already. VS Code itself keeps an activated extension there until the
+    // window reloads (measured: uninstalled while the window was open, it stayed, and no change was reported), so the
+    // harness makes it go and come back to get one: the window is not asked twice, and the notice of the first
+    // watch, still open, is carried out when answered, since the mode is still the in-memory one.
+    workspace = makeWorkspace();
+    results = runBeside(workspace, [
+        { kind: 'activate', notices: [{ pending: true, when: ANSWERS_TWICE, releaseWith: TURN_OFF }] },
+        { kind: 'extensions', disappear: [SWIFT_EXTENSION] },
+        { kind: 'extensions', appear: [SWIFT_EXTENSION] },
+        { kind: 'releaseNotices' }
+    ], HELD);
+    noCrash(results, 'a second watch in one window');
+    report(results.length === 4 && doubled(results[0]).length === 1 && asked(results[2]) === 1 && doubled(results[2]).length === 0,
+        'a watch that begins again in a window that has spoken does not ask a second time',
+        results.map((result) => `${asked(result)} activation(s), ${doubled(result).length} notice(s)`).join('; '));
+    const carried = results[3] ? swiftWrites(results[3]).filter((event) => event.key === SERVER_OFF && event.value === true) : [];
+    report(carried.length === 1 && storedKeys(workspace).includes(TURNED_OFF_KEY),
+        "and the first watch's notice, answered afterwards, is still carried out: the mode is the in-memory one", `${carried.length} write(s) of ${SERVER_OFF}`);
+}
+
 function cleanDerivedData() {
     console.log('Clean DerivedData');
     // The command lists the scheme folders under the real DerivedData base: with the fixture's own there, the answers
@@ -325,11 +508,29 @@ function cleanDerivedData() {
         report(kill !== undefined && kill.signal === 'SIGKILL' && kill.watched === true && !fs.existsSync(sentinel) && order.indexOf('kill') < order.indexOf('starting'),
             'a server that outlives its stop is killed before the index goes and before the new start', order.join(', '));
 
+        // Beside a Swift extension, whose folders VSXcode watches while the mode is in-memory.
         ({ workspace, sentinel } = prepare());
-        results = run(workspace, [{ kind: 'activate' }, clean], { failStart: 2 });
+        // The notice is open when the mode goes back, and is answered with its first choice afterwards.
+        results = runSteps(workspace, [
+            { kind: 'activate' },
+            { kind: 'swiftFolder', add: 'Packages/Kit', notices: [{ pending: true, when: ANSWERS_TWICE, releaseWith: TURN_OFF }] },
+            clean,
+            { kind: 'releaseNotices' },
+            { kind: 'swiftFolder', add: 'Packages/Other' }
+        ], { environment: IN_MEMORY, languageClient: { failStart: 2 }, swiftExtension: { folders: [] } });
         noCrash(results, 'clean, with a start that fails');
-        report((results[1].log || []).some((line) => /in-memory mode could not start again: .*; using the generated package/.test(line))
+        const [, noticed, cleaned, answered, afterwards] = results;
+        report(cleaned !== undefined && (cleaned.log || []).some((line) => /in-memory mode could not start again: .*; using the generated package/.test(line))
             && fs.existsSync(path.join(workspace.root, 'Package.swift')), 'a new start that fails is logged and the package is generated');
+        const later = afterwards ? typed(afterwards, 'swiftFolder')[0] : undefined;
+        report(asked(results[0]) === 1 && noticed !== undefined && doubled(noticed).length === 1 && later !== undefined && later.listeners === 0 && doubled(afterwards).length === 0,
+            "and the watch on the Swift extension's folders ends with the mode: a folder it takes afterwards brings no notice",
+            later ? `${later.listeners} listener(s) left` : 'no step');
+        const wrote = answered ? swiftWrites(answered).filter((event) => event.key === SERVER_OFF) : [];
+        report(answered !== undefined && (typed(answered, 'released')[0] || {}).count === 1 && wrote.length === 0 && !storedKeys(workspace).includes(TURNED_OFF_KEY)
+            && (answered.log || []).some((line) => line.includes('the in-memory mode has ended since the notice was shown')),
+            "a notice still open then, answered with its first choice, leaves the Swift extension's server on: package mode's language server is that one",
+            answered ? `${wrote.length} write(s) of ${SERVER_OFF}` : 'no step');
     } finally {
         fs.rmSync(schemeFolder, { recursive: true, force: true });
     }
@@ -610,6 +811,7 @@ function main() {
         filesOnDisk();
         projectFile();
         coreData();
+        besideTheSwiftExtension();
         cleanDerivedData();
         backgroundBuilds();
         packageMode();
