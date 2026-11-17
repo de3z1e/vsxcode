@@ -170,7 +170,17 @@ async function runSteps(root, check, startedAt) {
                 case 'process':
                     result.pid = process.pid;
                     result.inMemory = process.env.VSXCODE_IN_MEMORY || null;
+                    result.swiftExtension = vscode.extensions.getExtension('swiftlang.swift-vscode') !== undefined;
                     break;
+                case 'problems': {
+                    // By file name: in a temp folder a build names a file under /var and the editor under /private/var.
+                    const read = () => vscode.languages.getDiagnostics().flatMap(([uri, list]) => (path.basename(uri.fsPath) === step.file ? list : []))
+                        .map((diagnostic) => ({ line: diagnostic.range.start.line, source: diagnostic.source, severity: diagnostic.severity, message: diagnostic.message.split('\n')[0] }));
+                    const enough = (found) => (step.exactly !== undefined ? found.length === step.exactly : found.length >= (step.atLeast || 0));
+                    result.matched = Boolean(await until(() => enough(read()), step.timeoutMs || 30000));
+                    result.found = read();
+                    break;
+                }
                 case 'loaded':
                     // The extension host's modules, extensions' included, are in one cache.
                     result.loaded = step.modules.filter((module) => Object.keys(require.cache).some((file) => file.startsWith(module)));

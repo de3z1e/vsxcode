@@ -33,7 +33,7 @@
         "debugger"
     ],
     "extensionDependencies": [
-        "swiftlang.swift-vscode"
+        "llvm-vs-code-extensions.lldb-dap"
     ],
     "activationEvents": [
         "onDebug",
@@ -255,6 +255,24 @@
                 "type": "xcode-message"
             }
         ],
+        "problemMatchers": [
+            {
+                "name": "vsxcode-swiftc",
+                "owner": "swift",
+                "source": "swiftc",
+                "fileLocation": "absolute",
+                "pattern": [
+                    {
+                        "regexp": "^(.*?):(\\d+)(?::(\\d+))?:\\s+(warning|error|note):\\s+(.*)$",
+                        "file": 1,
+                        "line": 2,
+                        "column": 3,
+                        "severity": 4,
+                        "message": 5
+                    }
+                ]
+            }
+        ],
         "keybindings": [
             {
                 "key": "cmd+r",
@@ -279,7 +297,15 @@
                 "description": "Xcode target (cube), theme-neutral alias of symbol-method",
                 "default": "symbol-method"
             }
-        }
+        },
+        "languages": [
+            {
+                "id": "swift",
+                "extensions": [
+                    ".swiftinterface"
+                ]
+            }
+        ]
     },
     "scripts": {
         "compile": "tsc -p ./",

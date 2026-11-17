@@ -131,6 +131,13 @@ function currentDestinationType(workspaceState: vscode.Memento): DestinationType
     return config ? getDestinationType(config) : 'simulator';
 }
 
+/** The Swift extension: package mode's language server is its SourceKit-LSP, and the settings below are its own. */
+const SWIFT_EXTENSION_ID = 'swiftlang.swift-vscode';
+/** Global state: the user asked not to be told again that the Swift extension isn't there. */
+const SWIFT_EXTENSION_NOTICE_KEY = 'swiftExtensionNoticeDismissed';
+/** Says once per window that package mode has no language server without the Swift extension; set at activation, where the global state is. */
+let noteSwiftExtensionMissing: () => void = () => undefined;
+
 /** SourceKit-LSP reads its arguments only at launch; not awaited, since stopping the old server can take seconds. */
 function restartSourceKitLSP(logger: (message: string) => void): void {
     logger('[sourcekit-lsp] destination arguments changed; restarting the language server');
@@ -170,6 +177,11 @@ function refreshLanguageSupport(reason: string): void {
 async function configureSourceKitLSP(dest: DestinationType, platforms: DeploymentTarget[], logger: (message: string) => void): Promise<void> {
     if (languageMode === 'in-memory') {
         // No settings are written in this mode: a changed selection refreshes the build graph where it is stored.
+        return;
+    }
+    if (!vscode.extensions.getExtension(SWIFT_EXTENSION_ID)) {
+        // Not installed, or disabled: nothing reads these settings, and VS Code refuses to write one no extension registers.
+        noteSwiftExtensionMissing();
         return;
     }
     let block: string[] | undefined;
@@ -1251,6 +1263,39 @@ export function activate(context: vscode.ExtensionContext): void {
             log(`${source} Package.swift regen failed: ${message}`);
         });
     };
+
+    // The extension's page rather than an install: it also offers Enable, and a disabled extension reads as missing.
+    let swiftExtensionNoted = false;
+    noteSwiftExtensionMissing = (): void => {
+        // Not in a workspace VSXcode was told to leave alone: a device pick configures there too.
+        if (swiftExtensionNoted || !workspaceManaged) { return; }
+        swiftExtensionNoted = true;
+        log('[sourcekit-lsp] the Swift extension is not installed or not enabled: the generated package has no language server, and no settings are written for one');
+        if (context.globalState.get<boolean>(SWIFT_EXTENSION_NOTICE_KEY)) { return; }
+        void vscode.window.showInformationMessage(
+            'Code completion and diagnostics in this workspace come from the Swift extension, which is not installed or not enabled here.',
+            'Show Extension', "Don't Show Again"
+        ).then((choice) => {
+            if (choice === 'Show Extension') {
+                vscode.commands.executeCommand('extension.open', SWIFT_EXTENSION_ID).then(undefined, (error) => {
+                    log(`[sourcekit-lsp] the Swift extension's page could not be opened: ${(error as { message?: string }).message || String(error)}`);
+                });
+            } else if (choice === "Don't Show Again") {
+                void context.globalState.update(SWIFT_EXTENSION_NOTICE_KEY, true);
+            }
+        });
+    };
+    // The gated regeneration, so a workspace VSXcode doesn't manage stays untouched; it writes the settings too.
+    let swiftExtensionThere = vscode.extensions.getExtension(SWIFT_EXTENSION_ID) !== undefined;
+    context.subscriptions.push(vscode.extensions.onDidChange(() => {
+        const there = vscode.extensions.getExtension(SWIFT_EXTENSION_ID) !== undefined;
+        const appeared = there && !swiftExtensionThere;
+        swiftExtensionThere = there;
+        if (appeared && languageMode === 'package') {
+            log('[sourcekit-lsp] the Swift extension is there now: generating the package and its settings again');
+            regeneratePackageSwift('[swift-extension]');
+        }
+    }));
 
     // Editing entities rewrites only files inside the bundle, which the bundle-level watcher never sees and pbxproj never records — so nothing else re-runs codegen.
     const watchModelContents = (): vscode.Disposable[] => {

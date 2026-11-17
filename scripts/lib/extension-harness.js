@@ -14,6 +14,13 @@
  * on a step waits for a log line before the step is taken for done; `languageClient.debugSession` starts with a debug
  * session active,
  * `activeDocument` puts a Swift file of the workspace in front, and `watchGone` records when a path disappears.
+ *
+ * Extensions other than VSXcode: `missingExtensions` names the ones `vscode.extensions.getExtension` finds nothing
+ * for (every other id is there), and an `extensions` step makes some of them appear and tells the listeners of
+ * `vscode.extensions.onDidChange`, or tells them with nothing changed. A notice with buttons
+ * (`showInformationMessage`) is answered from the step's `notices`, as modal dialogs are from its `answers`; the
+ * commands that show or install an extension are recorded. `globalStatePath` names a file the global state is kept
+ * in between activations; without it every activation starts with an empty one, as before.
  */
 
 const fs = require('fs');
@@ -73,7 +80,7 @@ function changedFiles(before, after) {
 
 // ── Child: one activation against the stub ───────────────────────────────────────────
 
-function runChild({ root, statePath, steps, languageClient }) {
+function runChild({ root, statePath, steps, languageClient, missingExtensions, globalStatePath }) {
     const events = [];
     let lastActivity = Date.now();
     const record = (type, detail) => {
@@ -116,10 +123,14 @@ function runChild({ root, statePath, steps, languageClient }) {
         },
         keys: () => Object.keys(state)
     };
-    const globalValues = {};
+    const globalValues = globalStatePath && fs.existsSync(globalStatePath) ? JSON.parse(fs.readFileSync(globalStatePath, 'utf8')) : {};
     const globalState = {
         get: (key, fallback) => (key in globalValues ? globalValues[key] : fallback),
-        update: async (key, value) => { globalValues[key] = value; },
+        update: async (key, value) => {
+            globalValues[key] = value;
+            if (globalStatePath) { fs.writeFileSync(globalStatePath, JSON.stringify(globalValues)); }
+            record('globalState', { key });
+        },
         keys: () => Object.keys(globalValues),
         setKeysForSync: () => {}
     };
@@ -127,6 +138,11 @@ function runChild({ root, statePath, steps, languageClient }) {
     let answers = [];
     // Answers for showInputBox and showQuickPick, kept apart from the modal dialogs' so existing steps answer as before.
     let inputs = [];
+    // Answers for notices with buttons: a label, or { answer, when } for a notice whose message holds `when`.
+    let notices = [];
+    // Extensions that are not there, and who wants to hear when that changes.
+    const missing = new Set(missingExtensions || []);
+    const extensionListeners = [];
     let stepStart = {};
     const watchers = [];
     const commands = new Map();
@@ -202,7 +218,17 @@ function runChild({ root, statePath, steps, languageClient }) {
                 }
                 return answer === null ? undefined : answer;
             },
-            showInformationMessage: async (message) => { record('info', { message: String(message) }); return undefined; },
+            showInformationMessage: async (message, ...items) => {
+                const buttons = items.filter((item) => typeof item === 'string');
+                let answer;
+                if (buttons.length > 0) {
+                    const next = notices.shift();
+                    const given = next !== null && typeof next === 'object' ? next : { answer: next };
+                    answer = given.when !== undefined && !String(message).includes(given.when) ? undefined : given.answer;
+                }
+                record('info', { message: String(message), items: buttons, answer: answer === undefined ? null : answer });
+                return answer === null ? undefined : answer;
+            },
             showErrorMessage: async (message) => { record('error', { message: String(message) }); return undefined; },
             showQuickPick: async (items, options) => {
                 record('quickPick', { placeHolder: options && options.placeHolder });
@@ -246,7 +272,15 @@ function runChild({ root, statePath, steps, languageClient }) {
         },
         commands: {
             registerCommand: (id, handler) => { commands.set(id, handler); return disposable; },
-            executeCommand: async () => undefined
+            executeCommand: async (id, ...args) => {
+                // What shows or installs another extension is recorded; every other command is taken and dropped.
+                if (/^(extension\.open|workbench\.extensions\.)/.test(String(id))) { record('command', { id: String(id), args }); }
+                return undefined;
+            }
+        },
+        extensions: {
+            getExtension: (id) => (missing.has(id) ? undefined : universal(`extension ${id}`)),
+            onDidChange: (listener) => { extensionListeners.push(listener); return disposable; }
         },
         Uri: {
             file: (p) => ({ fsPath: p, path: p, scheme: 'file', toString: () => `file://${p}` }),
@@ -338,6 +372,7 @@ function runChild({ root, statePath, steps, languageClient }) {
             stepStart = hashFiles(root);
             answers = [...(step.answers || [])];
             inputs = [...(step.inputs || [])];
+            notices = [...(step.notices || [])];
             try {
                 if (step.kind === 'activate') {
                     extension.activate(context);
@@ -352,6 +387,10 @@ function runChild({ root, statePath, steps, languageClient }) {
                     for (const event of step.events) {
                         if (event.afterMs) { setTimeout(() => fire(event), event.afterMs); } else { fire(event); }
                     }
+                } else if (step.kind === 'extensions') {
+                    // Some extensions appear (installed, or enabled), and VS Code tells who listens; with none named it only tells.
+                    for (const id of step.appear || []) { missing.delete(id); }
+                    for (const listener of extensionListeners) { listener(); }
                 } else if (step.kind === 'debug') {
                     setDebugSession(step.active);
                 } else if (step.kind === 'file') {
@@ -424,10 +463,13 @@ function runChild({ root, statePath, steps, languageClient }) {
 
 /**
  * Runs the steps in a child process on the workspace (`{ root, statePath }`) and returns one result per step.
- * `options.environment` is added to the child's environment; `options.languageClient` asks for the stand-in client.
+ * `options.environment` is added to the child's environment; `options.languageClient` asks for the stand-in client;
+ * `options.missingExtensions` and `options.globalStatePath` are described at the top of this file.
  */
 function runSteps(workspace, steps, options = {}) {
-    const child = spawnSync(process.execPath, [__filename, '--child', JSON.stringify({ ...workspace, steps, languageClient: options.languageClient })], {
+    const child = spawnSync(process.execPath, [__filename, '--child', JSON.stringify({
+        ...workspace, steps, languageClient: options.languageClient, missingExtensions: options.missingExtensions, globalStatePath: options.globalStatePath
+    })], {
         encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: options.timeoutMs || 240000, env: { ...process.env, ...options.environment }
     });
     const lines = (child.stdout || '').trim().split('\n');

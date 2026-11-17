@@ -23,6 +23,9 @@ const BUILD_COLORS: [RegExp, string][] = [
     [/^(.*failures\).*)$/gm, '\x1b[31m$1\x1b[0m'],
 ];
 
+/** Defined in package.json as the Swift extension's `$swiftc` word for word, so builds report alike without that extension. */
+const BUILD_PROBLEM_MATCHER = '$vsxcode-swiftc';
+
 function colorizeBuildOutput(text: string): string {
     for (const [pattern, replacement] of BUILD_COLORS) {
         text = text.replace(pattern, replacement);
@@ -197,7 +200,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
             { type: TASK_TYPE, task: 'build', dontTriggerTestDiscovery: true },
             folder, 'Build', TASK_SOURCE,
             new vscode.CustomExecution(async () => new TaskTerminal(buildCommandLine(config), cwd, { colorize: true, activity: this.activity('build') })),
-            '$swiftc'
+            BUILD_PROBLEM_MATCHER
         );
         task.group = vscode.TaskGroup.Build;
         task.presentationOptions = {
@@ -218,7 +221,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
             { type: TASK_TYPE, task: 'build', dontTriggerTestDiscovery: true },
             folder, 'Build for Testing', TASK_SOURCE,
             new vscode.CustomExecution(async () => new TaskTerminal(buildForTestingCommandLine(config), cwd, { colorize: true, activity: this.activity('build-for-testing') })),
-            '$swiftc'
+            BUILD_PROBLEM_MATCHER
         );
         task.group = vscode.TaskGroup.Build;
         task.presentationOptions = {
@@ -235,7 +238,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
             { type: TASK_TYPE, task: 'build-install', dontTriggerTestDiscovery: true },
             folder, 'Build and Install', TASK_SOURCE,
             new vscode.CustomExecution(async () => new TaskTerminal(buildInstallCommandLine(config, currentXcodeToolchain()), cwd, { colorize: true, activity: this.activity('other-build') })),
-            '$swiftc'
+            BUILD_PROBLEM_MATCHER
         );
         task.presentationOptions = {
             reveal: vscode.TaskRevealKind.Always,
@@ -292,7 +295,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
             { type: TASK_TYPE, task: 'test', dontTriggerTestDiscovery: true },
             folder, 'Test', TASK_SOURCE,
             new vscode.CustomExecution(async () => new TaskTerminal(testCommandLine(config, currentXcodeToolchain()), cwd, { colorize: true, activity: this.activity('other-build') })),
-            '$swiftc'
+            BUILD_PROBLEM_MATCHER
         );
         task.group = vscode.TaskGroup.Test;
         task.presentationOptions = {

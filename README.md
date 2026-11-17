@@ -1,6 +1,6 @@
 # VSXcode
 
-Lightweight Xcode project integration for VS Code — IntelliSense, build tasks, full debugging with breakpoints and console output on simulators, physical devices, and your Mac, and native swift-format code formatting. Single dependency: the [Swift extension](https://marketplace.visualstudio.com/items?itemName=swiftlang.swift-vscode). Automatically generates `Package.swift` for full SourceKit-LSP support and configures build tasks that let you build, run, and debug iOS and macOS apps directly from VS Code.
+Lightweight Xcode project integration for VS Code — IntelliSense, build tasks, full debugging with breakpoints and console output on simulators, physical devices, and your Mac, and native swift-format code formatting. Single dependency: [LLDB DAP](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.lldb-dap), for debugging. Automatically generates `Package.swift`, which gives the [Swift extension](https://marketplace.visualstudio.com/items?itemName=swiftlang.swift-vscode) full SourceKit-LSP support for the project, and configures build tasks that let you build, run, and debug iOS and macOS apps directly from VS Code.
 
 ### What's new in 3.13.0
 
@@ -111,7 +111,8 @@ Working with an AI coding assistant in a Swift project that uses VSXcode? Click 
 
 ### Dependencies
 
-- [Swift for VS Code](https://marketplace.visualstudio.com/items?itemName=swiftlang.swift-vscode) — automatically installed as a dependency. Provides SourceKit-LSP support and includes LLDB DAP for debugging.
+- [LLDB DAP](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.lldb-dap) — automatically installed as a dependency. Debugs the app on simulators, devices and your Mac.
+- [Swift for VS Code](https://marketplace.visualstudio.com/items?itemName=swiftlang.swift-vscode) — not installed automatically. It provides the code completion and diagnostics (SourceKit-LSP) for the generated `Package.swift`; without it VSXcode still builds, runs, debugs, tests and formats, and tells you once per window that the editor's language support needs it.
 
 ### Installation
 

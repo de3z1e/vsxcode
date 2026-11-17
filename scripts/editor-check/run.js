@@ -49,12 +49,20 @@
  *  - Two windows with an `xcrun` of the check's own first on the PATH, which changes only the lookup of
  *    sourcekit-lsp: none to find, then one that exits at once. Each opens the folder with nothing generated in it;
  *    VSXcode must say why and go back to the generated package.
+ *  - Two windows on an extensions folder that holds LLDB DAP alone, since the Swift extension is optional.
+ *    In-memory mode: a project file gets its diagnostics and one hover result, the local package's file
+ *    exactly one hover result and no build folder of the Swift extension's, a generated interface is Swift, and a
+ *    Build made to fail leaves the failing file's error in the Problems view. Package mode (it comes after the
+ *    in-memory windows, since it generates): Package.swift is generated, none of the Swift extension's settings is
+ *    written, and VSXcode's log says why and holds no failed write.
  * Without the variable it checks that a window gets what the released extension gives, the generated Package.swift
- * and the swift.buildArguments block, and loads none of the in-memory mode's code.
+ * and the swift.buildArguments block, loads none of the in-memory mode's code, and that a Build made to fail leaves
+ * the failing file's error in the Problems view, once and as the build tasks always reported it, which the Build
+ * that succeeds takes away again.
  *
- * The in-memory windows build for real into ~/Library/Developer/VSCode/DerivedData/VSXcodeCheckMain, the folder of
- * the fixture's scheme. The check refuses to run in that mode when a folder named VSXcodeCheck… is already there,
- * and removes the ones its run made.
+ * Both runs build for real into ~/Library/Developer/VSCode/DerivedData/VSXcodeCheckMain, the folder of the fixture's
+ * scheme. The check refuses to run when a folder named VSXcodeCheck… is already there, and removes the ones its run
+ * made.
  *
  * Usage: npm run test:editor                         package mode
  *        VSXCODE_IN_MEMORY=1 npm run test:editor     in-memory mode
@@ -94,6 +102,9 @@ const CHECKOUT_FILES = {
     'Two.swift': 'public struct CheckedOutOther {\n    public let value = 1\n}\n'
 };
 const ELSEWHERE = ['SourcePackages', 'elsewhere', 'NotServed.swift'];
+/** A line that makes the second target's file fail to compile, for the builds that are to fail. */
+const BROKEN_LINE = '\nlet brokenForTheCheck: Int = "text"\n';
+const SWIFT_EXTENSION = 'swiftlang.swift-vscode';
 /** VSXcode's log lines about its background builds. */
 const STARTED = 'background build started';
 const ENDED = 'background build ended';
@@ -282,6 +293,7 @@ function prepare(installed) {
         userData: path.join(root, 'ud'),
         logs: path.join(root, 'ud', 'logs'),
         extensions: path.join(root, 'ext'),
+        extensionsWithoutSwift: path.join(root, 'ext-no-swift'),
         workspace: path.join(root, WORKSPACE_NAME),
         outside: path.join(root, 'outside', 'Outside.swift'),
         shim: path.join(root, 'shim'),
@@ -298,14 +310,19 @@ function prepare(installed) {
         'workbench.startupEditor': 'none', 'git.enabled': false, [`${CLIENT_ID}.trace.server`]: 'verbose'
     }, null, 2));
 
-    // The extensions folder: copies of the two VSXcode runs beside.
-    fs.mkdirSync(setup.extensions, { recursive: true });
-    for (const entry of installed.entries) {
-        fs.cpSync(path.join(installed.source, entry.relativeLocation), path.join(setup.extensions, entry.relativeLocation), { recursive: true });
+    // The extensions folders: copies of the two VSXcode runs beside, and of LLDB DAP alone.
+    for (const [folder, entries] of [
+        [setup.extensions, installed.entries],
+        [setup.extensionsWithoutSwift, installed.entries.filter((entry) => entry.identifier.id !== SWIFT_EXTENSION)]
+    ]) {
+        fs.mkdirSync(folder, { recursive: true });
+        for (const entry of entries) {
+            fs.cpSync(path.join(installed.source, entry.relativeLocation), path.join(folder, entry.relativeLocation), { recursive: true });
+        }
+        fs.writeFileSync(path.join(folder, 'extensions.json'), JSON.stringify(entries.map((entry) => ({
+            ...entry, location: { ...entry.location, path: path.join(folder, entry.relativeLocation) }
+        }))));
     }
-    fs.writeFileSync(path.join(setup.extensions, 'extensions.json'), JSON.stringify(installed.entries.map((entry) => ({
-        ...entry, location: { ...entry.location, path: path.join(setup.extensions, entry.relativeLocation) }
-    }))));
 
     // The workspace: the check's project, whose waiting script looks for the marker beside the workspace, the files
     // of the one-target fixture for its probe target, and the extra files.
@@ -355,7 +372,7 @@ function prepare(installed) {
 }
 
 /** Opens the workspace in a window, lets the helper run the steps, waits for the window to close. */
-async function openWindow(setup, label, { steps, environment = {}, trace = false }) {
+async function openWindow(setup, label, { steps, environment = {}, trace = false, extensions = setup.extensions }) {
     console.log(`\n${label}`);
     fs.rmSync(setup.resultsFile, { force: true });
     fs.writeFileSync(setup.checkFile, JSON.stringify({ steps, results: setup.resultsFile, logs: setup.logs, channel: CHANNEL_FILE, scheme: EDITOR_SCHEME }));
@@ -363,7 +380,7 @@ async function openWindow(setup, label, { steps, environment = {}, trace = false
     const variables = { ...process.env, ...environment, VSXCODE_EDITOR_CHECK: setup.checkFile };
     if (environment.VSXCODE_IN_MEMORY === undefined) { delete variables.VSXCODE_IN_MEMORY; }
     const launched = spawnSync('code', [
-        '--user-data-dir', setup.userData, '--extensions-dir', setup.extensions,
+        '--user-data-dir', setup.userData, '--extensions-dir', extensions,
         ...(trace ? ['--log', `${EXTENSION_ID}:trace`] : []),
         `--extensionDevelopmentPath=${REPO}`, `--extensionDevelopmentPath=${HELPER}`, '--new-window', setup.workspace
     ], { env: variables, encoding: 'utf8' });
@@ -764,6 +781,49 @@ async function checkInMemory(setup) {
     await reportClosed(servedProcess(reopened.log), foldersBefore);
     removeSwiftExtensionBuild(setup, reopened);
 
+    // ── Without the Swift extension: VSXcode's own client is the only one, also for the local package's files ──
+    foldersBefore = buildServerFolders();
+    const alone = await openWindow(setup, 'in-memory mode without the Swift extension', {
+        environment: inMemory,
+        extensions: setup.extensionsWithoutSwift,
+        steps: [
+            { do: 'process', name: 'process' },
+            { do: 'open', file: 'One/Probe.swift' },
+            { do: 'diagnostics', name: 'diagnostics', file: 'One/Probe.swift', lines: [simulatorLine], timeoutMs: 120000 },
+            { do: 'hover', name: 'hover', file: 'One/Probe.swift', find: 'OtherThing', offset: 2 },
+            { do: 'definition', name: 'definition', file: 'One/Probe.swift', find: 'UILabel', offset: 2 },
+            { do: 'open', file: GREETER },
+            { do: 'hover', name: 'packageHover', file: GREETER, find: 'PackageWords', offset: 2, atLeast: 1, timeoutMs: 60000 },
+            // Long enough for a second server to have started, were there one to start.
+            { do: 'wait', ms: 4000 },
+            { do: 'hover', name: 'packageHoverLater', file: GREETER, find: 'PackageWords', offset: 2 },
+            // A build that fails: its error reaches the Problems view through VSXcode's own matcher.
+            { do: 'buildsSettled', name: 'settled' },
+            { do: 'append', file: KIT, text: BROKEN_LINE },
+            { do: 'command', name: 'failedBuild', command: 'vsxcode.sidebar.build' },
+            { do: 'problems', name: 'afterFailedBuild', file: path.basename(KIT), atLeast: 1, timeoutMs: 20000 },
+            { do: 'replace', file: KIT, find: BROKEN_LINE, with: '' },
+            { do: 'wait', ms: 1500 },
+            { do: 'files', name: 'files' }
+        ]
+    });
+    report(alone.result('process').swiftExtension === false, 'the window has no Swift extension');
+    report(alone.result('diagnostics').matched === true && alone.result('hover').count === 1,
+        "VSXcode's client serves the project's files: the probe file's error, and one hover result", `${alone.result('hover').count} result(s)`);
+    const interface_ = alone.result('definition');
+    report(interface_.scheme === EDITOR_SCHEME && interface_.language === 'swift', 'a generated interface is shown as Swift', `${interface_.scheme}, ${interface_.language}`);
+    report(alone.result('packageHover').count >= 1 && alone.result('packageHoverLater').count === 1 && /PackageWords/.test(alone.result('packageHoverLater').text || ''),
+        "the local package's file gets exactly one hover result on a type from the package's other file", `${alone.result('packageHoverLater').count} result(s)`);
+    report(!fs.existsSync(path.join(setup.workspace, 'VSXcodeCheckPackage', '.build')), "and the package's folder gets no build folder: nothing but VSXcode serves it");
+    const aloneTasks = alone.result('failedBuild').tasks || [];
+    const aloneReported = alone.result('afterFailedBuild').found || [];
+    report(aloneTasks.some((task) => task.name === 'Build' && task.exitCode !== 0) && aloneReported.length === 1 && aloneReported[0].source === 'swiftc' && aloneReported[0].severity === 0,
+        "a Build made to fail leaves the failing file's error in the Problems view",
+        `${aloneTasks.map((task) => `${task.name}: exit ${task.exitCode}`).join(', ')}; ${aloneReported.map((entry) => `[${entry.source}] ${entry.message}`).join(' | ') || 'no entry'}`);
+    const aloneFiles = alone.result('files').files || [];
+    report(aloneFiles.length > 0 && written(aloneFiles).length === 0, 'and nothing is generated in the workspace folder', written(aloneFiles).join(', '));
+    await reportClosed(servedProcess(alone.log), foldersBefore);
+
     // ── What would regenerate Package.swift or write the settings block in package mode: a project-file change, a device pick ──
     foldersBefore = buildServerFolders();
     const picking = await openWindow(setup, 'a project-file change and a device pick', {
@@ -786,6 +846,24 @@ async function checkInMemory(setup) {
     const pickedFiles = picking.result('files').files || [];
     report(pickedFiles.length > 0 && written(pickedFiles).length === 0, 'and neither writes a file in the workspace folder', written(pickedFiles).join(', '));
     await reportClosed(servedProcess(picking.log), foldersBefore);
+
+    // ── Package mode without the Swift extension: the package is generated, and nothing of that extension's is written ──
+    const packageAlone = await openWindow(setup, 'package mode without the Swift extension', {
+        extensions: setup.extensionsWithoutSwift,
+        steps: [
+            { do: 'process', name: 'process' },
+            { do: 'waitForFile', name: 'package', file: 'Package.swift', timeoutMs: 120000 },
+            { do: 'wait', ms: 3000 },
+            { do: 'files', name: 'files' }
+        ]
+    });
+    report(packageAlone.result('process').swiftExtension === false && packageAlone.result('process').inMemory === null,
+        'the window has no Swift extension and no variable');
+    report(packageAlone.result('package').found === true && hasPackage(setup), 'the workspace gets the generated Package.swift');
+    report(!(packageAlone.result('files').files || []).some((file) => file.startsWith('.vscode/')), "none of the Swift extension's settings is written",
+        (packageAlone.result('files').files || []).filter((file) => file.startsWith('.vscode/')).join(', '));
+    report(/the Swift extension is not installed or not enabled/.test(packageAlone.log) && !/could not write|restart failed/.test(packageAlone.log),
+        "VSXcode's log says why, and holds no failed write or restart");
 
     // ── The fallbacks: no SourceKit-LSP to find, then one that exits at once ──
     const fallback = async (label, server, expected, reason) => {
@@ -820,7 +898,14 @@ async function checkPackage(setup) {
             { do: 'process', name: 'process' },
             { do: 'waitForFile', name: 'package', file: 'Package.swift', timeoutMs: 120000 },
             { do: 'wait', ms: 3000 },
-            { do: 'loaded', name: 'loaded', modules: IN_MEMORY_MODULES }
+            { do: 'loaded', name: 'loaded', modules: IN_MEMORY_MODULES },
+            // What a build reports reaches the Problems view through VSXcode's own matcher.
+            { do: 'append', file: KIT, text: BROKEN_LINE },
+            { do: 'command', name: 'failedBuild', command: 'vsxcode.sidebar.build' },
+            { do: 'problems', name: 'afterFailedBuild', file: path.basename(KIT), atLeast: 1, timeoutMs: 20000 },
+            { do: 'replace', file: KIT, find: BROKEN_LINE, with: '' },
+            { do: 'command', name: 'fixedBuild', command: 'vsxcode.sidebar.build' },
+            { do: 'problems', name: 'afterFixedBuild', file: path.basename(KIT), exactly: 0, timeoutMs: 20000 }
         ]
     });
     report(result('process').inMemory === null, 'no variable reaches the extension host');
@@ -832,6 +917,14 @@ async function checkPackage(setup) {
     report(Array.isArray(settings['swift.buildArguments']) && settings['swift.buildArguments'].includes('-sdk'),
         'and the swift.buildArguments block');
     report(log.length > 0 && !/\[language\]/.test(log), "VSXcode's log names no in-memory mode");
+    const failedTasks = result('failedBuild').tasks || [];
+    const reported = result('afterFailedBuild').found || [];
+    report(failedTasks.some((task) => task.name === 'Build' && task.exitCode !== 0) && reported.length === 1 && reported[0].source === 'swiftc' && reported[0].severity === 0
+        && /cannot convert value/.test(reported[0].message),
+        "a Build made to fail leaves the failing file's error in the Problems view, once, with the source the build tasks always gave",
+        `${failedTasks.map((task) => `${task.name}: exit ${task.exitCode}`).join(', ')}; ${reported.map((entry) => `[${entry.source}] ${entry.message}`).join(' | ') || 'no entry'}`);
+    report((result('fixedBuild').tasks || []).some((task) => task.name === 'Build' && task.exitCode === 0) && result('afterFixedBuild').matched === true,
+        'and the Build that succeeds takes it away', (result('afterFixedBuild').found || []).map((entry) => `[${entry.source}] ${entry.message}`).join(' | '));
     const left = [...buildServerFolders()].filter((name) => !foldersBefore.has(name));
     report(left.length === 0, 'no build server folder appears', left.join(', '));
     report(!fs.existsSync(setup.indexRoot), 'and no index folder for the workspace');
@@ -848,7 +941,7 @@ function fixtureBuildFolders(setup) {
 
 async function main() {
     const setup = prepare(requirements());
-    if (IN_MEMORY && fixtureBuildFolders(setup).length > 0) {
+    if (fixtureBuildFolders(setup).length > 0) {
         fs.rmSync(setup.root, { recursive: true, force: true });
         stop(`builds into ${setup.derivedDataBase} under its fixture's scheme names and deletes what it built: ${fixtureBuildFolders(setup).join(', ')} exist${fixtureBuildFolders(setup).length === 1 ? 's' : ''} there already. Remove or rename ${fixtureBuildFolders(setup).length === 1 ? 'it' : 'them'} first.`);
     }
@@ -860,11 +953,9 @@ async function main() {
         // The index and the generated classes of a temp workspace are of no use to anyone.
         fs.rmSync(setup.indexRoot, { recursive: true, force: true });
         fs.rmSync(setup.codegenRoot, { recursive: true, force: true });
-        if (IN_MEMORY) {
-            // Built by this run: none of the name was there at its start.
-            for (const name of fixtureBuildFolders(setup)) {
-                fs.rmSync(path.join(setup.derivedDataBase, name), { recursive: true, force: true });
-            }
+        // Built by this run: none of the name was there at its start.
+        for (const name of fixtureBuildFolders(setup)) {
+            fs.rmSync(path.join(setup.derivedDataBase, name), { recursive: true, force: true });
         }
     }
     if (failures > 0) {

@@ -17,6 +17,12 @@
  * project's own file saved atomically, changes nothing; a second definition file in the bundle is reported once, in
  * Xcode's words, after a re-check; and the switch to the JSON file refreshes once. These need Xcode 27.2 or later.
  *
+ * The Swift extension is optional. Without it (not installed, or disabled: VS Code gives the same for both) package
+ * mode still generates Package.swift, writes none of the settings that are the Swift extension's own, and says once
+ * per window that the editor's language support comes from that extension, with its page to install or enable it
+ * from; "Don't Show Again" is remembered across activations; when the extension appears while the window is open the
+ * settings are written, once, and not at all in a workspace kept as a SwiftPM package.
+ *
  * Usage: npm run test:swiftpm-project
  */
 'use strict';
@@ -31,6 +37,13 @@ const FIXTURES = path.join(__dirname, 'fixtures');
 
 const FULLY = 'Use VSXcode fully';
 const KEEP = 'Keep it a SwiftPM package';
+/** The Swift extension, and the two buttons of the notice VSXcode shows in package mode when it isn't there. */
+const SWIFT_EXTENSION = 'swiftlang.swift-vscode';
+const SHOW_EXTENSION = 'Show Extension';
+const NOT_AGAIN = "Don't Show Again";
+/** The notices about the Swift extension, and the updates of settings that are its own. */
+const swiftNotices = (result) => of(result, 'info').filter((event) => event.message.includes('Swift extension'));
+const swiftSettings = (result) => of(result, 'setting').map((event) => event.key).filter((key) => key.startsWith('swift.'));
 
 // ── Parent: fixtures and assertions ──────────────────────────────────────────────────
 
@@ -426,6 +439,118 @@ const SCENARIOS = [
                 expect.that(pickers[0].labels.includes('My Mac'), `the picker lists no My Mac among its ${pickers[0].labels.length} entries`);
             }
             return { workspace, problems: expect.problems, logs: [open, changed, picker] };
+        }
+    },
+    {
+        name: 'package mode without the Swift extension: one notice, none of its settings written, Package.swift generated',
+        run() {
+            const workspace = makeWorkspace('ordinary');
+            // A block an earlier version wrote into the Swift extension's server arguments, which VSXcode moves out when it can.
+            const developerDir = spawnSync('/usr/bin/xcode-select', ['-p'], { encoding: 'utf8' }).stdout.trim();
+            const { sourceKitLSPArguments } = require(path.join(__dirname, '..', 'out', 'utils', 'sourceKitLSP.js'));
+            fs.writeFileSync(path.join(workspace.root, '.vscode', 'settings.json'),
+                JSON.stringify({ 'swift.sourcekit-lsp.serverArguments': [...sourceKitLSPArguments('simulator', developerDir, '17.0'), '--the-user-own'] }, null, 4));
+            const simulator = availableSimulatorName();
+            const expect = expectations('without');
+            const [open, picked] = runSteps(workspace, [
+                { kind: 'activate' },
+                { kind: 'command', id: 'vsxcode.sidebar.selectSimulator', inputs: simulator ? [simulator] : [] }
+            ], { missingExtensions: [SWIFT_EXTENSION] });
+            for (const result of [open, picked]) { checkNoCrash(result, expect); }
+            const notices = swiftNotices(open);
+            expect.that(notices.length === 1, `expected one notice about the Swift extension, saw ${notices.length}`);
+            expect.that(notices[0] && JSON.stringify(notices[0].items) === JSON.stringify([SHOW_EXTENSION, NOT_AGAIN]), `its buttons were ${JSON.stringify(notices[0] && notices[0].items)}`);
+            expect.that(swiftSettings(open).length === 0 && swiftSettings(picked).length === 0, `settings of the Swift extension's were written: ${[...swiftSettings(open), ...swiftSettings(picked)]}`);
+            expect.that(of(open, 'notice').every((event) => !event.message.includes('SourceKit-LSP')), `a warning was shown: ${of(open, 'notice').map((event) => event.message)}`);
+            expect.that(open.changed.includes('Package.swift'), 'Package.swift not generated');
+            expect.that(of(open, 'command').length === 0, `ran ${of(open, 'command').map((event) => event.id)} unasked`);
+            expect.that(simulator !== undefined && swiftNotices(picked).length === 0, 'a second configuration in the same window showed the notice again');
+            expect.that(logLines(open, 'the Swift extension is not installed or not enabled').length === 1, 'the log does not say once why nothing is configured');
+
+            // With the extension there, the same workspace gets the block and the old one moved, and no notice.
+            const withIt = makeWorkspace('ordinary');
+            fs.copyFileSync(path.join(workspace.root, '.vscode', 'settings.json'), path.join(withIt.root, '.vscode', 'settings.json'));
+            const [there] = runSteps(withIt, [{ kind: 'activate' }]);
+            checkNoCrash(there, expect);
+            expect.that(swiftNotices(there).length === 0, 'the notice was shown although the Swift extension is there');
+            expect.that(swiftSettings(there).includes('swift.buildArguments') && swiftSettings(there).includes('swift.sourcekit-lsp.serverArguments'),
+                `with the extension there the settings written were ${swiftSettings(there)}`);
+            fs.rmSync(withIt.root, { recursive: true, force: true });
+            fs.rmSync(withIt.statePath, { force: true });
+            return { workspace, problems: expect.problems, logs: [open, picked, there] };
+        }
+    },
+    {
+        name: "the notice's buttons: the extension's page is opened, and Don't Show Again holds in a later window",
+        run() {
+            const workspace = makeWorkspace('ordinary');
+            const globalStatePath = `${workspace.statePath}.global.json`;
+            const expect = expectations('buttons');
+            const options = { missingExtensions: [SWIFT_EXTENSION], globalStatePath };
+            const [shown] = runSteps(workspace, [{ kind: 'activate', notices: [{ answer: SHOW_EXTENSION, when: 'Swift extension' }] }], options);
+            const [dismissed] = runSteps(workspace, [{ kind: 'activate', notices: [{ answer: NOT_AGAIN, when: 'Swift extension' }] }], options);
+            const [later] = runSteps(workspace, [{ kind: 'activate' }], options);
+            for (const result of [shown, dismissed, later]) { checkNoCrash(result, expect); }
+            const opened = of(shown, 'command');
+            expect.that(opened.length === 1 && opened[0].id === 'extension.open' && JSON.stringify(opened[0].args) === JSON.stringify([SWIFT_EXTENSION]),
+                `Show Extension ran ${JSON.stringify(opened.map((event) => [event.id, event.args]))}`);
+            expect.that(swiftNotices(dismissed).length === 1, 'a new window after Show Extension did not show the notice again');
+            expect.that(of(dismissed, 'command').length === 0, "Don't Show Again ran a command");
+            expect.that(swiftNotices(later).length === 0, "the notice came back in a later window after Don't Show Again");
+            expect.that(logLines(later, 'the Swift extension is not installed or not enabled').length === 1, 'the later window does not log why nothing is configured');
+            fs.rmSync(globalStatePath, { force: true });
+            return { workspace, problems: expect.problems, logs: [shown, dismissed, later] };
+        }
+    },
+    {
+        name: 'the Swift extension appears while the window is open: its settings are written once',
+        run() {
+            const workspace = makeWorkspace('ordinary');
+            const expect = expectations('appears');
+            const [open, appeared, again] = runSteps(workspace, [
+                { kind: 'activate' },
+                { kind: 'extensions', appear: [SWIFT_EXTENSION] },
+                { kind: 'extensions' }
+            ], { missingExtensions: [SWIFT_EXTENSION] });
+            for (const result of [open, appeared, again]) { checkNoCrash(result, expect); }
+            expect.that(swiftSettings(open).length === 0, `settings written before it appeared: ${swiftSettings(open)}`);
+            expect.that(JSON.stringify(swiftSettings(appeared)) === JSON.stringify(['swift.buildArguments']), `when it appeared the settings written were ${JSON.stringify(swiftSettings(appeared))}`);
+            expect.that(swiftNotices(appeared).length === 0, 'the notice was shown when the extension appeared');
+            expect.that(swiftSettings(again).length === 0 && logLines(again, 'the Swift extension is there now').length === 0,
+                `a report with nothing changed wrote ${swiftSettings(again)}`);
+            return { workspace, problems: expect.problems, logs: [open, appeared, again] };
+        }
+    },
+    {
+        name: 'SwiftPM project, kept, and the Swift extension appears: still nothing changes',
+        run() {
+            const expect = expectations('kept');
+            const simulator = availableSimulatorName();
+            // A selection stored while the project was used fully: with one, a device pick configures in a kept workspace
+            // too, which without the Swift extension must stay silent there.
+            const managed = makeWorkspace('swiftpm');
+            runSteps(managed, [{ kind: 'activate', answers: [FULLY] }]);
+            const stored = JSON.parse(fs.readFileSync(managed.statePath, 'utf8')).buildTaskConfig;
+            fs.rmSync(managed.root, { recursive: true, force: true });
+            fs.rmSync(managed.statePath, { force: true });
+            const workspace = makeWorkspace('swiftpm');
+            fs.writeFileSync(workspace.statePath, JSON.stringify({ buildTaskConfig: stored }));
+            const initial = hashFiles(workspace.root);
+            const [open, picked, appeared] = runSteps(workspace, [
+                { kind: 'activate', answers: [KEEP] },
+                { kind: 'command', id: 'vsxcode.sidebar.selectSimulator', inputs: simulator ? [simulator] : [] },
+                { kind: 'extensions', appear: [SWIFT_EXTENSION] }
+            ], { missingExtensions: [SWIFT_EXTENSION] });
+            for (const result of [open, picked, appeared]) { checkNoCrash(result, expect); }
+            expect.that(stored !== undefined && simulator !== undefined, 'no stored selection or no available iOS simulator: the pick was not made');
+            expect.that(of(picked, 'state').some((event) => event.key === 'buildTaskConfig'), 'the device pick stored nothing, so it configured nothing');
+            expect.that(swiftNotices(open).length === 0 && swiftNotices(picked).length === 0 && swiftNotices(appeared).length === 0,
+                'a workspace kept as a SwiftPM package was shown the notice');
+            expect.that(swiftSettings(picked).length === 0, `the device pick wrote ${swiftSettings(picked)}`);
+            expect.that(of(appeared, 'setting').length === 0, `settings written: ${of(appeared, 'setting').map((event) => event.key)}`);
+            const after = changedFiles(initial, hashFiles(workspace.root));
+            expect.that(after.length === 0, `files changed: ${after}`);
+            return { workspace, problems: expect.problems, logs: [open, picked, appeared] };
         }
     },
     {
