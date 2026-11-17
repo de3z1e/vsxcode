@@ -1,0 +1,138 @@
+'use strict';
+/**
+ * Stands in for vscode-languageclient in the plain-Node harness (./extension-harness.js). Its LanguageClient does
+ * what SourceKit-LSP does towards VSXcode's build server: it finds the server through the connection file under
+ * XDG_DATA_HOME, starts the file's argv, asks for targets, sources and arguments, and asks again after every change
+ * notice. Everything it is told is recorded as `language` events:
+ *   starting, started, start failed, stop, kill   the client's life, with the number of the start
+ *   view                                           each target's sources and what its arguments say
+ *   notice                                         a buildTarget/didChange
+ *
+ * Options: `startDelayMs` holds every start back, `failStart` makes the start of that number reject,
+ * `processOutlivesStop` keeps the server process alive after a stop until it is killed, and `watch` names a path
+ * whose existence each kill records.
+ */
+const fs = require('fs');
+const path = require('path');
+const { EventEmitter } = require('events');
+const { spawn } = require('child_process');
+const { pathToFileURL, fileURLToPath } = require('url');
+
+module.exports = function standIn({ record, options, repo, root }) {
+    const rpc = require(require.resolve('vscode-jsonrpc/node', { paths: [repo] }));
+    const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+    let starts = 0;
+    let processIds = 70000;
+
+    /** A source as the checks name it: relative to the workspace, or `generated:<name>` for one outside it. */
+    const named = (uri) => {
+        const file = fileURLToPath(uri);
+        const relative = path.relative(root, file);
+        return relative.startsWith('..') || path.isAbsolute(relative) ? `generated:${path.basename(file)}` : relative;
+    };
+    const after = (list, flag) => (list.includes(flag) ? list[list.indexOf(flag) + 1] : undefined);
+
+    /** The server process, as far as VSXcode looks at one: whether it has exited, the exit event, a kill. */
+    function serverProcess() {
+        const child = new EventEmitter();
+        child.pid = (processIds += 1);
+        child.exitCode = null;
+        child.signalCode = null;
+        child.kill = (signal) => {
+            record('language', { what: 'kill', signal: signal || 'SIGTERM', ...(options.watch ? { watched: fs.existsSync(options.watch) } : {}) });
+            child.signalCode = signal || 'SIGTERM';
+            setImmediate(() => child.emit('exit', null, child.signalCode));
+            return true;
+        };
+        return child;
+    }
+
+    class LanguageClient {
+        constructor(id, name, serverOptions, clientOptions) {
+            this.serverOptions = serverOptions;
+            this.clientOptions = clientOptions;
+            this.running = false;
+            // The library registers its features from this constructor, through the method a subclass overrides.
+            for (const method of ['textDocument/hover', 'textDocument/formatting', 'textDocument/rangeFormatting', 'textDocument/onTypeFormatting']) {
+                this.registerFeature({ registrationType: { method } });
+            }
+        }
+
+        registerFeature() {}
+        createDefaultErrorHandler() { return { error: () => ({ action: 1 }), closed: () => ({ action: 1 }) }; }
+        get protocol2CodeConverter() { return { asDocumentSelector: (selector) => selector }; }
+        onDidChangeState() { return { dispose() {} }; }
+        isRunning() { return this.running; }
+        get serverProcess() { return this.process; }
+
+        async start() {
+            const number = (starts += 1);
+            record('language', { what: 'starting', number });
+            if (options.startDelayMs) { await sleep(options.startDelayMs); }
+            if (options.failStart === number) {
+                record('language', { what: 'start failed', number });
+                throw new Error('the stand-in was told to fail this start');
+            }
+            // As SourceKit-LSP: the connection file under XDG_DATA_HOME names the command that reaches the server.
+            const connectionFile = JSON.parse(fs.readFileSync(path.join(this.serverOptions.options.env.XDG_DATA_HOME, 'bsp', 'vsxcode.json'), 'utf8'));
+            this.pipe = spawn(connectionFile.argv[0], connectionFile.argv.slice(1), { stdio: ['pipe', 'pipe', 'ignore'] });
+            this.connection = rpc.createMessageConnection(new rpc.StreamMessageReader(this.pipe.stdout), new rpc.StreamMessageWriter(this.pipe.stdin));
+            this.connection.onNotification('buildTarget/didChange', () => {
+                record('language', { what: 'notice' });
+                this.view().catch((error) => record('language', { what: 'view failed', error: String(error) }));
+            });
+            this.connection.listen();
+            await this.connection.sendRequest('build/initialize', {
+                displayName: 'stand-in', version: '0', bspVersion: '2.2.0', rootUri: pathToFileURL(root).href, capabilities: { languageIds: ['swift'] }
+            });
+            this.connection.sendNotification('build/initialized');
+            await this.view();
+            this.process = serverProcess();
+            this.running = true;
+            record('language', { what: 'started', number });
+        }
+
+        /** What the server answers now: every target's sources and the parts of its arguments the checks look at. */
+        async view() {
+            const { targets } = await this.connection.sendRequest('workspace/buildTargets', {});
+            const { items } = await this.connection.sendRequest('buildTarget/sources', { targets: targets.map((target) => target.id) });
+            const seen = [];
+            for (const [index, target] of targets.entries()) {
+                const sources = items[index].sources.map((source) => source.uri);
+                const answer = sources.length === 0 ? undefined : await this.connection.sendRequest('textDocument/sourceKitOptions', {
+                    textDocument: { uri: sources[0] }, target: target.id, language: 'swift'
+                });
+                const list = answer ? answer.compilerArguments : [];
+                seen.push({
+                    name: target.displayName,
+                    sources: sources.map(named),
+                    triple: after(list, '-target'),
+                    swiftVersion: after(list, '-swift-version'),
+                    conditions: list.filter((argument) => argument.startsWith('-D')).map((argument) => argument.slice(2))
+                });
+            }
+            record('language', { what: 'view', targets: seen });
+        }
+
+        async stop() {
+            record('language', { what: 'stop' });
+            this.running = false;
+            this.connection.dispose();
+            this.pipe.kill();
+            if (!options.processOutlivesStop) {
+                const child = this.process;
+                child.exitCode = 0;
+                setImmediate(() => child.emit('exit', 0, null));
+            }
+        }
+    }
+
+    return {
+        LanguageClient,
+        RevealOutputChannelOn: { Never: 4 },
+        ErrorAction: { Continue: 1, Shutdown: 2 },
+        CloseAction: { DoNotRestart: 1, Restart: 2 },
+        State: { Stopped: 1, Running: 2, Starting: 3 },
+        CancellationToken: { None: {} }
+    };
+};

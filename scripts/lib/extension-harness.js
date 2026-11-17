@@ -1,0 +1,369 @@
+'use strict';
+/**
+ * The plain-Node harness for the extension's activation, shared by scripts/swiftpm-project-check.js and
+ * scripts/language-support-check.js.
+ *
+ * It runs the compiled extension's activate() against a stubbed `vscode` in a child process, one per activation, so
+ * module state never carries over; workspace state persists between them in a JSON file. A step activates, runs a
+ * registered command, or delivers watcher events; the child records dialogs, QuickPicks, setting and state updates,
+ * watchers and their disposal, log lines and every file in the workspace, and prints one result per step. Asked for
+ * `languageClient`, it also replaces vscode-languageclient with ./language-client-stand-in.js.
+ */
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const Module = require('module');
+const { spawnSync } = require('child_process');
+
+const REPO = path.resolve(__dirname, '..', '..');
+const OUT = path.join(REPO, 'out');
+// The file-sync watchers; `**/*` is the Swift sync's folder watcher, and in package mode no other part of the extension creates one.
+const SYNC_WATCHERS = ['**/*.swift', '**/*', '**/*.xcdatamodeld', '**/*.xcdatamodeld/**'];
+const QUIET_MS = 2000;
+const MAX_WAIT_MS = 30000;
+
+// ── Workspace files ──────────────────────────────────────────────────────────────────
+
+function hashFiles(root) {
+    const hashes = {};
+    const walk = (dir) => {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+                walk(full);
+            } else if (entry.isFile()) {
+                hashes[path.relative(root, full)] = crypto.createHash('sha1').update(fs.readFileSync(full)).digest('hex');
+            }
+        }
+    };
+    walk(root);
+    return hashes;
+}
+
+function fileTimes(root) {
+    const times = {};
+    const walk = (dir) => {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+                walk(full);
+            } else if (entry.isFile()) {
+                times[path.relative(root, full)] = fs.statSync(full).mtimeMs;
+            }
+        }
+    };
+    walk(root);
+    return times;
+}
+
+function changedFiles(before, after) {
+    const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+    return [...keys].filter((key) => before[key] !== after[key]).sort();
+}
+
+// ── Child: one activation against the stub ───────────────────────────────────────────
+
+function runChild({ root, statePath, steps, languageClient }) {
+    const events = [];
+    let lastActivity = Date.now();
+    const record = (type, detail) => {
+        events.push({ type, ...detail });
+        lastActivity = Date.now();
+    };
+
+    const universal = (name) => new Proxy(function () {}, {
+        get(target, prop) {
+            if (prop === 'then') { return undefined; }
+            if (prop === Symbol.toPrimitive) { return () => `[${name}]`; }
+            if (prop === Symbol.iterator) { return function* () {}; }
+            if (prop === 'prototype') { return target.prototype; }
+            if (prop in target) { return target[prop]; }
+            return universal(`${name}.${String(prop)}`);
+        },
+        set(target, prop, value) { target[prop] = value; return true; },
+        apply() { return universal(`${name}()`); },
+        construct() {
+            return new Proxy({}, {
+                get(store, prop) {
+                    if (prop === 'then') { return undefined; }
+                    if (prop === Symbol.toPrimitive) { return () => `[new ${name}]`; }
+                    if (prop === Symbol.iterator) { return function* () {}; }
+                    if (prop in store) { return store[prop]; }
+                    return universal(`new ${name}.${String(prop)}`);
+                },
+                set(store, prop, value) { store[prop] = value; return true; }
+            });
+        }
+    });
+
+    const state = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, 'utf8')) : {};
+    const workspaceState = {
+        get: (key, fallback) => (key in state ? state[key] : fallback),
+        update: async (key, value) => {
+            if (value === undefined) { delete state[key]; } else { state[key] = value; }
+            fs.writeFileSync(statePath, JSON.stringify(state));
+            record('state', { key });
+        },
+        keys: () => Object.keys(state)
+    };
+    const globalValues = {};
+    const globalState = {
+        get: (key, fallback) => (key in globalValues ? globalValues[key] : fallback),
+        update: async (key, value) => { globalValues[key] = value; },
+        keys: () => Object.keys(globalValues),
+        setKeysForSync: () => {}
+    };
+
+    let answers = [];
+    // Answers for showInputBox and showQuickPick, kept apart from the modal dialogs' so existing steps answer as before.
+    let inputs = [];
+    let stepStart = {};
+    const watchers = [];
+    const commands = new Map();
+    const disposable = { dispose() {} };
+    const readSettings = () => {
+        try { return JSON.parse(fs.readFileSync(path.join(root, '.vscode', 'settings.json'), 'utf8')); } catch { return {}; }
+    };
+    /** Writes or removes the file (or the folder, `removeTree`) an event names, if any, then delivers the event to the live watchers for its glob. */
+    const fire = ({ write, remove, removeTree, glob, event, relative }) => {
+        if (write) {
+            fs.mkdirSync(path.dirname(path.join(root, write.relative)), { recursive: true });
+            fs.writeFileSync(path.join(root, write.relative), write.contents);
+        }
+        if (remove) { fs.rmSync(path.join(root, remove)); }
+        if (removeTree) { fs.rmSync(path.join(root, removeTree), { recursive: true }); }
+        for (const watcher of watchers.filter((candidate) => candidate.label === glob && !candidate.disposed)) {
+            for (const listener of watcher.listeners[event]) { listener({ fsPath: path.join(root, relative) }); }
+        }
+    };
+
+    const api = {
+        workspace: {
+            workspaceFolders: [{ uri: { fsPath: root, path: root, scheme: 'file' }, name: path.basename(root), index: 0 }],
+            workspaceFile: undefined,
+            getConfiguration: (section) => ({
+                get: (key, fallback) => fallback,
+                has: () => false,
+                inspect: (key) => ({ key: `${section}.${key}`, globalValue: undefined, workspaceValue: readSettings()[`${section}.${key}`] }),
+                update: async (key) => { record('setting', { key: `${section}.${key}` }); }
+            }),
+            createFileSystemWatcher: (glob) => {
+                const label = typeof glob === 'string' ? glob : '(relative pattern)';
+                const watcher = { label, listeners: { create: [], change: [], delete: [] } };
+                const on = (kind) => (listener) => { watcher.listeners[kind].push(listener); return disposable; };
+                Object.assign(watcher, {
+                    onDidCreate: on('create'), onDidChange: on('change'), onDidDelete: on('delete'),
+                    dispose: () => { watcher.disposed = true; record('watcherDisposed', { glob: label }); }
+                });
+                watchers.push(watcher);
+                record('watcher', { glob: label });
+                return watcher;
+            },
+            openTextDocument: async () => universal('document'),
+            onDidChangeConfiguration: () => disposable
+        },
+        window: {
+            createOutputChannel: () => ({ appendLine: (line) => record('log', { line: String(line) }), append() {}, show() {}, clear() {}, dispose() {} }),
+            showWarningMessage: async (message, ...rest) => {
+                const options = rest[0] && typeof rest[0] === 'object' && !Array.isArray(rest[0]) ? rest[0] : undefined;
+                if (!options || !options.modal) {
+                    record('notice', { message: String(message) });
+                    return undefined;
+                }
+                // An answer is a button label, null to dismiss, or { answer, during, when }: `during` delivers an event while
+                // the dialog is open, and `when` gives the answer only to a dialog whose message holds that text.
+                const next = answers.shift();
+                const given = next !== null && typeof next === 'object' ? next : { answer: next };
+                const { during } = given;
+                const answer = given.when !== undefined && !String(message).includes(given.when) ? null : given.answer;
+                record('dialog', {
+                    message: String(message),
+                    detail: String(options.detail || ''),
+                    items: rest.slice(1),
+                    changedBeforeAnswer: changedFiles(stepStart, hashFiles(root)),
+                    effectsBeforeAnswer: events.filter((event) => ['setting', 'state'].includes(event.type) ||
+                        (event.type === 'watcher' && SYNC_WATCHERS.includes(event.glob))).length,
+                    answer: answer === undefined ? null : answer
+                });
+                if (during) {
+                    fire(during);
+                    // Whatever the event starts gets queued before the answer arrives.
+                    await new Promise((resolve) => setTimeout(resolve, 500));
+                }
+                return answer === null ? undefined : answer;
+            },
+            showInformationMessage: async (message) => { record('info', { message: String(message) }); return undefined; },
+            showErrorMessage: async (message) => { record('error', { message: String(message) }); return undefined; },
+            showQuickPick: async (items, options) => {
+                record('quickPick', { placeHolder: options && options.placeHolder });
+                const answer = inputs.shift();
+                const labelOf = (item) => (typeof item === 'string' ? item : item && item.label);
+                return answer === undefined ? undefined : (await items).find((item) => labelOf(item) === answer);
+            },
+            // Records only item labels (My Mac's description holds this Mac's name); answered from `inputs` by label, else closed.
+            createQuickPick: () => {
+                const handlers = { accept: [], hide: [] };
+                const quickPick = {
+                    items: [], activeItems: [], selectedItems: [], placeholder: '',
+                    onDidAccept: (listener) => { handlers.accept.push(listener); return disposable; },
+                    onDidHide: (listener) => { handlers.hide.push(listener); return disposable; },
+                    onDidChangeSelection: () => disposable,
+                    onDidChangeActive: () => disposable,
+                    onDidChangeValue: () => disposable,
+                    show() {
+                        record('createQuickPick', { placeholder: quickPick.placeholder, labels: quickPick.items.map((item) => item.label) });
+                        const answer = inputs.shift();
+                        const item = answer === undefined ? undefined : quickPick.items.find((candidate) => candidate.label === answer);
+                        setImmediate(() => {
+                            if (item) {
+                                quickPick.selectedItems = [item];
+                                for (const listener of handlers.accept) { listener(); }
+                            } else {
+                                for (const listener of handlers.hide) { listener(); }
+                            }
+                        });
+                    },
+                    hide() { for (const listener of handlers.hide) { listener(); } },
+                    dispose() {}
+                };
+                return quickPick;
+            },
+            showInputBox: async (options) => {
+                record('inputBox', { prompt: options && options.prompt, value: options && options.value });
+                return inputs.shift();
+            },
+            showTextDocument: async () => universal('editor')
+        },
+        commands: {
+            registerCommand: (id, handler) => { commands.set(id, handler); return disposable; },
+            executeCommand: async () => undefined
+        },
+        Uri: {
+            file: (p) => ({ fsPath: p, path: p, scheme: 'file', toString: () => `file://${p}` }),
+            parse: (s) => ({ fsPath: s, path: s, scheme: String(s).split(':')[0], toString: () => s })
+        },
+        ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 }
+    };
+    if (languageClient) {
+        // What Clean DerivedData asks before it deletes, and the progress it runs the deletions in.
+        api.tasks = { taskExecutions: [] };
+        api.debug = { activeDebugSession: undefined };
+        api.window.withProgress = (options, task) => task({ report() {} }, { isCancellationRequested: false, onCancellationRequested: () => disposable });
+    }
+    const withApi = (stub, extra) => new Proxy(stub, {
+        get(target, prop) {
+            if (!(prop in extra)) { return target[prop]; }
+            const value = extra[prop];
+            const plainObject = value && typeof value === 'object' && !Array.isArray(value) && !('fsPath' in value) && !('Global' in value);
+            return plainObject ? withApi(universal(String(prop)), value) : value;
+        }
+    });
+    const vscode = withApi(universal('vscode'), api);
+    const resolveFilename = Module._resolveFilename;
+    Module._resolveFilename = function (request, ...rest) {
+        return request === 'vscode' ? 'vscode' : resolveFilename.call(this, request, ...rest);
+    };
+    require.cache.vscode = { id: 'vscode', filename: 'vscode', loaded: true, exports: vscode };
+    process.on('unhandledRejection', (reason) => record('rejection', { reason: String((reason && reason.stack) || reason) }));
+
+    const context = {
+        subscriptions: [],
+        workspaceState,
+        globalState,
+        extension: { packageJSON: JSON.parse(fs.readFileSync(path.join(REPO, 'package.json'), 'utf8')) },
+        extensionUri: { fsPath: REPO, path: REPO, scheme: 'file' },
+        extensionPath: REPO,
+        asAbsolutePath: (p) => path.join(REPO, p)
+    };
+
+    if (languageClient) {
+        // The in-memory mode's own client library, replaced the way `vscode` is: the stand-in talks to the build
+        // server as SourceKit-LSP would and records what it is told.
+        const standIn = require('./language-client-stand-in.js')({ record, options: languageClient, repo: REPO, root });
+        const resolveBeforeStandIn = Module._resolveFilename;
+        Module._resolveFilename = function (request, ...rest) {
+            return request === 'vscode-languageclient/node' ? request : resolveBeforeStandIn.call(this, request, ...rest);
+        };
+        require.cache['vscode-languageclient/node'] = { id: 'vscode-languageclient/node', filename: 'vscode-languageclient/node', loaded: true, exports: standIn };
+    }
+
+    const waitForQuiet = async () => {
+        const started = Date.now();
+        while (Date.now() - lastActivity < QUIET_MS && Date.now() - started < MAX_WAIT_MS) {
+            await new Promise((resolve) => setTimeout(resolve, 200));
+        }
+    };
+
+    (async () => {
+        const results = [];
+        const extension = require(path.join(OUT, 'extension.js'));
+        for (const step of steps) {
+            const firstEvent = events.length;
+            stepStart = hashFiles(root);
+            answers = [...(step.answers || [])];
+            inputs = [...(step.inputs || [])];
+            try {
+                if (step.kind === 'activate') {
+                    extension.activate(context);
+                    // An event that arrives while what activation started is still under way.
+                    if (step.during) { setTimeout(() => fire(step.during), step.during.afterMs); }
+                } else if (step.kind === 'command') {
+                    await commands.get(step.id)();
+                } else if (step.kind === 'fire') {
+                    fire(step);
+                } else if (step.kind === 'fires') {
+                    // Several events with nothing awaited between them, each after its own delay.
+                    for (const event of step.events) {
+                        if (event.afterMs) { setTimeout(() => fire(event), event.afterMs); } else { fire(event); }
+                    }
+                }
+            } catch (error) {
+                record('threw', { error: String((error && error.stack) || error) });
+            }
+            lastActivity = Date.now();
+            await waitForQuiet();
+            const stepEvents = events.slice(firstEvent);
+            results.push({
+                kind: step.kind,
+                events: stepEvents.filter((event) => event.type !== 'log'),
+                log: stepEvents.filter((event) => event.type === 'log').map((event) => event.line),
+                changed: changedFiles(stepStart, hashFiles(root)),
+                hashes: hashFiles(root),
+                times: fileTimes(root)
+            });
+        }
+        for (const subscription of context.subscriptions) {
+            try { if (subscription && typeof subscription.dispose === 'function') { subscription.dispose(); } } catch { /* ignore */ }
+        }
+        process.stdout.write(`${JSON.stringify(results)}\n`);
+        process.exit(0);
+    })().catch((error) => {
+        process.stdout.write(`${JSON.stringify([{ kind: 'harness', events: [{ type: 'threw', error: String(error.stack || error) }] }])}\n`);
+        process.exit(0);
+    });
+}
+
+// ── Parent: one child per run ────────────────────────────────────────────────────────
+
+/**
+ * Runs the steps in a child process on the workspace (`{ root, statePath }`) and returns one result per step.
+ * `options.environment` is added to the child's environment; `options.languageClient` asks for the stand-in client.
+ */
+function runSteps(workspace, steps, options = {}) {
+    const child = spawnSync(process.execPath, [__filename, '--child', JSON.stringify({ ...workspace, steps, languageClient: options.languageClient })], {
+        encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: options.timeoutMs || 240000, env: { ...process.env, ...options.environment }
+    });
+    const lines = (child.stdout || '').trim().split('\n');
+    try {
+        return JSON.parse(lines[lines.length - 1]);
+    } catch {
+        return [{ kind: 'harness', events: [{ type: 'threw', error: `child produced no result: ${(child.stderr || '').slice(0, 400)}` }] }];
+    }
+}
+
+module.exports = { runSteps, hashFiles, fileTimes, changedFiles, SYNC_WATCHERS };
+
+if (require.main === module && process.argv[2] === '--child') {
+    runChild(JSON.parse(process.argv[3]));
+}

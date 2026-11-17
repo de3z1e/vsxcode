@@ -18,6 +18,20 @@
   ],
   "files": [
     {
+      "kind": "version-group",
+      "path": "Classic.xcdatamodeld",
+      "current-version": "Classic.xcdatamodel",
+      "type": "wrapper.xcdatamodel",
+      "target-membership": [
+        "App/compile-sources",
+      ],
+      "children": [
+        {
+          "path": "Classic.xcdatamodel",
+        },
+      ],
+    },
+    {
       "kind": "folder",
       "path": "App",
       "target-membership": [
@@ -27,6 +41,7 @@
         {
           "target": "App",
           "exclusions": [
+            "Excl.xcdatamodeld",
             "Excluded.swift",
             "Sub",
           ],
@@ -42,6 +57,7 @@
         {
           "target": "App",
           "inclusions": [
+            "Lent.xcdatamodeld",
             "Nested",
             "Nested/NestedShared.swift",
             "Shared.swift",

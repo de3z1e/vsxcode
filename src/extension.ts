@@ -30,7 +30,7 @@ import { buildPackageSwift, formatPackageDependencyEntry } from './generators/pa
 import { listAvailableSimulators, listPhysicalDevices, devicectlInstall, checkDeviceReady, getMyMacDestination, listSimulatorAppProcesses, waitForNewSimulatorAppProcess } from './utils/simulator';
 import { findDeviceSymbols, deviceSupportFolderName, prepareDeviceSupport, PrepareAbortedError } from './utils/deviceSupport';
 import type { SimulatorAppQuery, SimulatorAppProcess, PhysicalDevice } from './utils/simulator';
-import { getDestinationType, builtAppPath, derivedDataBasePath } from './utils/destination';
+import { getDestinationType, builtAppPath, derivedDataBasePath, indexPathForWorkspace } from './utils/destination';
 import { detectXcodeToolchain, revealSimulator, canPrepareDeviceSupport, needsNewerXcodeForJSON } from './utils/xcodeToolchain';
 import type { XcodeToolchain } from './utils/xcodeToolchain';
 import {
@@ -50,15 +50,14 @@ import { destinationBuildArguments, sameArguments, sourceKitLSPArguments, withou
 import {
     derivedSourcesHomeRelativePath,
     derivedSourcesPathForWorkspace,
-    generateCoreDataSources,
-    pruneStaleDerivedSources,
-    writeWorkspaceMarker
+    generateCoreDataClasses,
+    pruneStaleDerivedSources
 } from './utils/coreDataCodegen';
 import { XcodeBuildTaskProvider, TASK_TYPE } from './providers/taskProvider';
 import { XcodeDebugConfigProvider } from './providers/debugConfigProvider';
 import { SidebarProvider, autoConfigureBuildTasks, promptXcodeFirstLaunch } from './providers/sidebarProvider';
 import { XCTestController } from './providers/testController';
-import type { LanguageSupport, LanguageToolchain } from './providers/languageClient';
+import type { LanguageSelection, LanguageSupport, LanguageToolchain } from './providers/languageClient';
 import { updateBuildSetting } from './writers/projectEdit';
 import { createSwiftFileWatcher, reconcileSwiftFiles } from './sync/swiftFileSync';
 import { canonicalPath, enqueueWrite } from './sync/pbxprojSync';
@@ -150,13 +149,23 @@ function languageClientModule(): typeof import('./providers/languageClient') {
 }
 
 /**
+ * In in-memory mode, has the build graph computed again and handed to the build server. The request goes to the
+ * support the latest start yields, so one made while a start is under way runs as soon as that start resolves.
+ */
+function refreshLanguageSupport(reason: string): void {
+    if (languageMode === 'in-memory') {
+        void languageSupport?.then((running) => running?.refresh(reason));
+    }
+}
+
+/**
  * Point SourceKit-LSP at the destination's SDK so the editor type-checks the `#if targetEnvironment(simulator)`
  * side the build compiles; macOS (or no iOS platform) drops the arguments so SwiftPM uses the host SDK.
  * Not `serverArguments`: changing it prompts, and it is machine-scoped in newer Swift extensions.
  */
 async function configureSourceKitLSP(dest: DestinationType, platforms: DeploymentTarget[], logger: (message: string) => void): Promise<void> {
     if (languageMode === 'in-memory') {
-        logger('[language] in-memory mode: the SourceKit-LSP settings are left alone');
+        // No settings are written in this mode: a changed selection refreshes the build graph where it is stored.
         return;
     }
     let block: string[] | undefined;
@@ -545,36 +554,27 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
     const activeCodegenDirs = new Set<string>();
     if (codegenTargets.length > 0) {
         const codegenPlatform = platforms.find((entry) => entry.platform === 'iOS') ?? platforms[0] ?? DEFAULT_PLATFORM;
-        const derivedSourcesRoot = derivedSourcesPathForWorkspace(rootPath);
-
-        for (const { targetOutput, modelPaths } of codegenTargets) {
-            try {
-                const generated = await generateCoreDataSources({
-                    modelPaths,
-                    outputDir: path.join(derivedSourcesRoot, targetOutput.name),
-                    moduleName: targetOutput.name,
-                    platform: codegenPlatform.platform,
-                    deploymentTarget: codegenPlatform.version,
-                    swiftVersion: swiftMajorByTarget.get(targetOutput.name) ?? '5'
-                });
-                if (generated.length === 0) {
-                    continue; // Manual/None codegen — the classes are hand-written target sources.
-                }
-                const entries = generated
-                    .map((file) =>
-                        `"\\(coreDataGenerated)/${escapeForSwiftLiteral(targetOutput.name)}/${escapeForSwiftLiteral(path.basename(file))}"`)
-                    .join(', ');
-                targetOutput.swiftSettings = [...(targetOutput.swiftSettings ?? []), `.unsafeFlags([${entries}])`];
-                if (!hasCodegen) {
-                    // Written lazily so an all-Manual/None project never creates the tree.
-                    await writeWorkspaceMarker(derivedSourcesRoot, rootPath).catch(() => {});
-                }
-                hasCodegen = true;
-                activeCodegenDirs.add(targetOutput.name);
-            } catch (error) {
-                const message = (error as { message?: string }).message || String(error);
-                logger(`[codegen] ${targetOutput.name}: momc failed — continuing without generated model classes: ${message}`);
+        const generated = await generateCoreDataClasses(rootPath, codegenTargets.map(({ targetOutput, modelPaths }) => ({
+            name: targetOutput.name,
+            // The SwiftPM module is the target.
+            moduleName: targetOutput.name,
+            modelPaths,
+            platform: codegenPlatform.platform,
+            deploymentTarget: codegenPlatform.version,
+            swiftVersion: swiftMajorByTarget.get(targetOutput.name) ?? '5'
+        })), logger);
+        for (const { targetOutput } of codegenTargets) {
+            const files = generated.get(targetOutput.name);
+            if (!files) {
+                continue;
             }
+            const entries = files
+                .map((file) =>
+                    `"\\(coreDataGenerated)/${escapeForSwiftLiteral(targetOutput.name)}/${escapeForSwiftLiteral(path.basename(file))}"`)
+                .join(', ');
+            targetOutput.swiftSettings = [...(targetOutput.swiftSettings ?? []), `.unsafeFlags([${entries}])`];
+            hasCodegen = true;
+            activeCodegenDirs.add(targetOutput.name);
         }
     }
 
@@ -816,6 +816,7 @@ async function configureBuildTasks(rootPath: string, workspaceState: vscode.Meme
     };
 
     await workspaceState.update('buildTaskConfig', buildTaskConfig);
+    refreshLanguageSupport('[build-tasks]');
     await configureSourceKitLSP(buildTaskConfig.destinationType ?? 'simulator', parseDeploymentTargets(pbxContents), logger);
 
     vscode.window.showInformationMessage(
@@ -1235,7 +1236,8 @@ export function activate(context: vscode.ExtensionContext): void {
     // Package.swift's resource list is derived from disk, so any project or bundle change needs a regen.
     const regeneratePackageSwift = (source: string): void => {
         if (languageMode === 'in-memory') {
-            log(`[language] in-memory mode: ${source} Package.swift regeneration skipped`);
+            // What would regenerate the package refreshes the build graph instead.
+            refreshLanguageSupport(source);
             return;
         }
         const wsFolders = vscode.workspace.workspaceFolders;
@@ -1417,6 +1419,11 @@ export function activate(context: vscode.ExtensionContext): void {
         stopProjectFileSync();
     };
 
+    /** The toolchain the in-memory mode was decided for, kept for a restart. */
+    let languageToolchain: LanguageToolchain | undefined;
+    /** The in-memory mode's watcher of created and deleted paths. */
+    let diskWatcher: vscode.Disposable | undefined;
+
     // Once the workspace is managed, auto-configure, then generate Package.swift for the resolved
     // destination — sequenced so SourceKit-LSP matches the auto-picked device
     // (e.g. cleared to the host SDK for a macOS-only project). Non-blocking.
@@ -1428,48 +1435,102 @@ export function activate(context: vscode.ExtensionContext): void {
             if (!decision || decision.outcome === 'keep' || decision.outcome === 'dismissed') { return; }
         }
         // Decided before managing, whose file sync regenerates Package.swift, so nothing writes while the start is under way.
-        const toolchain = process.env.VSXCODE_IN_MEMORY === '1' ? await languageClientModule().inMemoryToolchain(log) : undefined;
-        if (toolchain) {
+        languageToolchain = process.env.VSXCODE_IN_MEMORY === '1' ? await languageClientModule().inMemoryToolchain(log) : undefined;
+        if (languageToolchain) {
             languageMode = 'in-memory';
+            // A synchronized folder gains and loses files without a project-file change: every created or deleted path
+            // goes to the support, which knows the folders that count.
+            const watcher = vscode.workspace.createFileSystemWatcher('**/*', false, true, false);
+            const changed = (uri: vscode.Uri): void => {
+                void languageSupport?.then((running) => running?.diskChanged(uri.fsPath));
+            };
+            diskWatcher = vscode.Disposable.from(watcher, watcher.onDidCreate(changed), watcher.onDidDelete(changed));
+            context.subscriptions.push(diskWatcher);
         }
-        const beginLanguageSupport = (selected: LanguageToolchain): Promise<LanguageSupport> => {
-            const start = startInMemoryLanguageSupport(selected);
-            // Kept from the first moment, so a window closed during the start stops what the start brings up.
-            languageSupport = start.catch(() => undefined);
-            return start;
-        };
         // A stored selection lets the start run beside the setup; without one it waits for the setup's pick.
-        const early = toolchain && context.workspaceState.get<BuildTaskConfig>('buildTaskConfig') ? beginLanguageSupport(toolchain) : undefined;
+        const early = languageToolchain && context.workspaceState.get<BuildTaskConfig>('buildTaskConfig') ? beginLanguageSupport(languageToolchain) : undefined;
         await manageWorkspace();
-        if (toolchain) {
+        if (languageToolchain) {
             try {
-                await (early ?? beginLanguageSupport(toolchain));
+                await (early ?? beginLanguageSupport(languageToolchain));
                 return;
             } catch (error) {
-                // Back to the package: the generation below reads the project as it is now, which covers what the gates skipped.
-                languageMode = 'package';
-                log(`[language] in-memory mode could not start: ${(error as { message?: string }).message || String(error)}; using the generated package`);
+                await fallBackToPackage(error, 'could not start');
+                return;
             }
         }
         // A Generate command can switch the workspace to keep while build tasks are configured, so the run checks again.
         await generatePackageSwift(projectRoot, 'Debug', true, currentDestinationType(context.workspaceState), log, { onlyIf: () => workspaceManaged }).catch(() => {});
     })();
 
+    function beginLanguageSupport(toolchain: LanguageToolchain): Promise<LanguageSupport> {
+        const start = startInMemoryLanguageSupport(toolchain);
+        // Kept from the first moment: a window closed during the start stops what the start brings up, and a refresh
+        // asked for meanwhile runs once it resolves.
+        languageSupport = start.catch(() => undefined);
+        return start;
+    }
+
+    /** Back to the generated package: the generation reads the project as it is now, which covers what the in-memory mode held back. */
+    async function fallBackToPackage(error: unknown, what: string): Promise<void> {
+        languageMode = 'package';
+        diskWatcher?.dispose();
+        diskWatcher = undefined;
+        log(`[language] in-memory mode ${what}: ${(error as { message?: string }).message || String(error)}; using the generated package`);
+        // A Generate command can switch the workspace to keep meanwhile, so the run checks again.
+        await generatePackageSwift(projectRoot, 'Debug', true, currentDestinationType(context.workspaceState), log, { onlyIf: () => workspaceManaged }).catch(() => {});
+    }
+
+    /**
+     * Stops the language support, runs `between` and starts it again; requests made meanwhile wait for the new start.
+     * A start that fails goes back to the generated package, as at activation. Rejects with what `between` threw.
+     */
+    async function restartLanguageSupport(between: () => Promise<void>): Promise<void> {
+        const toolchain = languageToolchain;
+        const previous = languageSupport;
+        // Nothing to restart in package mode, nor before activation has begun its own start.
+        if (languageMode !== 'in-memory' || !toolchain || !previous) {
+            await between();
+            return;
+        }
+        let failure: { error: unknown } | undefined;
+        const restarted = (async (): Promise<LanguageSupport> => {
+            await (await previous)?.stop().catch((error) => log(`[language] stopping failed: ${(error as { message?: string }).message || String(error)}`));
+            try {
+                await between();
+            } catch (error) {
+                failure = { error };
+            }
+            return startInMemoryLanguageSupport(toolchain);
+        })();
+        languageSupport = restarted.catch(() => undefined);
+        try {
+            await restarted;
+        } catch (error) {
+            await fallBackToPackage(error, 'could not start again');
+        }
+        if (failure) {
+            throw (failure as { error: unknown }).error;
+        }
+    }
+
     /** Starts VSXcode's own build server and SourceKit-LSP client for the stored selection; rejects when there is none or the start fails. */
     async function startInMemoryLanguageSupport(toolchain: LanguageToolchain): Promise<LanguageSupport> {
-        const config = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
-        if (!config) {
-            throw new Error('no project, scheme and destination are selected');
-        }
         const developerDir = (await toolchainAtActivation)?.developerDir;
         if (!developerDir) {
             throw new Error('no Xcode is selected');
         }
         return languageClientModule().startLanguageSupport({
             workspaceFolder,
-            projectFilePath: definitionFileOf(path.join(projectRoot, config.projectFile)).path,
-            destination: getDestinationType(config),
-            schemeName: config.schemeName,
+            // Read at the start and at every refresh: the picks only store.
+            selection: (): LanguageSelection | undefined => {
+                const config = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
+                return config && {
+                    projectFilePath: definitionFileOf(path.join(projectRoot, config.projectFile)).path,
+                    destination: getDestinationType(config),
+                    schemeName: config.schemeName
+                };
+            },
             developerDir,
             toolchain,
             extensionVersion: (context.extension.packageJSON as { version: string }).version,
@@ -1518,6 +1579,7 @@ export function activate(context: vscode.ExtensionContext): void {
             }
         }
         await persisted;
+        refreshLanguageSupport('[selection]');
     }
 
     // ── Package.swift commands ────────────────────────────────
@@ -2691,14 +2753,23 @@ export function activate(context: vscode.ExtensionContext): void {
                     .map((entry) => entry.name);
             } catch { /* base doesn't exist yet */ }
 
-            // The codegen tree is derived state too, so cleaning covers it; the regen below keeps the live manifest valid.
+            // The codegen tree is derived state too, so cleaning covers it; in package mode the regen below keeps the live manifest valid.
             const derivedSourcesTree = derivedSourcesPathForWorkspace(projectRoot);
             let hasDerivedSources = false;
             try {
                 hasDerivedSources = (await fsp.stat(derivedSourcesTree)).isDirectory();
             } catch { /* no codegen tree for this workspace */ }
 
-            if (schemeDirs.length === 0 && !hasDerivedSources) {
+            // In in-memory mode the index SourceKit-LSP keeps for this workspace is derived state too.
+            const inMemory = languageMode === 'in-memory';
+            const indexTree = indexPathForWorkspace(projectRoot);
+            let hasIndex = false;
+            if (inMemory) {
+                try {
+                    hasIndex = (await fsp.stat(indexTree)).isDirectory();
+                } catch { /* no index for this workspace yet */ }
+            }
+            if (schemeDirs.length === 0 && !hasDerivedSources && !hasIndex) {
                 vscode.window.showInformationMessage('VSXcode DerivedData is already clean.');
                 return;
             }
@@ -2712,12 +2783,16 @@ export function activate(context: vscode.ExtensionContext): void {
                 { location: vscode.ProgressLocation.Window, title: 'Measuring DerivedData…' },
                 () => directorySizesBytes([
                     ...schemeDirs.map((dir) => path.join(base, dir)),
-                    ...(hasDerivedSources ? [derivedSourcesTree] : [])
+                    ...(hasDerivedSources ? [derivedSourcesTree] : []),
+                    ...(hasIndex ? [indexTree] : [])
                 ])
             );
             const totalBytes = [...sizes.values()].reduce((sum, b) => sum + b, 0);
-            const derivedSourcesBytes = hasDerivedSources ? sizes.get(derivedSourcesTree) : undefined;
-            // Both picks also wipe the codegen tree, so both carry its bytes.
+            // What belongs to this workspace alone: the codegen tree and, in in-memory mode, the index.
+            const workspaceSizes = [hasDerivedSources ? sizes.get(derivedSourcesTree) : undefined, hasIndex ? sizes.get(indexTree) : undefined]
+                .filter((bytes): bytes is number => bytes !== undefined);
+            const derivedSourcesBytes = workspaceSizes.length === 0 ? undefined : workspaceSizes.reduce((sum, bytes) => sum + bytes, 0);
+            // Both picks also wipe those, so both carry their bytes.
             const withDerivedSourcesBytes = (bytes: number | undefined): number | undefined =>
                 bytes === undefined && derivedSourcesBytes === undefined
                     ? undefined
@@ -2747,13 +2822,14 @@ export function activate(context: vscode.ExtensionContext): void {
                 });
             }
             if (picks.length === 0) {
+                // No scheme folder: the pick names what this workspace has.
                 picks.push({
-                    label: 'Clean Core Data Codegen',
+                    label: hasIndex ? (hasDerivedSources ? 'Clean Editor Index and Core Data Codegen' : 'Clean Editor Index') : 'Clean Core Data Codegen',
                     description: derivedSourcesBytes === undefined ? undefined : formatBytes(derivedSourcesBytes),
-                    detail: derivedSourcesTree,
+                    detail: hasIndex ? indexTree : derivedSourcesTree,
                     schemes: [],
                     bytes: derivedSourcesBytes,
-                    noun: 'Core Data codegen',
+                    noun: hasIndex ? (hasDerivedSources ? "the editor's index and Core Data codegen" : "the editor's index") : 'Core Data codegen',
                 });
             }
             const pick = picks.length === 1
@@ -2763,8 +2839,9 @@ export function activate(context: vscode.ExtensionContext): void {
 
             const sizeNote = pick.bytes === undefined ? '' : ` This frees ${formatBytes(pick.bytes)}.`;
             const codegenNote = hasDerivedSources ? ' Core Data codegen will be regenerated automatically.' : '';
+            const indexNote = hasIndex ? " The editor's index will be rebuilt." : '';
             const confirmed = await vscode.window.showWarningMessage(
-                `Delete DerivedData for ${pick.noun}?${sizeNote} The next build will start from scratch.${codegenNote}`,
+                `Delete DerivedData for ${pick.noun}?${sizeNote} The next build will start from scratch.${codegenNote}${indexNote}`,
                 { modal: true },
                 'Delete'
             );
@@ -2779,14 +2856,19 @@ export function activate(context: vscode.ExtensionContext): void {
             try {
                 await vscode.window.withProgress(
                     { location: vscode.ProgressLocation.Notification, title: 'Cleaning DerivedData…' },
-                    async () => {
+                    // In in-memory mode SourceKit-LSP holds the index and reads the codegen tree: it is stopped for the
+                    // deletions and started again after them, which also generates the classes anew.
+                    () => restartLanguageSupport(async () => {
                         for (const scheme of pick.schemes) {
                             await fsp.rm(path.join(base, scheme), { recursive: true, force: true });
                         }
                         if (hasDerivedSources) {
                             await fsp.rm(derivedSourcesTree, { recursive: true, force: true });
                         }
-                    }
+                        if (hasIndex) {
+                            await fsp.rm(indexTree, { recursive: true, force: true });
+                        }
+                    })
                 );
             } catch (error) {
                 const message = (error as { message?: string }).message || String(error);
@@ -2794,11 +2876,11 @@ export function activate(context: vscode.ExtensionContext): void {
                 return;
             }
             log(`[clean-derived-data] removed ${pick.schemes.length} scheme tree(s) under ${base}` +
-                (hasDerivedSources ? ' and the Core Data codegen tree' : ''));
+                (hasDerivedSources ? ' and the Core Data codegen tree' : '') + (hasIndex ? " and the editor's index" : ''));
             const freed = pick.bytes === undefined ? '' : ` — freed ${formatBytes(pick.bytes)}`;
             vscode.window.showInformationMessage(`Cleaned DerivedData for ${pick.noun}${freed}.`);
-            if (hasDerivedSources) {
-                // The live manifest points at absolute paths inside the wiped tree.
+            if (hasDerivedSources && !inMemory) {
+                // The live manifest points at absolute paths inside the wiped tree. In in-memory mode the new start covers it.
                 regeneratePackageSwift('[clean-derived-data]');
             }
         }

@@ -2,7 +2,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-import type { BuildSettings, DestinationType } from '../types/interfaces';
+import type { BuildSettings, DestinationType, PlatformName } from '../types/interfaces';
 import { parseListValue } from '../parsers/base';
 import {
     getBuildSettingsForTarget, getProjectBuildSettings, mergeWithInherited, platformsSupported, settingsFromRaw
@@ -53,6 +53,14 @@ export interface BuildGraphTarget {
     /** Product names of the Swift packages this one depends on. */
     packageProducts: string[];
     compilerArguments: string[];
+    /** Absolute paths of the Core Data model bundles (`.xcdatamodeld`) Xcode compiles for the target, sorted. */
+    dataModels: string[];
+    /** What momc is told about the target besides its module name: the platform, its deployment version, the language version the project names. */
+    platform: PlatformName;
+    deploymentTarget: string;
+    swiftLanguageVersion?: string;
+    /** Absolute paths of the synchronized folders whose files the target gets: those it owns and those that list files for it. Sorted. */
+    synchronizedFolders: string[];
 }
 
 // ── Platforms ────────────────────────────────────────────
@@ -60,6 +68,8 @@ export interface BuildGraphTarget {
 interface Platform {
     /** The platform folder and SDK name under the developer folder. */
     sdkName: 'iPhoneSimulator' | 'iPhoneOS' | 'MacOSX';
+    /** The platform by the name a deployment target is declared under. */
+    family: PlatformName;
     deploymentSetting: 'IPHONEOS_DEPLOYMENT_TARGET' | 'MACOSX_DEPLOYMENT_TARGET';
     /** What Xcode appends to the configuration name for the products folder. */
     productsSuffix: string;
@@ -69,15 +79,15 @@ interface Platform {
 
 const PLATFORMS: Record<DestinationType, Platform> = {
     simulator: {
-        sdkName: 'iPhoneSimulator', deploymentSetting: 'IPHONEOS_DEPLOYMENT_TARGET', productsSuffix: '-iphonesimulator',
+        sdkName: 'iPhoneSimulator', family: 'iOS', deploymentSetting: 'IPHONEOS_DEPLOYMENT_TARGET', productsSuffix: '-iphonesimulator',
         triple: (version) => `arm64-apple-ios${version}-simulator`
     },
     device: {
-        sdkName: 'iPhoneOS', deploymentSetting: 'IPHONEOS_DEPLOYMENT_TARGET', productsSuffix: '-iphoneos',
+        sdkName: 'iPhoneOS', family: 'iOS', deploymentSetting: 'IPHONEOS_DEPLOYMENT_TARGET', productsSuffix: '-iphoneos',
         triple: (version) => `arm64-apple-ios${version}`
     },
     mac: {
-        sdkName: 'MacOSX', deploymentSetting: 'MACOSX_DEPLOYMENT_TARGET', productsSuffix: '',
+        sdkName: 'MacOSX', family: 'macOS', deploymentSetting: 'MACOSX_DEPLOYMENT_TARGET', productsSuffix: '',
         triple: (version, hostArchitecture) => `${hostArchitecture}-apple-macos${version}`
     }
 };
@@ -295,11 +305,18 @@ function isFolder(folder: string): boolean {
     }
 }
 
+/** What a synchronized folder holds for the compiler, relative to it: its `.swift` files and its Core Data model bundles. */
+interface FolderListing {
+    swift: string[];
+    models: string[];
+}
+
 /**
- * The `.swift` files under a synchronized folder as Xcode lists them, relative to it: hidden files and folders
- * included, a linked file too; nothing under a folder that is one item to Xcode or under a linked folder.
+ * The `.swift` files under a synchronized folder as Xcode lists them: hidden files and folders included, a linked file
+ * too; nothing under a folder that is one item to Xcode or under a linked folder. A model bundle is such an item, and
+ * is listed as one.
  */
-function swiftFilesUnder(folder: string, relative = '', found: string[] = []): string[] {
+function listFolder(folder: string, relative = '', found: FolderListing = { swift: [], models: [] }): FolderListing {
     let entries: fs.Dirent[];
     try {
         entries = fs.readdirSync(path.join(folder, relative), { withFileTypes: true });
@@ -311,13 +328,20 @@ function swiftFilesUnder(folder: string, relative = '', found: string[] = []): s
         const place = relative ? `${relative}/${entry.name}` : entry.name;
         if (entry.isDirectory()) {
             if (!isOneItem(entry.name)) {
-                swiftFilesUnder(folder, place, found);
+                listFolder(folder, place, found);
+            } else if (isDataModel(entry.name)) {
+                found.models.push(place);
             }
         } else if (entry.name.endsWith('.swift') && (entry.isFile() || (entry.isSymbolicLink() && isFile(path.join(folder, place))))) {
-            found.push(place);
+            found.swift.push(place);
         }
     }
     return found;
+}
+
+/** A versioned Core Data model, which momc compiles and generates classes from. */
+function isDataModel(name: string): boolean {
+    return name.toLowerCase().endsWith('.xcdatamodeld');
 }
 
 /** The names a synchronized folder's exception sets list for a target: exclusions when the target owns the folder, inclusions when it doesn't. */
@@ -332,19 +356,28 @@ function exceptionNames(index: ProjectIndex, folder: ProjectObject, targetId: st
     return names;
 }
 
+/** What Xcode compiles for a target, and the synchronized folders it comes from. */
+interface TargetFiles {
+    sources: string[];
+    dataModels: string[];
+    synchronizedFolders: string[];
+}
+
 /**
- * A target's Swift sources as Xcode compiles them: the Swift files of its Sources phases, every `.swift` file of the
- * synchronized folders it owns minus its exceptions, and the files other targets' folders list for it. An exception
- * names a file: a folder name in a set changes nothing.
+ * A target's Swift sources and model bundles as Xcode compiles them: those of its Sources phases, every one in the
+ * synchronized folders it owns minus its exceptions, and those other targets' folders list for it. An exception names
+ * a file or a bundle, which is one item: the name of a plain folder in a set changes nothing.
  */
-function sourcesOf(
+function filesOf(
     index: ProjectIndex,
     projectDir: string,
     targetId: string,
     target: ProjectObject,
-    listing: (folder: string) => readonly string[]
-): string[] {
+    listing: (folder: string) => FolderListing
+): TargetFiles {
     const sources = new Set<string>();
+    const dataModels = new Set<string>();
+    const synchronizedFolders = new Set<string>();
 
     for (const phaseId of stringList(target.buildPhases)) {
         const phase = index.object(phaseId);
@@ -354,10 +387,16 @@ function sourcesOf(
         for (const buildFileId of stringList(phase.files)) {
             const referenceId = stringValue(index.object(buildFileId)?.fileRef);
             const reference = referenceId === undefined ? undefined : index.object(referenceId);
-            if (referenceId === undefined || reference?.isa !== 'PBXFileReference') {
+            if (referenceId === undefined || (reference?.isa !== 'PBXFileReference' && reference?.isa !== 'XCVersionGroup')) {
                 continue;
             }
             const file = resolvedPath(index, referenceId, projectDir);
+            if (reference.isa === 'XCVersionGroup') {
+                if (file !== undefined && isDataModel(file)) {
+                    dataModels.add(file);
+                }
+                continue;
+            }
             // The type the project records decides, as it does for Xcode's build rules; the name only when none is recorded.
             const type = stringValue(reference.explicitFileType) ?? stringValue(reference.lastKnownFileType);
             if (file !== undefined && (type !== undefined ? type === 'sourcecode.swift' : file.endsWith('.swift'))) {
@@ -374,24 +413,34 @@ function sourcesOf(
         }
         const names = exceptionNames(index, object, targetId);
         if (owned.has(id)) {
+            synchronizedFolders.add(folder);
             // Xcode writes the names decomposed and the file system returns them as stored, so both sides are compared in one form.
             const excluded = new Set(names.map((name) => name.normalize('NFC')));
-            for (const relative of listing(folder)) {
+            const held = listing(folder);
+            for (const relative of held.swift) {
                 if (!excluded.has(relative.normalize('NFC'))) {
                     sources.add(path.join(folder, relative));
                 }
             }
-        } else {
+            for (const relative of held.models) {
+                if (!excluded.has(relative.normalize('NFC'))) {
+                    dataModels.add(path.join(folder, relative));
+                }
+            }
+        } else if (names.length > 0) {
+            synchronizedFolders.add(folder);
             for (const name of names) {
                 const file = path.join(folder, name);
                 if (name.endsWith('.swift') && isFile(file)) {
                     sources.add(file);
+                } else if (isDataModel(name) && isFolder(file)) {
+                    dataModels.add(file);
                 }
             }
         }
     }
 
-    return [...sources];
+    return { sources: [...sources], dataModels: [...dataModels].sort(), synchronizedFolders: [...synchronizedFolders].sort() };
 }
 
 // ── Header search paths ──────────────────────────────────
@@ -516,14 +565,14 @@ export function buildGraph(input: BuildGraphInput): BuildGraphTarget[] | Project
 
     const projectSettings = getProjectBuildSettings(input.contents, input.configurationName);
     const toolchainDir = path.join(input.developerDir, 'Toolchains', 'XcodeDefault.xctoolchain');
-    const listings = new Map<string, string[]>();
-    const listing = (folder: string): readonly string[] => {
-        let files = listings.get(folder);
-        if (!files) {
-            files = swiftFilesUnder(folder);
-            listings.set(folder, files);
+    const listings = new Map<string, FolderListing>();
+    const listing = (folder: string): FolderListing => {
+        let held = listings.get(folder);
+        if (!held) {
+            held = listFolder(folder);
+            listings.set(folder, held);
         }
-        return files;
+        return held;
     };
     // Targets often share one recursive header search path: each folder is walked once per graph.
     const expansions = new Map<string, string[]>();
@@ -570,10 +619,8 @@ export function buildGraph(input: BuildGraphInput): BuildGraphTarget[] | Project
             ? module.text
             : c99ExtIdentifier(stringValue(object.productName) || name);
 
-        const sources = [...new Set([
-            ...sourcesOf(index, input.projectDir, id, object, listing),
-            ...(input.generatedSources?.get(name) ?? [])
-        ])].sort();
+        const files = filesOf(index, input.projectDir, id, object, listing);
+        const sources = [...new Set([...files.sources, ...(input.generatedSources?.get(name) ?? [])])].sort();
 
         const flags = swiftFlagModel({
             projectSettings: scope.evaluated(projectSettings),
@@ -635,6 +682,13 @@ export function buildGraph(input: BuildGraphInput): BuildGraphTarget[] | Project
             .map((dependencyId) => stringValue(index.object(dependencyId)?.productName))
             .filter((productName): productName is string => productName !== undefined);
 
-        return { name, moduleName, productType, isTest, sources, dependencies, packageProducts, compilerArguments };
+        return {
+            name, moduleName, productType, isTest, sources, dependencies, packageProducts, compilerArguments,
+            dataModels: files.dataModels,
+            platform: platform.family,
+            deploymentTarget: version,
+            ...(flags.languageVersion ? { swiftLanguageVersion: flags.languageVersion } : {}),
+            synchronizedFolders: files.synchronizedFolders
+        };
     });
 }

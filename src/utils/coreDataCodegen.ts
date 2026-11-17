@@ -166,7 +166,7 @@ async function runPrune(
 export interface GenerateCoreDataSourcesOptions {
     /** Absolute paths of the target's `.xcdatamodeld` bundles. */
     modelPaths: string[];
-    /** Target's output directory; replaced wholesale on every run, removed when nothing is emitted. */
+    /** Target's output directory; replaced wholesale on every run, removed when nothing is emitted and no `inputs` are given. */
     outputDir: string;
     /** SwiftPM module the classes must land in — the Package.swift target name. */
     moduleName: string;
@@ -174,6 +174,11 @@ export interface GenerateCoreDataSourcesOptions {
     deploymentTarget: string;
     /** Swift language major version, e.g. "5" or "6". */
     swiftVersion: string;
+    /**
+     * What the output is generated from, recorded in its manifest so that `currentCoreDataSources` can tell later
+     * whether it still stands. With it, a run that emits nothing keeps the folder for that record.
+     */
+    inputs?: unknown;
 }
 
 /**
@@ -193,8 +198,86 @@ export async function generateCoreDataSources(
 // Serialized so one run's wipe can't land in the middle of another's momc loop.
 let generationChain: Promise<void> = Promise.resolve();
 
+/**
+ * The files of an output folder that was generated from exactly these inputs; undefined when the folder is missing,
+ * records other inputs or none, or lacks a file it lists. Read in the generation queue, so never a folder in mid-swap.
+ */
+export function currentCoreDataSources(outputDir: string, inputs: unknown): Promise<string[] | undefined> {
+    const result = generationChain.then(async () => {
+        try {
+            const manifest = JSON.parse(await fsp.readFile(path.join(outputDir, OUTPUT_MANIFEST_FILE), 'utf8')) as { files?: unknown; inputs?: unknown };
+            if (!Array.isArray(manifest.files) || manifest.inputs === undefined || JSON.stringify(manifest.inputs) !== JSON.stringify(inputs)) {
+                return undefined;
+            }
+            const files = manifest.files.map((name) => path.join(outputDir, String(name)));
+            await Promise.all(files.map((file) => fsp.access(file)));
+            return files;
+        } catch {
+            return undefined;
+        }
+    });
+    generationChain = result.then(() => undefined, () => undefined);
+    return result;
+}
+
+/** A target whose model bundles get classes generated. */
+export interface CoreDataTarget {
+    /** The target's name, which names its output folder. */
+    name: string;
+    moduleName: string;
+    modelPaths: string[];
+    platform: PlatformName;
+    deploymentTarget: string;
+    swiftVersion: string;
+    /** Recorded with the output, see `GenerateCoreDataSourcesOptions.inputs`. */
+    inputs?: unknown;
+}
+
+/**
+ * Runs momc for each target, in order, into `<workspace's tree>/<target name>`, and gives the generated files of
+ * every target that got some: Manual/None codegen emits nothing. A momc that fails is logged and leaves its target
+ * out. The tree's marker is written with the first output.
+ */
+export async function generateCoreDataClasses(
+    workspacePath: string,
+    targets: readonly CoreDataTarget[],
+    logger: (message: string) => void
+): Promise<Map<string, string[]>> {
+    const tree = derivedSourcesPathForWorkspace(workspacePath);
+    const generated = new Map<string, string[]>();
+    let marked = false;
+    for (const target of targets) {
+        try {
+            const files = await generateCoreDataSources({
+                modelPaths: target.modelPaths,
+                outputDir: path.join(tree, target.name),
+                moduleName: target.moduleName,
+                platform: target.platform,
+                deploymentTarget: target.deploymentTarget,
+                swiftVersion: target.swiftVersion,
+                inputs: target.inputs
+            });
+            if (files.length === 0 && target.inputs === undefined) {
+                continue; // Manual/None codegen — the classes are hand-written target sources.
+            }
+            if (!marked) {
+                // Written lazily so an all-Manual/None project never creates the tree.
+                await writeWorkspaceMarker(tree, workspacePath).catch(() => {});
+                marked = true;
+            }
+            if (files.length > 0) {
+                generated.set(target.name, files);
+            }
+        } catch (error) {
+            const message = (error as { message?: string }).message || String(error);
+            logger(`[codegen] ${target.name}: momc failed — continuing without generated model classes: ${message}`);
+        }
+    }
+    return generated;
+}
+
 async function runGeneration(options: GenerateCoreDataSourcesOptions): Promise<string[]> {
-    const { modelPaths, outputDir, moduleName, platform, deploymentTarget, swiftVersion } = options;
+    const { modelPaths, outputDir, moduleName, platform, deploymentTarget, swiftVersion, inputs } = options;
 
     // The recursive wipes must never point outside the extension's own tree.
     if (!outputDir.startsWith(derivedSourcesBasePath() + path.sep)) {
@@ -234,8 +317,8 @@ async function runGeneration(options: GenerateCoreDataSourcesOptions): Promise<s
         .filter((name) => name.endsWith('.swift'))
         .sort((a, b) => a.localeCompare(b));
 
-    // Manual/None codegen emits nothing — drop any prior dir so such projects never churn the tree.
-    if (generatedNames.length === 0) {
+    // Manual/None codegen emits nothing — drop any prior dir so such projects never churn the tree, unless its inputs are to be recorded.
+    if (generatedNames.length === 0 && inputs === undefined) {
         await fsp.rm(stagingDir, { recursive: true, force: true });
         await fsp.rm(outputDir, { recursive: true, force: true });
         return [];
@@ -244,7 +327,7 @@ async function runGeneration(options: GenerateCoreDataSourcesOptions): Promise<s
     // Marks the directory as extension output so pruning never has to guess.
     await fsp.writeFile(
         path.join(stagingDir, OUTPUT_MANIFEST_FILE),
-        JSON.stringify({ generatedBy: 'vsxcode', files: generatedNames }, null, 2) + '\n',
+        JSON.stringify({ generatedBy: 'vsxcode', files: generatedNames, ...(inputs === undefined ? {} : { inputs }) }, null, 2) + '\n',
         'utf8'
     );
 

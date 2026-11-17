@@ -13,6 +13,10 @@
  *    the project Xcode compiled, its Swift driver line and file list must agree with the graph on the module
  *    name, the source set, the semantic flags, the SDK, the triple and every search path. The fixture's recursive
  *    header search path gets more folders under it than the 1,024 Xcode takes from one.
+ *    The fixture holds Core Data model bundles in four places (a folder its target owns, the same but excluded,
+ *    another target's folder that lists it, a version group in the Sources phase): for each target the bundles
+ *    Xcode compiles must be the graph's, momc must get the graph's module name, VSXcode's own momc run must generate
+ *    the files Xcode's did, and a file using a generated class must type-check with them and not without.
  *  - Type check. `swiftc -typecheck` with the graph's arguments must pass for each of those targets. The fixture's
  *    files don't compile when a file Xcode leaves out is added or a condition is missing.
  *  - Both formats. Xcode's own conversion of the JSON fixture to a pbxproj must give the same graph.
@@ -79,7 +83,11 @@ function graphFixture() {
     return {
         name: 'Graph', bundle: 'Graph.xcodeproj', file: 'project.xcproj',
         text: fs.readFileSync(path.join(GRAPH_FIXTURE, 'Graph.xcproj.txt'), 'utf8'),
-        files: JSON.parse(fs.readFileSync(path.join(GRAPH_FIXTURE, 'sources.json'), 'utf8')).files
+        files: JSON.parse(fs.readFileSync(path.join(GRAPH_FIXTURE, 'sources.json'), 'utf8')).files,
+        // Targets with a file that needs a class momc generates from one of their model bundles.
+        usesGeneratedClasses: ['App'],
+        // The synchronized folders each target gets files from: its own, and Kit's, which lists some for App.
+        synchronizedFolders: { App: ['App', 'Kit'], AppTests: ['AppTests'], Both: ['Both'], Kit: ['Kit'], MacOnly: ['MacOnly'], Solo: ['Solo'] }
     };
 }
 
@@ -248,11 +256,67 @@ function buildForTesting(work, fixture, scheme, destination, derivedData) {
     return { status: result.status, log: result.stdout || '' };
 }
 
+/** The files under a folder, as full paths. */
+function filesUnder(folder, found = []) {
+    let entries = [];
+    try { entries = fs.readdirSync(folder, { withFileTypes: true }); } catch { /* not there */ }
+    for (const entry of entries) {
+        const full = path.join(folder, entry.name);
+        if (entry.isDirectory()) { filesUnder(full, found); } else { found.push(full); }
+    }
+    return found;
+}
+
+/**
+ * Core Data, for the targets Xcode built (`graph`) that have model bundles: the bundles Xcode compiles for each must
+ * be the graph's, momc must get the graph's module name, and VSXcode's own momc run must generate the files Xcode's
+ * did. Returns the whole graph computed with those files, which is what type-checks.
+ */
+async function checkModels(built, graph, graphWith, { work, fixture, derivedData }) {
+    const { generateCoreDataClasses } = compiled('utils/coreDataCodegen.js');
+    const compiledFor = new Map();
+    const moduleFor = new Map();
+    let generating;
+    for (const line of built.log.split('\n').map((entry) => entry.trim())) {
+        const model = /^DataModelCompile \S.* (\S+\.xcdatamodeld) \(in target '([^']+)' from project/.exec(line);
+        if (model) { compiledFor.set(model[2], (compiledFor.get(model[2]) || new Set()).add(real(model[1]))); }
+        // The codegen step is named first, its momc command line follows.
+        const codegen = /^DataModelCodegen \S.* \(in target '([^']+)' from project/.exec(line);
+        if (codegen) { generating = codegen[1]; }
+        const momc = /momc --action generate .*--module (\S+)/.exec(line);
+        if (momc && generating) { moduleFor.set(generating, momc[1]); }
+    }
+    const withModels = graph.filter((target) => target.dataModels.length > 0);
+    if (withModels.length === 0 && compiledFor.size === 0) { return graphWith(); }
+
+    for (const name of [...new Set([...compiledFor.keys(), ...withModels.map((target) => target.name)])].sort()) {
+        const target = graph.find((entry) => entry.name === name);
+        const models = difference('Xcode', compiledFor.get(name) || new Set(), 'graph', new Set((target ? target.dataModels : []).map(real)));
+        report(!models, `${name}: Xcode compiles the model bundles the graph names`,
+            models || (target ? target.dataModels.map((model) => path.relative(work, model)).join(', ') : ''));
+        report(target !== undefined && moduleFor.get(name) === target.moduleName, `${name}: momc gets the graph's module name`, `Xcode ${moduleFor.get(name)}, graph ${target && target.moduleName}`);
+    }
+
+    const generated = await generateCoreDataClasses(work, withModels.map((target) => ({
+        name: target.name, moduleName: target.moduleName, modelPaths: target.dataModels, platform: target.platform,
+        deploymentTarget: target.deploymentTarget, swiftVersion: (target.swiftLanguageVersion || '5').split('.')[0]
+    })), (message) => console.log(`        ${message}`));
+    const intermediates = path.join(derivedData, 'Build', 'Intermediates.noindex', `${fixture.name}.build`);
+    for (const target of withModels) {
+        const inXcode = new Set(filesUnder(intermediates)
+            .filter((file) => file.includes(`${path.sep}${target.name}.build${path.sep}DerivedSources${path.sep}CoreDataGenerated${path.sep}`) && file.endsWith('.swift'))
+            .map((file) => path.basename(file)));
+        const names = difference('Xcode', inXcode, 'VSXcode', new Set((generated.get(target.name) || []).map((file) => path.basename(file))));
+        report(!names && inXcode.size > 0, `${target.name}: VSXcode's momc run generates the files Xcode's did`, names || `${inXcode.size} file(s)`);
+    }
+    return graphWith(generated);
+}
+
 /**
  * One build against the graph: every target of the project Xcode compiled must agree with the graph, and the graph's
  * arguments must type-check.
  */
-function checkBuild(label, environment, { work, fixture, scheme, destination, graphDestination }) {
+async function checkBuild(label, environment, { work, fixture, scheme, destination, graphDestination }) {
     console.log(`${label}`);
     const { buildGraph } = compiled('buildServer/buildGraph.js');
     const derivedData = path.join(environment.root, `DerivedData-${label.replace(/[^A-Za-z0-9.]+/g, '-')}`);
@@ -263,12 +327,14 @@ function checkBuild(label, environment, { work, fixture, scheme, destination, gr
         return;
     }
 
-    const graph = buildGraph({
+    const graphWith = (generatedSources) => buildGraph({
         contents: fixture.text, projectDir: work, configurationName: 'Debug', destination: graphDestination,
         developerDir: environment.developerDir, productsRoot: path.join(derivedData, 'Build', 'Products'),
         moduleCachePath: path.join(environment.root, 'ModuleCache'), toolchainSwiftVersion: environment.swiftVersion,
-        hostArchitecture: environment.architecture
+        hostArchitecture: environment.architecture, generatedSources
     });
+    // Sources and flags are compared on the graph without generated files: those have VSXcode's own paths.
+    const graph = graphWith();
     if (typeof graph === 'string') {
         report(false, 'the graph reads the project', graph);
         return;
@@ -284,6 +350,8 @@ function checkBuild(label, environment, { work, fixture, scheme, destination, gr
         byModule.set(moduleName, [...(byModule.get(moduleName) || []), { words, fileList: fileList.slice(1) }]);
     }
     report(byModule.size > 0, 'Xcode compiled targets of the project', [...byModule.keys()].join(', '));
+    // A scheme builds some of the project's targets: only those have something of Xcode's to compare.
+    const withClasses = await checkModels(built, graph.filter((target) => byModule.has(target.moduleName)), graphWith, { work, fixture, derivedData });
 
     for (const [moduleName, invocations] of byModule) {
         const target = graph.find((entry) => entry.moduleName === moduleName);
@@ -316,9 +384,13 @@ function checkBuild(label, environment, { work, fixture, scheme, destination, gr
             `${target.name}: module ${moduleName}, ${target.sources.length} source(s), ${semanticFlags(target.compilerArguments).size} flags, ${triple} as Xcode has them`,
             problems.join(' ;; '));
 
-        const check = spawnSync('xcrun', ['swiftc', '-typecheck', ...target.compilerArguments], { cwd: work, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+        const typeCheck = (entry) => spawnSync('xcrun', ['swiftc', '-typecheck', ...entry.compilerArguments], { cwd: work, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+        const check = typeCheck(withClasses.find((entry) => entry.name === target.name));
         report(check.status === 0, `${target.name}: the graph's arguments type-check`,
             check.status === 0 ? undefined : (check.stderr || '').split('\n').filter((line) => /error/.test(line)).slice(0, 2).join(' | '));
+        if ((fixture.usesGeneratedClasses || []).includes(target.name)) {
+            report(typeCheck(target).status !== 0, `${target.name}: and don't without the generated Core Data classes`);
+        }
     }
 }
 
@@ -337,6 +409,10 @@ function checkFormats(environment) {
         hostArchitecture: environment.architecture
     });
     const fromJSON = buildGraph(inputs(fixture.text));
+    const folders = typeof fromJSON === 'string' ? {} : Object.fromEntries([...fromJSON].sort((a, b) => a.name.localeCompare(b.name))
+        .map((target) => [target.name, target.synchronizedFolders.map((folder) => path.relative(work, folder))]));
+    report(JSON.stringify(folders) === JSON.stringify(fixture.synchronizedFolders), "each target's synchronized folders are those it owns or is listed in",
+        JSON.stringify(folders));
     const converted = spawnSync('/usr/bin/xcrun', ['xcodebuild', '-convert-project', 'pbxproj', '-project', bundle], { cwd: work, encoding: 'utf8' });
     const pbxproj = path.join(bundle, 'project.pbxproj');
     report(converted.status === 0 && fs.existsSync(pbxproj), 'Xcode converts the fixture to a pbxproj', `exit ${converted.status}`);
@@ -545,7 +621,7 @@ function environmentOrExit() {
     };
 }
 
-function main() {
+async function main() {
     if (UPDATE) {
         fs.writeFileSync(GOLDEN, `${JSON.stringify(swiftSettingsCases(), null, 1)}\n`);
         console.log(`Rewrote ${path.relative(REPO, GOLDEN)}; review that diff, then run the check without --update.`);
@@ -563,25 +639,25 @@ function main() {
         for (let index = 0; index < 1100; index += 1) {
             fs.mkdirSync(path.join(graphWork, 'Deep', 'many', `d${String(index).padStart(4, '0')}`), { recursive: true });
         }
-        checkBuild('build-graph fixture, simulator', environment,
+        await checkBuild('build-graph fixture, simulator', environment,
             { work: graphWork, fixture: graph, scheme: 'App', destination: simulator, graphDestination: 'simulator' });
-        checkBuild('build-graph fixture, iOS device', environment,
+        await checkBuild('build-graph fixture, iOS device', environment,
             { work: graphWork, fixture: graph, scheme: 'App', destination: '-destination generic/platform=iOS', graphDestination: 'device' });
-        checkBuild('build-graph fixture, My Mac', environment,
+        await checkBuild('build-graph fixture, My Mac', environment,
             { work: graphWork, fixture: graph, scheme: 'Both', destination: `-destination 'platform=macOS'`, graphDestination: 'mac' });
 
         const swiftUI = swiftUIFixture();
         const swiftUIWork = layOut(environment.root, 'SwiftUISample', swiftUI);
-        checkBuild('SwiftUI fixture, simulator', environment,
+        await checkBuild('SwiftUI fixture, simulator', environment,
             { work: swiftUIWork, fixture: swiftUI, scheme: 'SwiftUISample', destination: simulator, graphDestination: 'simulator' });
-        checkBuild('SwiftUI fixture, My Mac', environment,
+        await checkBuild('SwiftUI fixture, My Mac', environment,
             { work: swiftUIWork, fixture: swiftUI, scheme: 'SwiftUISample', destination: `-destination 'platform=macOS'`, graphDestination: 'mac' });
 
         for (const languageMode of ['6.0', '5.0']) {
             const flagParity = flagParityFixture(languageMode);
             const flagParityWork = layOut(environment.root, `FlagParity-${languageMode}`, flagParity);
             for (const scheme of ['FlagParityTarget', 'FlagParityInherited']) {
-                checkBuild(`flag-parity fixture at Swift ${languageMode}, ${scheme}, simulator`, environment,
+                await checkBuild(`flag-parity fixture at Swift ${languageMode}, ${scheme}, simulator`, environment,
                     { work: flagParityWork, fixture: flagParity, scheme, destination: simulator, graphDestination: 'simulator' });
             }
         }
@@ -593,6 +669,12 @@ function main() {
         // Something threw before the checks finished: say where the logs are instead of leaving the folder unnamed.
         console.log(`        work folder kept in ${environment.root}`);
         throw error;
+    } finally {
+        // The classes VSXcode's momc generated for the laid-out fixtures live under the home folder.
+        const { derivedSourcesBasePath, workspaceKey } = compiled('utils/coreDataCodegen.js');
+        for (const name of fs.readdirSync(environment.root)) {
+            fs.rmSync(path.join(derivedSourcesBasePath(), workspaceKey(path.join(environment.root, name))), { recursive: true, force: true });
+        }
     }
 
     if (failures > 0) {
@@ -604,4 +686,7 @@ function main() {
     console.log('\nBuild graph OK.');
 }
 
-main();
+main().catch((error) => {
+    console.error(error.stack || error);
+    process.exit(1);
+});

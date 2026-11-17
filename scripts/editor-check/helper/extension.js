@@ -196,6 +196,19 @@ async function runSteps(root, check, startedAt) {
                 case 'append':
                     fs.appendFileSync(fileOf(step.file), step.text);
                     break;
+                case 'write':
+                    fs.mkdirSync(path.dirname(fileOf(step.file)), { recursive: true });
+                    fs.writeFileSync(fileOf(step.file), step.text);
+                    break;
+                case 'replace': {
+                    const text = fs.readFileSync(fileOf(step.file), 'utf8');
+                    if (text.split(step.find).length !== 2) { throw new Error(`"${step.find}" is not in ${step.file} exactly once`); }
+                    fs.writeFileSync(fileOf(step.file), text.replace(step.find, () => step.with));
+                    break;
+                }
+                case 'servers':
+                    result.servers = vsxcodeServers();
+                    break;
                 case 'waitForFile':
                     result.found = Boolean(await until(() => fs.existsSync(fileOf(step.file)), step.timeoutMs || 90000));
                     break;

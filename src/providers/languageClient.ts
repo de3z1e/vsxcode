@@ -1,4 +1,6 @@
 import { execFile as execFileCallback } from 'child_process';
+import type { ChildProcess } from 'child_process';
+import * as fs from 'fs';
 import { promises as fsp } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -11,9 +13,13 @@ import type {
 
 import type { DestinationType } from '../types/interfaces';
 import { buildGraph } from '../buildServer/buildGraph';
+import type { BuildGraphTarget } from '../buildServer/buildGraph';
 import { startBuildServer } from '../buildServer/server';
-import type { BuildServer } from '../buildServer/server';
-import { writeWorkspaceMarker } from '../utils/coreDataCodegen';
+import type { BuildServer, BuildServerModel } from '../buildServer/server';
+import {
+    currentCoreDataSources, derivedSourcesPathForWorkspace, generateCoreDataClasses, pruneStaleDerivedSources, writeWorkspaceMarker
+} from '../utils/coreDataCodegen';
+import type { CoreDataTarget } from '../utils/coreDataCodegen';
 import { indexPathForWorkspace, productsRootForScheme } from '../utils/destination';
 import { compareVersions, detectSwiftToolsVersion } from '../utils/version';
 
@@ -30,19 +36,30 @@ const FORMATTING_METHODS: ReadonlySet<string> = new Set([
 ]);
 /** How long SourceKit-LSP gets to shut down; a closing window gives deactivation 5 s in all. */
 const STOP_TIMEOUT_MS = 2000;
+/** How long its process gets to exit after that before it is killed. */
+const EXIT_WAIT_MS = 1000;
+/** Disk events become one refresh this long after the last one, and no later than the cap after the first. */
+const DISK_QUIET_MS = 300;
+const DISK_CAP_MS = 2000;
 
 export interface LanguageToolchain {
     sourcekitLSP: string;
     swiftVersion: string;
 }
 
-export interface LanguageSupportOptions {
-    workspaceFolder: vscode.WorkspaceFolder;
+/** What the build graph is computed for. */
+export interface LanguageSelection {
     /** The selected project's definition file. */
     projectFilePath: string;
     destination: DestinationType;
     /** The selected scheme, whose DerivedData the targets' imports are searched in. */
     schemeName: string;
+}
+
+export interface LanguageSupportOptions {
+    workspaceFolder: vscode.WorkspaceFolder;
+    /** The stored selection, read at the start and at every refresh; undefined when there is none. */
+    selection: () => LanguageSelection | undefined;
     /** The selected Xcode's developer folder. */
     developerDir: string;
     toolchain: LanguageToolchain;
@@ -52,7 +69,17 @@ export interface LanguageSupportOptions {
 }
 
 export interface LanguageSupport {
-    /** Stops SourceKit-LSP and removes the build server's folder, within the time a closing window gives. */
+    /**
+     * Computes the build graph again for the stored selection and tells the server when it differs. Requests made
+     * while one runs are folded into one more run. Never rejects: a failure is logged and the model stays.
+     */
+    refresh(reason: string): Promise<void>;
+    /** A path was created or deleted in the workspace: refreshes shortly when that can change a target's files. */
+    diskChanged(path: string): void;
+    /**
+     * Lets a running refresh finish, stops SourceKit-LSP and removes the build server's folder; resolves once the
+     * server process is gone, within the time a closing window gives.
+     */
     stop(): Promise<void>;
 }
 
@@ -230,33 +257,156 @@ class ActiveDocument implements StaticFeature {
     }
 }
 
+/** momc takes the language's major version. */
+function momcSwiftVersion(target: BuildGraphTarget): string {
+    return (target.swiftLanguageVersion ?? '5').split('.')[0];
+}
+
+/** Every file under a folder with its size and modification time, in name order. */
+async function fileStamps(folder: string, relative = ''): Promise<Array<[string, number, number]>> {
+    const stamps: Array<[string, number, number]> = [];
+    const entries = await fsp.readdir(path.join(folder, relative), { withFileTypes: true });
+    entries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+    for (const entry of entries) {
+        const place = relative ? `${relative}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+            stamps.push(...await fileStamps(folder, place));
+        } else {
+            const stat = await fsp.stat(path.join(folder, place));
+            stamps.push([place, stat.size, stat.mtimeMs]);
+        }
+    }
+    return stamps;
+}
+
+/** What a target's Core Data classes are generated from, recorded with the output: an unchanged model then costs no momc run. */
+async function coreDataInputs(target: BuildGraphTarget): Promise<unknown> {
+    return {
+        module: target.moduleName,
+        platform: target.platform,
+        deploymentTarget: target.deploymentTarget,
+        swiftVersion: momcSwiftVersion(target),
+        models: await Promise.all(target.dataModels.map(async (model) => ({ path: model, files: await fileStamps(model).catch(() => []) })))
+    };
+}
+
+/**
+ * The generated Core Data classes of the graph's targets, by target name: the outputs that still stand, and with
+ * `generate` the ones momc has to make again, after which outputs no target has any more are pruned. Without
+ * `generate` (the start, which never waits for momc) `pending` says some are missing.
+ */
+async function coreDataClasses(
+    root: string,
+    graph: readonly BuildGraphTarget[],
+    generate: boolean,
+    log: (message: string) => void
+): Promise<{ generated: Map<string, string[]>; pending: boolean }> {
+    const tree = derivedSourcesPathForWorkspace(root);
+    const withModels = graph.filter((target) => target.dataModels.length > 0);
+    const generated = new Map<string, string[]>();
+    const stale: CoreDataTarget[] = [];
+    for (const target of withModels) {
+        const inputs = await coreDataInputs(target);
+        const current = await currentCoreDataSources(path.join(tree, target.name), inputs);
+        if (current === undefined) {
+            stale.push({
+                name: target.name, moduleName: target.moduleName, modelPaths: target.dataModels, platform: target.platform,
+                deploymentTarget: target.deploymentTarget, swiftVersion: momcSwiftVersion(target), inputs
+            });
+        } else if (current.length > 0) {
+            generated.set(target.name, current);
+        }
+    }
+    if (!generate) {
+        return { generated, pending: stale.length > 0 };
+    }
+    for (const [name, files] of await generateCoreDataClasses(root, stale, log)) {
+        generated.set(name, files);
+    }
+    await pruneStaleDerivedSources(root, new Set(withModels.map((target) => target.name)), (message) => log(`[codegen] ${message}`))
+        .catch((error) => log(`[codegen] prune failed: ${messageOf(error)}`));
+    return { generated, pending: false };
+}
+
+/** Resolves once the process is gone: at once when it has exited, else after up to a second, then after a kill. */
+function exited(child: ChildProcess | undefined): Promise<void> {
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
+        return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+        const kill = setTimeout(() => child.kill('SIGKILL'), EXIT_WAIT_MS);
+        // A kill ends any process; this only keeps a lost event from holding up a closing window.
+        const giveUp = setTimeout(resolve, EXIT_WAIT_MS + 1000);
+        child.once('exit', () => {
+            clearTimeout(kill);
+            clearTimeout(giveUp);
+            resolve();
+        });
+    });
+}
+
+/** One form for comparing paths the file system holds case-insensitively and in either Unicode form. */
+function pathKey(file: string): string {
+    return file.normalize('NFC').toLowerCase();
+}
+
 /**
  * Starts SourceKit-LSP on the workspace folder, found through `XDG_DATA_HOME` by an in-process build server serving the
  * selection's build graph. Rejects when any part fails, after taking down what had started; nothing restarts it then.
+ * The start never runs momc: Core Data classes that are missing or out of date follow with a refresh it asks for.
  */
 export async function startLanguageSupport(options: LanguageSupportOptions): Promise<LanguageSupport> {
     const { workspaceFolder, toolchain, log } = options;
     const root = workspaceFolder.uri.fsPath;
     const indexRoot = indexPathForWorkspace(root);
 
-    const graph = buildGraph({
-        contents: await fsp.readFile(options.projectFilePath, 'utf8'),
-        projectDir: root,
-        configurationName: 'Debug',
-        destination: options.destination,
-        developerDir: options.developerDir,
-        productsRoot: productsRootForScheme(options.schemeName),
-        moduleCachePath: path.join(indexRoot, 'ModuleCache'),
-        toolchainSwiftVersion: toolchain.swiftVersion,
-        hostArchitecture: os.arch() === 'x64' ? 'x86_64' : 'arm64',
-        logger: log
-    });
-    if (typeof graph === 'string') {
-        throw new Error(`the project file can't be read (${graph})`);
-    }
+    // The graph says the same things at every refresh: each is logged once.
+    const noted = new Set<string>();
+    const note = (message: string): void => {
+        if (!noted.has(message)) {
+            noted.add(message);
+            log(message);
+        }
+    };
+
+    /** The server's model for the stored selection: the graph, with the Core Data classes `coreDataClasses` gives. */
+    const computeModel = async (generate: boolean): Promise<{ model: BuildServerModel; destination: DestinationType; pending: boolean }> => {
+        const selection = options.selection();
+        if (!selection) {
+            throw new Error('no project, scheme and destination are selected');
+        }
+        const contents = await fsp.readFile(selection.projectFilePath, 'utf8');
+        const graphWith = (generatedSources?: ReadonlyMap<string, readonly string[]>): BuildGraphTarget[] => {
+            const graph = buildGraph({
+                contents,
+                projectDir: root,
+                configurationName: 'Debug',
+                destination: selection.destination,
+                developerDir: options.developerDir,
+                productsRoot: productsRootForScheme(selection.schemeName),
+                moduleCachePath: path.join(indexRoot, 'ModuleCache'),
+                toolchainSwiftVersion: toolchain.swiftVersion,
+                hostArchitecture: os.arch() === 'x64' ? 'x86_64' : 'arm64',
+                generatedSources,
+                logger: note
+            });
+            if (typeof graph === 'string') {
+                throw new Error(`the project file can't be read (${graph})`);
+            }
+            return graph;
+        };
+        let graph = graphWith();
+        const classes = await coreDataClasses(root, graph, generate, log);
+        if (classes.generated.size > 0) {
+            graph = graphWith(classes.generated);
+        }
+        return { model: { projectDir: root, targets: graph }, destination: selection.destination, pending: classes.pending };
+    };
+
+    const first = await computeModel(false);
     await writeWorkspaceMarker(indexRoot, root);
 
-    const server: BuildServer = await startBuildServer({ projectDir: root, targets: graph }, {
+    const server: BuildServer = await startBuildServer(first.model, {
         version: options.extensionVersion,
         indexStorePath: path.join(indexRoot, 'index-store'),
         indexDatabasePath: path.join(indexRoot, 'index-db'),
@@ -265,7 +415,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
 
     let client: LanguageClient | undefined;
     // The library's crash handling holds only while this is set: from the first start that succeeded until the stop.
-    let running = false;
+    let serving = false;
     try {
         // Loaded here, so a window in package mode never loads the library.
         const library = require('vscode-languageclient/node') as typeof import('vscode-languageclient/node');
@@ -290,11 +440,11 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             options: { cwd: root, env: { ...process.env, XDG_DATA_HOME: server.dataHome } }
         };
 
-        // Restarts only while `running`: else a failed start gets the library's retries behind a workspace back on the package.
+        // Restarts only while `serving`: else a failed start gets the library's retries behind a workspace back on the package.
         let libraryHandler: ErrorHandler | undefined;
         const errorHandler: ErrorHandler = {
             error: (error, message, count) => libraryHandler?.error(error, message, count) ?? { action: library.ErrorAction.Continue },
-            closed: () => (running && libraryHandler ? libraryHandler.closed() : { action: library.CloseAction.DoNotRestart, handled: true })
+            closed: () => (serving && libraryHandler ? libraryHandler.closed() : { action: library.CloseAction.DoNotRestart, handled: true })
         };
 
         // A relative pattern on the folder: no file outside it is served, and the folder's name needs no escaping.
@@ -344,28 +494,125 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         const served = started.protocol2CodeConverter.asDocumentSelector(documentSelector);
         started.registerFeature(new ActiveDocument(started, (document) => vscode.languages.match(served, document) > 0, log));
         await started.start();
-        running = true;
-        log(`[language] sourcekit-lsp (process ${started.serverProcess?.pid ?? 'unknown'}) serves ${workspaceFolder.name} from VSXcode's build server: ${graph.length} target(s) for ${options.destination}, Swift ${toolchain.swiftVersion}; formatting left to VSXcode: ${leftOut.join(', ') || 'nothing to leave out'}`);
+        serving = true;
+        log(`[language] sourcekit-lsp (process ${started.serverProcess?.pid ?? 'unknown'}) serves ${workspaceFolder.name} from VSXcode's build server: ${first.model.targets.length} target(s) for ${first.destination}, Swift ${toolchain.swiftVersion}; formatting left to VSXcode: ${leftOut.join(', ') || 'nothing to leave out'}`);
         started.onDidChangeState((event) => {
-            if (running && event.newState === library.State.Running) {
+            if (serving && event.newState === library.State.Running) {
                 log(`[language] sourcekit-lsp is running again (process ${started.serverProcess?.pid ?? 'unknown'})`);
             }
         });
 
+        let model = first.model;
+        let stopped = false;
+        let refreshing: Promise<void> | undefined;
+        // The reason of the request that waits for the refresh under way; later ones replace it.
+        let queued: string | undefined;
+        const refreshOnce = async (reason: string): Promise<void> => {
+            try {
+                const next = await computeModel(true);
+                if (stopped) {
+                    return;
+                }
+                model = next.model;
+                log(`[language] ${reason}: build graph refreshed, ${model.targets.length} target(s), ${server.update(model) ? 'changed' : 'unchanged'}`);
+            } catch (error) {
+                log(`[language] ${reason}: the build graph was not refreshed: ${messageOf(error)}`);
+            }
+        };
+        const refresh = (reason: string): Promise<void> => {
+            if (stopped) {
+                return Promise.resolve();
+            }
+            if (refreshing) {
+                queued = reason;
+                return refreshing;
+            }
+            refreshing = (async () => {
+                try {
+                    for (let current = reason; ;) {
+                        await refreshOnce(current);
+                        if (queued === undefined || stopped) {
+                            break;
+                        }
+                        current = queued;
+                        queued = undefined;
+                    }
+                } finally {
+                    // In the same step as the last look at `queued`, so no request falls between the two.
+                    refreshing = undefined;
+                }
+            })();
+            return refreshing;
+        };
+
+        let diskTimer: ReturnType<typeof setTimeout> | undefined;
+        let diskSince: number | undefined;
+        const diskChanged = (changed: string): void => {
+            if (stopped) {
+                return;
+            }
+            // Only a synchronized folder's files follow the disk; every other file is in the graph through the project file.
+            const key = pathKey(changed);
+            const counts = model.targets.some((target) => target.synchronizedFolders.some((folder) => {
+                const prefix = pathKey(folder);
+                return key === prefix || key.startsWith(prefix + path.sep);
+            }));
+            if (!counts) {
+                return;
+            }
+            // A Swift file or a folder counts, and so does a path that is gone: a deleted folder can't be told from a deleted file.
+            let isFolder: boolean | undefined;
+            try {
+                isFolder = fs.statSync(changed).isDirectory();
+            } catch {
+                isFolder = undefined;
+            }
+            if (isFolder === false && !changed.endsWith('.swift')) {
+                return;
+            }
+            const now = Date.now();
+            diskSince ??= now;
+            if (diskTimer) {
+                clearTimeout(diskTimer);
+            }
+            diskTimer = setTimeout(() => {
+                diskTimer = undefined;
+                diskSince = undefined;
+                void refresh('[files]');
+            }, Math.max(0, Math.min(DISK_QUIET_MS, diskSince + DISK_CAP_MS - now)));
+        };
+
+        // Classes the start left out are generated now and reach the server with one notice.
+        if (first.pending) {
+            void refresh('[models]');
+        }
+
         return {
+            refresh,
+            diskChanged,
             async stop(): Promise<void> {
-                running = false;
-                // Together, so the folder goes at once; a stop timing out mid-index leaves the server to the host's exit.
+                serving = false;
+                stopped = true;
+                if (diskTimer) {
+                    clearTimeout(diskTimer);
+                }
+                // A refresh under way finishes first, momc included: nothing then writes while the caller deletes.
+                await refreshing;
+                // Taken now: the library drops its own handle in the stop.
+                const serverProcess = started.serverProcess;
+                // Together, so the build server's folder goes at once.
                 await Promise.all([
                     started.isRunning()
                         ? started.stop(STOP_TIMEOUT_MS).then(undefined, (error) => log(`[language] stopping SourceKit-LSP: ${messageOf(error)}`))
                         : undefined,
                     server.dispose()
                 ]);
+                // A stop that timed out mid-index leaves the process alive; the caller may delete its index next.
+                await exited(serverProcess);
             }
         };
     } catch (error) {
-        // `running` is unset, so the connection that closes with the process restarts nothing.
+        // `serving` is unset, so the connection that closes with the process restarts nothing.
         client?.serverProcess?.kill();
         await server.dispose();
         throw error;

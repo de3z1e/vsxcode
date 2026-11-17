@@ -15,10 +15,13 @@
  *    and receives, in the file VS Code keeps for the client's output channel). The probe file gets the simulator
  *    branch's error and one hover result; go-to-definition on an SDK type opens a generated interface under
  *    VSXcode's own URI scheme; an Objective-C file gets hover; nothing about a file outside the folder is sent to
- *    the server; Expand Macro makes the server name its expansions, which open with their text; a killed server
- *    comes back and answers again; a project-file change and a device pick write nothing; the workspace folder
- *    gets no Package.swift, .build or settings file; closing the window ends SourceKit-LSP and removes the build
- *    server's folder; the index is kept under ~/Library/Developer/VSCode/Index.
+ *    the server; Expand Macro makes the server name its expansions, which open with their text; a file using a
+ *    Core Data entity is type-checked against the class momc generates; a compilation condition added in the
+ *    project file moves an error to the other branch of an `#if`, and a file created in the synchronized folder
+ *    is served, with the same server process; a killed server comes back and answers again; a project-file change
+ *    and a device pick refresh the build graph and write nothing; the workspace folder gets no Package.swift, .build
+ *    or settings file; closing the window ends SourceKit-LSP and removes the build server's folder; the index is
+ *    kept under ~/Library/Developer/VSCode/Index.
  *  - A reopen, where the selection is already stored and the server starts beside the workspace setup.
  *  - Two windows with an `xcrun` of the check's own first on the PATH, which changes only the lookup of
  *    sourcekit-lsp: none to find, then one that exits at once. Each opens the folder with nothing generated in it;
@@ -65,8 +68,21 @@ const IN_MEMORY_MODULES = [
 const EXTRA_FILES = {
     'One/Legacy.h': '#import <Foundation/Foundation.h>\n\n@interface Legacy : NSObject\n- (NSString *)shout:(NSString *)text;\n@end\n',
     'One/Legacy.m': '#import "Legacy.h"\n\n@implementation Legacy\n- (NSString *)shout:(NSString *)text {\n    return [text uppercaseString];\n}\n@end\n',
-    'One/Model.swift': 'import Observation\n\n@Observable\nfinal class Model {\n    var count = 0\n}\n'
+    'One/Model.swift': 'import Observation\n\n@Observable\nfinal class Model {\n    var count = 0\n}\n',
+    // One error in each branch: which one shows says whether the target's compilation conditions hold FLIPPED.
+    'One/Flip.swift': 'struct Flip {\n    func run() {\n        #if FLIPPED\n        let flipped: Int = "flipped branch"\n        #else\n        let plain: Int = "plain branch"\n        #endif\n    }\n}\n',
+    // A Core Data model whose entity gets its class generated, and a file whose one error needs that class's property.
+    'One/Store.xcdatamodeld/Store.xcdatamodel/contents': `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<model type="com.apple.IDECoreDataModeler.DataModel" documentVersion="1.0" lastSavedToolsVersion="22522" systemVersion="23C71" minimumToolsVersion="Automatic" sourceLanguage="Swift" userDefinedModelVersionIdentifier="">
+    <entity name="Item" representedClassName="Item" syncable="YES" codeGenerationType="class">
+        <attribute name="title" optional="YES" attributeType="String"/>
+    </entity>
+</model>
+`,
+    'One/UsesStore.swift': 'import CoreData\n\nfunc describe(_ item: Item) -> Int {\n    let wrong: Int = item.title\n    return wrong\n}\n'
 };
+/** What the steps of the first window write themselves. */
+const WRITTEN_BY_STEPS = ['One/Later.swift'];
 const OUTSIDE_FILE = 'struct OutsideTheWorkspace {\n    let value = 1\n}\n';
 /** Stands in for xcrun in the fallback windows: only the lookup of sourcekit-lsp is changed. */
 const XCRUN_SHIM = `#!/bin/sh
@@ -250,10 +266,13 @@ function prepare(installed) {
     fs.writeFileSync(path.join(setup.shim, 'xcrun'), XCRUN_SHIM, { mode: 0o755 });
     fs.writeFileSync(path.join(setup.shim, 'sourcekit-lsp'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
 
-    // Where the compiled extension keeps the workspace's index; removed at the end, so it has to be where expected.
+    // Where the compiled extension keeps the workspace's index and its generated Core Data classes; removed at the end,
+    // so they have to be where expected.
     setup.indexRoot = require(path.join(REPO, 'out', 'utils', 'destination.js')).indexPathForWorkspace(setup.workspace);
-    if (path.dirname(setup.indexRoot) !== path.join(os.homedir(), 'Library', 'Developer', 'VSCode', 'Index')) {
-        throw new Error(`unexpected index folder ${setup.indexRoot}`);
+    setup.codegenRoot = require(path.join(REPO, 'out', 'utils', 'coreDataCodegen.js')).derivedSourcesPathForWorkspace(setup.workspace);
+    const developerFolder = path.join(os.homedir(), 'Library', 'Developer', 'VSCode');
+    if (path.dirname(setup.indexRoot) !== path.join(developerFolder, 'Index') || path.dirname(setup.codegenRoot) !== path.join(developerFolder, 'DerivedSources')) {
+        throw new Error(`unexpected folders ${setup.indexRoot}, ${setup.codegenRoot}`);
     }
     return setup;
 }
@@ -317,6 +336,8 @@ const hasPackage = (setup) => fs.existsSync(path.join(setup.workspace, 'Package.
 async function checkInMemory(setup) {
     const probe = path.join(setup.workspace, 'One', 'Probe.swift');
     const simulatorLine = lineOf(probe, 'onlyOnSimulator');
+    const flip = path.join(setup.workspace, 'One', 'Flip.swift');
+    const storeLine = lineOf(path.join(setup.workspace, 'One', 'UsesStore.swift'), 'item.title');
     const inMemory = { VSXCODE_IN_MEMORY: '1' };
 
     // ── A first open ──
@@ -337,11 +358,24 @@ async function checkInMemory(setup) {
             { do: 'hover', name: 'outside', file: setup.outside, find: 'OutsideTheWorkspace', offset: 2 },
             { do: 'open', file: 'One/Model.swift' },
             { do: 'expandMacro', name: 'macro', file: 'One/Model.swift', find: '@Observable', offset: 2, timeoutMs: 60000 },
+            // Core Data: the classes momc generates reach the target with the refresh the start asks for.
+            { do: 'open', file: 'One/UsesStore.swift' },
+            { do: 'diagnostics', name: 'store', file: 'One/UsesStore.swift', lines: [storeLine], timeoutMs: 60000 },
+            // The refresh: a build setting changed in the project file, then a file created in the synchronized folder.
+            { do: 'open', file: 'One/Flip.swift' },
+            { do: 'diagnostics', name: 'plain', file: 'One/Flip.swift', lines: [lineOf(flip, 'plain branch')], timeoutMs: 60000 },
+            { do: 'servers', name: 'serversBefore' },
+            { do: 'replace', file: 'One.xcodeproj/project.xcproj', find: '"SWIFT_VERSION": "5.0",', with: '"SWIFT_ACTIVE_COMPILATION_CONDITIONS": "FLIPPED",\n        "SWIFT_VERSION": "5.0",' },
+            { do: 'diagnostics', name: 'flipped', file: 'One/Flip.swift', lines: [lineOf(flip, 'flipped branch')], timeoutMs: 60000 },
+            { do: 'write', file: 'One/Later.swift', text: 'struct LaterThing {\n    let other: OtherThing? = nil\n}\n' },
+            { do: 'open', file: 'One/Later.swift' },
+            { do: 'hover', name: 'later', file: 'One/Later.swift', find: 'OtherThing', offset: 2, atLeast: 1, timeoutMs: 30000 },
+            { do: 'servers', name: 'serversAfter' },
             { do: 'open', file: 'One/Probe.swift' },
             // A crash: the client library starts the server again, and it has to find the build server again.
             { do: 'crashServer', name: 'crash' },
             { do: 'hover', name: 'hoverAgain', file: 'One/Probe.swift', find: 'OtherThing', offset: 2, atLeast: 1, timeoutMs: 30000 },
-            // The two gates: a project-file change would regenerate Package.swift, a device pick would write the settings block.
+            // What would regenerate Package.swift or write the settings block in package mode: a project-file change, a device pick.
             { do: 'append', file: 'One.xcodeproj/project.xcproj', text: '\n' },
             { do: 'wait', ms: 5000 },
             { do: 'pickDevice', name: 'pick', waitMs: 12000 },
@@ -398,6 +432,19 @@ async function checkInMemory(setup) {
         note('the window was not in front, so VS Code drew no peek view: what the view shows was not looked at');
     }
 
+    const store = result('store');
+    report(store.matched === true && /String\?/.test(((store.found || [])[0] || {}).message || ''),
+        "a file using a Core Data entity's generated property is type-checked against the generated class",
+        (store.found || []).map((entry) => `line ${entry.line + 1} ${entry.message}`).join(' | ') || 'no diagnostics');
+    report(result('plain').matched === true && result('flipped').matched === true,
+        'a compilation condition added in the project file moves the error to the other branch',
+        `${(result('plain').found || []).map((entry) => `line ${entry.line + 1}`).join(', ')} then ${(result('flipped').found || []).map((entry) => `line ${entry.line + 1}`).join(', ')}`);
+    report(result('later').count === 1, 'a Swift file created in the synchronized folder gets hover on a type from another file',
+        `${result('later').count} result(s)`);
+    const before = result('serversBefore').servers || [];
+    report(before.length === 1 && JSON.stringify(before) === JSON.stringify(result('serversAfter').servers), 'all with the same SourceKit-LSP process',
+        `${before.join(', ')} then ${(result('serversAfter').servers || []).join(', ')}`);
+
     const firstProcess = servedProcess(log);
     const crash = result('crash');
     const [killed] = crash.before || [];
@@ -409,10 +456,10 @@ async function checkInMemory(setup) {
     report(new RegExp(`sourcekit-lsp is running again \\(process ${revived}\\)`).test(log), "VSXcode's log names the new process");
 
     report(result('pick').settled === 'resolved', 'a device is picked through the device picker', result('pick').settled);
-    report(/in-memory mode: \[file-watcher\] Package\.swift regeneration skipped/.test(log), 'the project-file change regenerates nothing');
-    report(/in-memory mode: the SourceKit-LSP settings are left alone/.test(log), 'the device pick writes no settings');
+    report(/\[file-watcher\]: build graph refreshed, 1 target\(s\), unchanged/.test(log), 'a project-file change that changes nothing refreshes the graph and tells the server nothing');
+    report(/\[selection\]: build graph refreshed/.test(log), 'the device pick refreshes the graph');
     const files = result('files').files || [];
-    const written = files.filter((file) => !setup.filesBefore.includes(file) && !file.startsWith('One.xcodeproj/'));
+    const written = files.filter((file) => !setup.filesBefore.includes(file) && !WRITTEN_BY_STEPS.includes(file) && !file.startsWith('One.xcodeproj/'));
     report(files.length > 0 && written.length === 0, 'the workspace folder gets no Package.swift, .build or settings file', written.join(', '));
 
     await reportClosed(revived ?? firstProcess, foldersBefore);
@@ -427,6 +474,8 @@ async function checkInMemory(setup) {
             { do: 'open', file: 'One/Probe.swift' },
             { do: 'diagnostics', name: 'diagnostics', file: 'One/Probe.swift', lines: [simulatorLine], timeoutMs: 120000 },
             { do: 'hover', name: 'hover', file: 'One/Probe.swift', find: 'OtherThing', offset: 2 },
+            { do: 'open', file: 'One/UsesStore.swift' },
+            { do: 'diagnostics', name: 'store', file: 'One/UsesStore.swift', lines: [storeLine], timeoutMs: 60000 },
             { do: 'files', name: 'files' }
         ]
     });
@@ -434,6 +483,7 @@ async function checkInMemory(setup) {
     report(again.matched === true, "the probe file shows the simulator branch's error again",
         `${seconds(again.at || 0)} after the extensions started`);
     report(reopened.result('hover').count === 1, 'and hover gives exactly one result', `${reopened.result('hover').count} result(s)`);
+    report(reopened.result('store').matched === true, 'the Core Data classes are there again');
     report((reopened.result('files').files || []).every((file) => !GENERATED.some((name) => file === name || file.startsWith(`${name}/`))),
         'still nothing generated in the workspace folder');
     await reportClosed(servedProcess(reopened.log), foldersBefore);
@@ -442,7 +492,8 @@ async function checkInMemory(setup) {
     const fallback = async (label, server, expected, reason) => {
         // Each fallback has to generate on its own: whatever an earlier window generated goes first.
         for (const name of GENERATED) { fs.rmSync(path.join(setup.workspace, name), { recursive: true, force: true }); }
-        const leftovers = filesUnder(setup.workspace).filter((file) => !setup.filesBefore.includes(file) && !file.startsWith('One.xcodeproj/'));
+        const leftovers = filesUnder(setup.workspace)
+            .filter((file) => !setup.filesBefore.includes(file) && !WRITTEN_BY_STEPS.includes(file) && !file.startsWith('One.xcodeproj/'));
         const before = buildServerFolders();
         const window = await openWindow(setup, label, {
             environment: { ...inMemory, PATH: `${setup.shim}:${process.env.PATH}`, VSXCODE_EDITOR_CHECK_SERVER: server },
@@ -493,8 +544,9 @@ async function main() {
     try {
         await (IN_MEMORY ? checkInMemory(setup) : checkPackage(setup));
     } finally {
-        // The index of a temp workspace is of no use to anyone.
+        // The index and the generated classes of a temp workspace are of no use to anyone.
         fs.rmSync(setup.indexRoot, { recursive: true, force: true });
+        fs.rmSync(setup.codegenRoot, { recursive: true, force: true });
     }
     if (failures > 0) {
         console.log(`        work folder kept in ${setup.root}`);
