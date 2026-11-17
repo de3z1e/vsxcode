@@ -16,11 +16,14 @@ const SHOW_EXTENSION = 'Show Extension';
 const KEEP_BOTH = 'Keep Both';
 const NOTICE = "The Swift extension's language server is running in this workspace too, so Swift files get every answer twice. "
     + `Turning it off adds ${SERVER_SECTION}.${SERVER_OFF} to the workspace settings.`;
+/** Added when the folder that extension holds is the workspace's root: a package of the user's own, whose files only that server knows as a package. */
+const NOTICE_FOR_ROOT_PACKAGE = ' That extension serves the package at the workspace root: with its server off, VSXcode answers for the '
+    + "package's files, in full only once a build of the project has compiled it.";
 
 /** What VSXcode uses of the Swift extension's public API (1.0.0): the folders it holds are announced through one event. */
 interface SwiftFolderEvent {
     operation?: unknown;
-    folder?: unknown;
+    folder?: { isRootFolder?: unknown } | null;
 }
 interface SwiftWorkspaceContext {
     onDidChangeFolders(listener: (event: SwiftFolderEvent) => unknown): vscode.Disposable;
@@ -66,7 +69,7 @@ export function watchSwiftExtension(state: vscode.Memento, log: (message: string
             if (disposed || spokenInThisWindow || String(event?.operation) !== 'add' || !event.folder || serverIsOff()) { return; }
             spokenInThisWindow = true;
             log('[swift-extension] the Swift extension holds a folder here and its language server is on: Swift files get every answer twice');
-            void offerChoices(state, log, inMemory);
+            void offerChoices(state, log, inMemory, event.folder.isRootFolder === true);
         } catch (error) {
             log(`[swift-extension] a folder event could not be read: ${reasonOf(error)}`);
         }
@@ -98,9 +101,9 @@ export function watchSwiftExtension(state: vscode.Memento, log: (message: string
 }
 
 /** `inMemory` is asked when the answer comes: the notice can stay open after the mode has gone back to the generated package. */
-async function offerChoices(state: vscode.Memento, log: (message: string) => void, inMemory: () => boolean): Promise<void> {
+async function offerChoices(state: vscode.Memento, log: (message: string) => void, inMemory: () => boolean, rootPackage: boolean): Promise<void> {
     try {
-        const choice = await vscode.window.showInformationMessage(NOTICE, TURN_OFF, SHOW_EXTENSION, KEEP_BOTH);
+        const choice = await vscode.window.showInformationMessage(rootPackage ? NOTICE + NOTICE_FOR_ROOT_PACKAGE : NOTICE, TURN_OFF, SHOW_EXTENSION, KEEP_BOTH);
         if (choice === TURN_OFF) {
             if (!inMemory()) {
                 // The mode went back to the generated package meanwhile, whose language server is the one this turns off.

@@ -304,6 +304,7 @@ const KEEP_BOTH = 'Keep Both';
 const TURNED_OFF_KEY = 'swiftExtensionServerTurnedOff';
 const KEEP_BOTH_KEY = 'swiftExtensionKeepBoth';
 const ANSWERS_TWICE = "Swift extension's language server is running";
+const ROOT_PACKAGE = 'That extension serves the package at the workspace root';
 const typed = (result, type) => (result.events || []).filter((event) => event.type === type);
 /** The notices about the second language server. */
 const doubled = (result) => typed(result, 'info').filter((event) => event.message.includes(ANSWERS_TWICE));
@@ -348,16 +349,27 @@ function besideTheSwiftExtension() {
     report(results.length === 2 && results.every((result) => doubled(result).length === 0) && (typed(results[1], 'swiftFolder')[0] || {}).listeners === 1,
         `with ${SERVER_OFF} on, a folder it takes brings no notice`);
 
-    // A folder held when the watch begins (a package at the root, say), and the first choice.
+    // A folder held when the watch begins, and the first choice.
     workspace = makeWorkspace();
     results = runBeside(workspace, [{ kind: 'activate', notices: answer(TURN_OFF) }], HELD);
     noCrash(results, 'a folder held at the start');
     const [held] = results;
+    report(held !== undefined && doubled(held).length === 1 && !doubled(held)[0].message.includes(ROOT_PACKAGE),
+        "for a local package the notice says nothing about a package at the workspace's root");
     const order = held ? (held.events || []).filter((event) => (event.type === 'setting' && event.key === SERVER_OFF) || (event.type === 'state' && event.key === TURNED_OFF_KEY)) : [];
     report(held !== undefined && doubled(held).length === 1 && doubled(held)[0].answer === TURN_OFF, 'a folder held when the watch begins brings the notice at the start');
     report(same(order.map((event) => `${event.type}:${event.value === true ? 'true' : event.removed ? 'removed' : ''}`), ['setting:true', 'state:']) && storedKeys(workspace).includes(TURNED_OFF_KEY),
         `${TURN_OFF} writes ${SERVER_OFF}: true to the workspace settings, then remembers that VSXcode wrote it`, order.map((event) => event.type).join(', ') || 'neither');
     report(held !== undefined && typed(held, 'command').length === 0 && swiftWrites(held).length === 1 && typed(held, 'notice').length === 0, 'and does nothing else');
+
+    // The folder held is the workspace's root: a package of the user's own, which only the Swift extension knows as one.
+    workspace = makeWorkspace();
+    results = runBeside(workspace, [{ kind: 'activate' }], { folders: [''] });
+    noCrash(results, 'a package at the root');
+    const atRoot = results[0] ? doubled(results[0]) : [];
+    report(atRoot.length === 1 && atRoot[0].message.includes(ROOT_PACKAGE) && same(atRoot[0].items, [TURN_OFF, SHOW_EXTENSION, KEEP_BOTH]),
+        "for a package at the workspace's root the notice says what turning that server off costs there, with the same three choices",
+        atRoot.map((event) => event.message.slice(-110)).join(' | ') || 'no notice');
 
     // The same choice where VS Code refuses the write.
     workspace = makeWorkspace();
