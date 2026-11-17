@@ -1,8 +1,10 @@
 import * as os from 'os';
 import * as path from 'path';
 import type { BuildTaskConfig, DestinationType } from '../types/interfaces';
+import { workspaceKey } from './coreDataCodegen';
 
 const DERIVED_DATA_SEGMENTS = ['Library', 'Developer', 'VSCode', 'DerivedData'];
+const INDEX_SEGMENTS = ['Library', 'Developer', 'VSCode', 'Index'];
 
 /** Absolute path to the root holding one DerivedData tree per scheme. */
 export function derivedDataBasePath(): string {
@@ -12,6 +14,16 @@ export function derivedDataBasePath(): string {
 /** Absolute path to one scheme's DerivedData tree. */
 export function derivedDataPathForScheme(schemeName: string): string {
     return path.join(derivedDataBasePath(), schemeName);
+}
+
+/** Xcode's products root in a scheme's DerivedData tree: one folder per configuration and platform under it. */
+export function productsRootForScheme(schemeName: string): string {
+    return path.join(derivedDataPathForScheme(schemeName), 'Build', 'Products');
+}
+
+/** Where SourceKit-LSP keeps a workspace's index and module cache when VSXcode runs it: outside the workspace, keyed like the Core Data tree. */
+export function indexPathForWorkspace(workspacePath: string): string {
+    return path.join(os.homedir(), ...INDEX_SEGMENTS, workspaceKey(workspacePath));
 }
 
 /** `$HOME/...` form of a scheme's DerivedData tree for shell command lines. */

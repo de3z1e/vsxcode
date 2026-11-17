@@ -1,0 +1,15 @@
+{
+    "name": "vsxcode-editor-check-helper",
+    "displayName": "VSXcode editor check helper",
+    "description": "Runs the steps scripts/editor-check/run.js hands it inside the isolated VS Code window and writes what it saw. Does nothing unless VSXCODE_EDITOR_CHECK names a steps file.",
+    "version": "0.0.1",
+    "publisher": "vsxcode-check",
+    "private": true,
+    "engines": {
+        "vscode": "^1.118.0"
+    },
+    "activationEvents": [
+        "*"
+    ],
+    "main": "./extension.js"
+}

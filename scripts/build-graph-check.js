@@ -11,7 +11,8 @@
  *    simulator, for a generic iOS device and, through its multi-platform framework, for My Mac; the SwiftUI
  *    fixture for a simulator and for My Mac; the flag-parity fixture at Swift 6.0 and 5.0. For every target of
  *    the project Xcode compiled, its Swift driver line and file list must agree with the graph on the module
- *    name, the source set, the semantic flags, the SDK, the triple and every search path.
+ *    name, the source set, the semantic flags, the SDK, the triple and every search path. The fixture's recursive
+ *    header search path gets more folders under it than the 1,024 Xcode takes from one.
  *  - Type check. `swiftc -typecheck` with the graph's arguments must pass for each of those targets. The fixture's
  *    files don't compile when a file Xcode leaves out is added or a condition is missing.
  *  - Both formats. Xcode's own conversion of the JSON fixture to a pbxproj must give the same graph.
@@ -558,6 +559,10 @@ function main() {
         const simulator = `-destination "id=${environment.simulator.udid}"`;
         const graph = graphFixture();
         const graphWork = layOut(environment.root, 'Graph', graph);
+        // More folders under the fixture's recursive header search path than Xcode takes from one: it stops at 1,024.
+        for (let index = 0; index < 1100; index += 1) {
+            fs.mkdirSync(path.join(graphWork, 'Deep', 'many', `d${String(index).padStart(4, '0')}`), { recursive: true });
+        }
         checkBuild('build-graph fixture, simulator', environment,
             { work: graphWork, fixture: graph, scheme: 'App', destination: simulator, graphDestination: 'simulator' });
         checkBuild('build-graph fixture, iOS device', environment,

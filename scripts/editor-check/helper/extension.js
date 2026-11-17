@@ -1,0 +1,238 @@
+'use strict';
+/**
+ * Helper extension for scripts/editor-check/run.js. Loaded beside VSXcode in the isolated VS Code window, it runs
+ * the steps the runner wrote to the file VSXCODE_EDITOR_CHECK names, records what each one saw and when, writes the
+ * results and quits the window. Without that variable it does nothing.
+ */
+const vscode = require('vscode');
+const fs = require('fs');
+const path = require('path');
+const { spawnSync } = require('child_process');
+
+const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+async function until(condition, timeoutMs, stepMs = 250) {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+        const value = await condition();
+        if (value) { return value; }
+        if (Date.now() >= deadline) { return undefined; }
+        await sleep(stepMs);
+    }
+}
+
+const textOf = (value) => (typeof value === 'string' ? value : value && value.value !== undefined ? value.value : JSON.stringify(value));
+
+function filesUnder(folder, relative = '', found = []) {
+    for (const entry of fs.readdirSync(path.join(folder, relative), { withFileTypes: true })) {
+        const place = relative ? `${relative}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) { filesUnder(folder, place, found); } else { found.push(place); }
+    }
+    return found.sort();
+}
+
+/**
+ * The SourceKit-LSP processes VSXcode started: children of this extension host whose XDG_DATA_HOME is a build
+ * server's folder. The Swift extension's own server, another child, has none.
+ */
+function vsxcodeServers() {
+    return spawnSync('ps', ['-axo', 'pid=,ppid=,comm='], { encoding: 'utf8' }).stdout.split('\n')
+        .map((line) => line.trim().split(/\s+/))
+        .filter((parts) => Number(parts[1]) === process.pid && /sourcekit-lsp$/.test(parts.slice(2).join(' ')))
+        .map((parts) => Number(parts[0]))
+        .filter((pid) => /XDG_DATA_HOME=\S*vsxcode-bsp-/.test(spawnSync('ps', ['-Eww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' }).stdout));
+}
+
+/**
+ * The documents the server last asked the client to peek at, read from the client library's message trace: the
+ * file VS Code keeps for the client's output channel in this window's log folder.
+ */
+function peekedDocuments(check) {
+    const files = [];
+    const walk = (folder) => {
+        for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+            const full = path.join(folder, entry.name);
+            if (entry.isDirectory()) { walk(full); } else if (entry.name === check.channel) { files.push(full); }
+        }
+    };
+    try { walk(check.logs); } catch { return undefined; }
+    files.sort();
+    const trace = files.length > 0 ? fs.readFileSync(files[files.length - 1], 'utf8') : '';
+    const at = trace.lastIndexOf("Received request 'workspace/peekDocuments");
+    if (at === -1) { return undefined; }
+    // The parameters follow the header line as JSON, up to the next line that starts an entry.
+    const body = trace.slice(trace.indexOf('\n', at) + 1).split(/\n(?=\d{4}-\d{2}-\d{2} )/)[0].replace(/^Params: /, '');
+    try {
+        return JSON.parse(body).locations.map((location) => (typeof location === 'string' ? location : location.uri));
+    } catch {
+        // Still being written.
+        return undefined;
+    }
+}
+
+/** The editor's URI for a document the server names, as VSXcode's client makes it: Node's URL keeps the query as it is. */
+function editorUri(serverUri, scheme) {
+    const url = new URL(serverUri);
+    return vscode.Uri.from({ scheme, authority: url.host, path: url.pathname, query: url.search.replace(/^\?/, ''), fragment: url.hash.replace(/^#/, '') });
+}
+
+async function runSteps(root, check, startedAt) {
+    const fileOf = (file) => (path.isAbsolute(file) ? file : path.join(root, file));
+    const uriOf = (file) => vscode.Uri.file(fileOf(file));
+    /** Where a text first occurs in a file, `offset` characters in. */
+    const positionOf = (step) => {
+        const lines = fs.readFileSync(fileOf(step.file), 'utf8').split('\n');
+        for (let line = 0; line < lines.length; line += 1) {
+            const character = lines[line].indexOf(step.find);
+            if (character !== -1) { return new vscode.Position(line, character + (step.offset || 0)); }
+        }
+        throw new Error(`"${step.find}" is not in ${step.file}`);
+    };
+    const hoversAt = async (step) => (await vscode.commands.executeCommand('vscode.executeHoverProvider', uriOf(step.file), positionOf(step))) || [];
+
+    const results = [];
+    for (const step of check.steps) {
+        const result = { do: step.do, name: step.name };
+        try {
+            switch (step.do) {
+                case 'process':
+                    result.pid = process.pid;
+                    result.inMemory = process.env.VSXCODE_IN_MEMORY || null;
+                    break;
+                case 'loaded':
+                    // The extension host's modules, extensions' included, are in one cache.
+                    result.loaded = step.modules.filter((module) => Object.keys(require.cache).some((file) => file.startsWith(module)));
+                    break;
+                case 'open': {
+                    const document = await vscode.workspace.openTextDocument(uriOf(step.file));
+                    await vscode.window.showTextDocument(document, { preview: false });
+                    result.language = document.languageId;
+                    break;
+                }
+                case 'diagnostics': {
+                    const read = () => vscode.languages.getDiagnostics(uriOf(step.file))
+                        .map((diagnostic) => ({ line: diagnostic.range.start.line, source: diagnostic.source, message: diagnostic.message.split('\n')[0] }));
+                    const matches = (found) => found.length === step.lines.length && found.every((entry) => step.lines.includes(entry.line));
+                    result.matched = Boolean(await until(() => matches(read()), step.timeoutMs || 60000));
+                    result.found = read();
+                    break;
+                }
+                case 'hover': {
+                    let hovers = await hoversAt(step);
+                    if (step.atLeast) {
+                        hovers = (await until(async () => {
+                            const found = await hoversAt(step);
+                            return found.length >= step.atLeast ? found : undefined;
+                        }, step.timeoutMs || 30000)) || await hoversAt(step);
+                    }
+                    result.count = hovers.length;
+                    result.text = hovers.map((hover) => hover.contents.map(textOf).join(' ')).join(' || ').replace(/\s+/g, ' ').slice(0, 200);
+                    break;
+                }
+                case 'definition': {
+                    const locations = (await vscode.commands.executeCommand('vscode.executeDefinitionProvider', uriOf(step.file), positionOf(step))) || [];
+                    result.count = locations.length;
+                    const uri = locations[0] && (locations[0].uri || locations[0].targetUri);
+                    if (uri) {
+                        const document = await vscode.workspace.openTextDocument(uri);
+                        await vscode.window.showTextDocument(document, { preview: false });
+                        result.scheme = uri.scheme;
+                        result.authority = uri.authority;
+                        result.language = document.languageId;
+                        result.characters = document.getText().length;
+                    }
+                    break;
+                }
+                case 'expandMacro': {
+                    const at = positionOf(step);
+                    // The action appears once the server has the file's arguments.
+                    const action = await until(async () => {
+                        const actions = (await vscode.commands.executeCommand('vscode.executeCodeActionProvider', uriOf(step.file), new vscode.Range(at, at))) || [];
+                        result.actions = actions.map((entry) => entry.title);
+                        return actions.find((entry) => /expand macro/i.test(entry.title) && entry.command);
+                    }, step.timeoutMs || 60000, 1000);
+                    if (!action) { break; }
+                    await vscode.commands.executeCommand(action.command.command, ...(action.command.arguments || []));
+                    // The peek view loads the documents it shows, where VS Code draws one: it draws none in a window
+                    // that isn't in front, behind a locked screen for one.
+                    const expansions = () => vscode.workspace.textDocuments
+                        .filter((document) => document.uri.scheme === check.scheme && /macro/.test(document.uri.authority) && document.getText().length > 0)
+                        .map((document) => ({ authority: document.uri.authority, characters: document.getText().length }));
+                    result.focused = vscode.window.state.focused;
+                    await until(() => expansions().length > 0, result.focused ? 15000 : 3000);
+                    result.shown = expansions();
+                    // Whatever is drawn: the first document the server named has to open with its text.
+                    result.named = (await until(() => peekedDocuments(check), 30000, 500)) || [];
+                    if (result.named.length > 0) {
+                        const document = await vscode.workspace.openTextDocument(editorUri(result.named[0], check.scheme));
+                        result.opened = { authority: document.uri.authority, language: document.languageId, characters: document.getText().length, starts: document.getText().slice(0, 40) };
+                    }
+                    break;
+                }
+                case 'crashServer': {
+                    result.before = vsxcodeServers();
+                    if (result.before.length === 1) {
+                        process.kill(result.before[0], 'SIGKILL');
+                        // The client library starts it again.
+                        result.after = (await until(() => {
+                            const now = vsxcodeServers();
+                            return now.length === 1 && now[0] !== result.before[0] ? now : undefined;
+                        }, step.timeoutMs || 30000)) || vsxcodeServers();
+                    }
+                    break;
+                }
+                case 'pickDevice': {
+                    // The picker resolves only once an item is accepted, so it is started and then driven.
+                    const picked = vscode.commands.executeCommand('vsxcode.sidebar.selectSimulator');
+                    await sleep(step.waitMs || 12000);
+                    await vscode.commands.executeCommand('quickInput.next');
+                    await vscode.commands.executeCommand('quickInput.accept');
+                    result.settled = await Promise.race([
+                        picked.then(() => 'resolved', (error) => `failed: ${error}`),
+                        sleep(30000).then(() => 'still pending')
+                    ]);
+                    break;
+                }
+                case 'append':
+                    fs.appendFileSync(fileOf(step.file), step.text);
+                    break;
+                case 'waitForFile':
+                    result.found = Boolean(await until(() => fs.existsSync(fileOf(step.file)), step.timeoutMs || 90000));
+                    break;
+                case 'wait':
+                    await sleep(step.ms);
+                    break;
+                case 'files':
+                    result.files = filesUnder(root);
+                    break;
+                default:
+                    result.error = `unknown step ${step.do}`;
+            }
+        } catch (error) {
+            result.error = String((error && error.stack) || error);
+        }
+        // Since this helper was activated, which is when the window's extensions start.
+        result.at = Date.now() - startedAt;
+        results.push(result);
+    }
+    return results;
+}
+
+function activate() {
+    const startedAt = Date.now();
+    const checkFile = process.env.VSXCODE_EDITOR_CHECK;
+    const root = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0].uri.fsPath;
+    if (!checkFile || !root) { return; }
+    const check = JSON.parse(fs.readFileSync(checkFile, 'utf8'));
+    runSteps(root, check, startedAt).then(
+        (results) => results,
+        (error) => [{ do: 'run', error: String((error && error.stack) || error) }]
+    ).then(async (results) => {
+        // Written whole, then renamed: the runner reads it as soon as it exists.
+        fs.writeFileSync(`${check.results}.part`, JSON.stringify(results, null, 2));
+        fs.renameSync(`${check.results}.part`, check.results);
+        await vscode.commands.executeCommand('workbench.action.quit');
+    });
+}
+
+module.exports = { activate, deactivate() {} };

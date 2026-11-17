@@ -45,17 +45,54 @@ function targetUri(name: string): string {
     return `vsxcode://target/${encodeURIComponent(name)}`;
 }
 
+/** A server's folder in the temp folder: the process that made it, then mkdtemp's six characters. */
+const FOLDER_PREFIX = 'vsxcode-bsp-';
+const FOLDER_NAME = /^vsxcode-bsp-(\d+)-[A-Za-z0-9]{6}$/;
+
+function isRunning(processId: number): boolean {
+    try {
+        process.kill(processId, 0);
+        return true;
+    } catch (error) {
+        // EPERM: it runs as someone else. Only "no such process" says it is gone.
+        return (error as NodeJS.ErrnoException).code === 'EPERM';
+    }
+}
+
+/** Removes folders of hosts that are gone; the id is in the name from creation, so a live window's is never taken. */
+function removeAbandonedFolders(log: (message: string) => void): void {
+    let names: string[];
+    try {
+        names = fs.readdirSync(os.tmpdir());
+    } catch {
+        return;
+    }
+    for (const name of names) {
+        const processId = Number(FOLDER_NAME.exec(name)?.[1]);
+        if (!Number.isInteger(processId) || processId === process.pid || isRunning(processId)) {
+            continue;
+        }
+        try {
+            fs.rmSync(path.join(os.tmpdir(), name), { recursive: true, force: true });
+            log(`removed ${name}, left by a host that is gone`);
+        } catch (error) {
+            log(`could not remove ${name}: ${(error as { message?: string }).message || String(error)}`);
+        }
+    }
+}
+
 /**
  * The Build Server Protocol endpoint SourceKit-LSP asks for each file's target and compiler arguments, answered from
  * a model its owner supplies. SourceKit-LSP finds it through `XDG_DATA_HOME`: a private folder under the system's temp
- * folder holds the connection file and a unix socket, which the connection file reaches with `nc`. A workspace
+ * folder (`vsxcode-bsp-<process id>-…`) holds the connection file and a unix socket, which the connection file reaches with `nc`. A workspace
  * storage path is too long for a socket (104 characters), the temp folder's isn't. Nothing is written elsewhere.
  * Every void reply is `{}`: with `null`, SourceKit-LSP skips its refresh after preparing.
  */
 export async function startBuildServer(model: BuildServerModel, options: BuildServerOptions): Promise<BuildServer> {
     const log = (message: string): void => options.logger?.(`[buildServer] ${message}`);
+    removeAbandonedFolders(log);
     // mkdtemp makes the folder for this user alone.
-    const dataHome = fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-bsp-'));
+    const dataHome = fs.mkdtempSync(path.join(os.tmpdir(), `${FOLDER_PREFIX}${process.pid}-`));
     const socketPath = path.join(dataHome, 'bsp.sock');
     const connections = new Set<{ connection: MessageConnection; socket: net.Socket }>();
     // A copy of its own: the owner may go on changing the object it passed.
@@ -197,17 +234,18 @@ export async function startBuildServer(model: BuildServerModel, options: BuildSe
                 return;
             }
             disposed = true;
+            // The folder first: a window that is closing gets little time, and an open connection outlives the socket's name.
+            try {
+                fs.rmSync(dataHome, { recursive: true, force: true });
+            } catch (error) {
+                log(`could not remove ${dataHome}: ${(error as { message?: string }).message || String(error)}`);
+            }
             for (const { connection, socket } of connections) {
                 connection.dispose();
                 socket.destroy();
             }
             connections.clear();
             await new Promise<void>((resolve) => server.close(() => resolve()));
-            try {
-                fs.rmSync(dataHome, { recursive: true, force: true });
-            } catch (error) {
-                log(`could not remove ${dataHome}: ${(error as { message?: string }).message || String(error)}`);
-            }
         }
     };
 }

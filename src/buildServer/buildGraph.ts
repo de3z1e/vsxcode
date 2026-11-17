@@ -405,7 +405,10 @@ const EXCLUDED_RECURSIVE_SUBDIRECTORIES = '*.nib *.lproj *.framework *.gch *.xco
     .split(' ')
     .map((pattern) => new RegExp('^' + pattern.split('*').map(escapeForRegExp).join('.*') + '$'));
 
-/** A folder and the folders under it as Xcode expands `<folder>/**`: level by level in name order, linked folders followed, the default exclusions left out. */
+/** How many folders Xcode takes from one recursive search path, the path's own folder included. */
+const RECURSIVE_SEARCH_PATH_LIMIT = 1024;
+
+/** A folder and those under it as Xcode expands `<folder>/**`: level by level in name order, links followed, exclusions left out. */
 function foldersUnder(folder: string): string[] {
     const found: string[] = [];
     const visited = new Set<string>();
@@ -413,6 +416,9 @@ function foldersUnder(folder: string): string[] {
     while (level.length > 0) {
         const next: string[] = [];
         for (const current of level) {
+            if (found.length >= RECURSIVE_SEARCH_PATH_LIMIT) {
+                return found;
+            }
             let real: string;
             try {
                 real = fs.realpathSync(current);
@@ -458,6 +464,7 @@ function headerSearchPaths(
     target: BuildSettings | null,
     project: BuildSettings | null,
     projectDir: string,
+    expansion: (folder: string) => readonly string[],
     logger: ((message: string) => void) | undefined
 ): string[] {
     const folders: string[] = [];
@@ -475,7 +482,7 @@ function headerSearchPaths(
                 continue;
             }
             if (text.endsWith('/**')) {
-                folders.push(...foldersUnder(path.resolve(projectDir, text.slice(0, -3))));
+                folders.push(...expansion(path.resolve(projectDir, text.slice(0, -3))));
             } else {
                 folders.push(path.resolve(projectDir, text));
             }
@@ -517,6 +524,16 @@ export function buildGraph(input: BuildGraphInput): BuildGraphTarget[] | Project
             listings.set(folder, files);
         }
         return files;
+    };
+    // Targets often share one recursive header search path: each folder is walked once per graph.
+    const expansions = new Map<string, string[]>();
+    const expansion = (folder: string): readonly string[] => {
+        let folders = expansions.get(folder);
+        if (!folders) {
+            folders = foldersUnder(folder);
+            expansions.set(folder, folders);
+        }
+        return folders;
     };
 
     return index.objectsOfIsa('PBXNativeTarget').map(({ id, object }) => {
@@ -601,7 +618,7 @@ export function buildGraph(input: BuildGraphInput): BuildGraphTarget[] | Project
         }
         // Xcode always searches the products' include folder ahead of the project's header search paths.
         compilerArguments.push('-Xcc', `-I${path.join(products, 'include')}`);
-        for (const folder of headerSearchPaths(scope, targetSettings, projectSettings, input.projectDir, input.logger)) {
+        for (const folder of headerSearchPaths(scope, targetSettings, projectSettings, input.projectDir, expansion, input.logger)) {
             compilerArguments.push('-Xcc', `-I${folder}`);
         }
         compilerArguments.push('-module-cache-path', input.moduleCachePath);

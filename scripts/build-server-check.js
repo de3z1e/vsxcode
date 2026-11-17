@@ -9,7 +9,8 @@
  * folder and driven over stdio as an editor that pulls diagnostics. It must find the server, show the simulator
  * branch's error, answer a hover across files, refresh when the model changes to the device graph (and not when it
  * doesn't change), refresh after preparing, keep its index outside the workspace and leave the workspace folder as
- * it was. After the session the server must remove its socket and folder.
+ * it was. After the session the server must remove its socket and folder. Its folder carries its process id, and at
+ * its start it must remove a folder whose process is gone while leaving the folders of live processes alone.
  *
  * Usage: npm run test:build-server          needs a full Xcode with Swift 6.4 or later
  */
@@ -18,7 +19,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn, execFileSync } = require('child_process');
+const { spawn, spawnSync, execFileSync } = require('child_process');
 const { pathToFileURL } = require('url');
 
 const REPO = path.resolve(__dirname, '..');
@@ -218,6 +219,20 @@ async function main() {
     const indexStore = path.join(storage, 'index-store');
     let languageServer;
     let server;
+    // Other hosts' leftovers: one whose host exited, one of a live process, one whose name carries no process id.
+    const exited = spawnSync('/usr/bin/true').pid;
+    const bystander = spawn('/bin/sleep', ['120'], { stdio: 'ignore' });
+    const leftovers = {
+        abandoned: path.join(os.tmpdir(), `vsxcode-bsp-${exited}-Check1`),
+        live: path.join(os.tmpdir(), `vsxcode-bsp-${process.pid}-Check2`),
+        unnamed: path.join(os.tmpdir(), 'vsxcode-bsp-Check3'),
+        // A live process that isn't this one: its folder is kept because the process runs, not because it is ours.
+        other: path.join(os.tmpdir(), `vsxcode-bsp-${bystander.pid}-Check4`)
+    };
+    for (const folder of Object.values(leftovers)) {
+        fs.mkdirSync(path.join(folder, 'bsp'), { recursive: true });
+        fs.writeFileSync(path.join(folder, 'bsp', 'vsxcode.json'), '{}\n');
+    }
     try {
         console.log('the server');
         server = await startBuildServer(simulatorModel, {
@@ -230,6 +245,11 @@ async function main() {
             },
             logger: (message) => log.push(message)
         });
+        report(!fs.existsSync(leftovers.abandoned), 'starting removes the folder a host that is gone left behind');
+        report(fs.existsSync(leftovers.live) && fs.existsSync(leftovers.other) && fs.existsSync(leftovers.unnamed),
+            'and leaves the folders of live processes, its own and another, and one that names no process');
+        report(new RegExp(`^vsxcode-bsp-${process.pid}-[A-Za-z0-9]{6}$`).test(path.basename(server.dataHome)),
+            'its own folder carries its process id from the start', path.basename(server.dataHome));
         const socket = path.join(server.dataHome, 'bsp.sock');
         const mode = (file) => (fs.statSync(file).mode & 0o777).toString(8);
         report(mode(server.dataHome) === '700', 'its folder is the user\'s alone', `mode ${mode(server.dataHome)}`);
@@ -316,6 +336,8 @@ async function main() {
     } finally {
         if (languageServer) { languageServer.child.kill('SIGKILL'); }
         if (server) { await server.dispose(); }
+        for (const folder of Object.values(leftovers)) { fs.rmSync(folder, { recursive: true, force: true }); }
+        bystander.kill();
     }
 
     if (failures > 0) {

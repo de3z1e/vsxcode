@@ -58,6 +58,7 @@ import { XcodeBuildTaskProvider, TASK_TYPE } from './providers/taskProvider';
 import { XcodeDebugConfigProvider } from './providers/debugConfigProvider';
 import { SidebarProvider, autoConfigureBuildTasks, promptXcodeFirstLaunch } from './providers/sidebarProvider';
 import { XCTestController } from './providers/testController';
+import type { LanguageSupport, LanguageToolchain } from './providers/languageClient';
 import { updateBuildSetting } from './writers/projectEdit';
 import { createSwiftFileWatcher, reconcileSwiftFiles } from './sync/swiftFileSync';
 import { canonicalPath, enqueueWrite } from './sync/pbxprojSync';
@@ -138,12 +139,26 @@ function restartSourceKitLSP(logger: (message: string) => void): void {
     });
 }
 
+/** `in-memory` (only with VSXCODE_IN_MEMORY=1): VSXcode's own server and client, and package mode's automatic writes off. */
+let languageMode: 'package' | 'in-memory' = 'package';
+/** The in-memory language support, running or still starting, to stop when the window closes; nothing once its start failed. */
+let languageSupport: Promise<LanguageSupport | undefined> | undefined;
+
+/** Loaded when the in-memory mode is asked for: a window in package mode loads neither the client nor the build server. */
+function languageClientModule(): typeof import('./providers/languageClient') {
+    return require('./providers/languageClient') as typeof import('./providers/languageClient');
+}
+
 /**
  * Point SourceKit-LSP at the destination's SDK so the editor type-checks the `#if targetEnvironment(simulator)`
  * side the build compiles; macOS (or no iOS platform) drops the arguments so SwiftPM uses the host SDK.
  * Not `serverArguments`: changing it prompts, and it is machine-scoped in newer Swift extensions.
  */
 async function configureSourceKitLSP(dest: DestinationType, platforms: DeploymentTarget[], logger: (message: string) => void): Promise<void> {
+    if (languageMode === 'in-memory') {
+        logger('[language] in-memory mode: the SourceKit-LSP settings are left alone');
+        return;
+    }
     let block: string[] | undefined;
     const iosPlatform = platforms.find((p) => p.platform === 'iOS');
     if (dest !== 'mac' && iosPlatform) {
@@ -1114,7 +1129,8 @@ export function activate(context: vscode.ExtensionContext): void {
         context.subscriptions.push(treeView, outputChannel);
         return;
     }
-    const projectRoot = workspaceFolders[0].uri.fsPath;
+    const workspaceFolder = workspaceFolders[0];
+    const projectRoot = workspaceFolder.uri.fsPath;
 
     /** The first `.xcodeproj` in the workspace root: the project that generation, file sync and build-task setup read. */
     function firstXcodeProject(): string | undefined {
@@ -1218,6 +1234,10 @@ export function activate(context: vscode.ExtensionContext): void {
 
     // Package.swift's resource list is derived from disk, so any project or bundle change needs a regen.
     const regeneratePackageSwift = (source: string): void => {
+        if (languageMode === 'in-memory') {
+            log(`[language] in-memory mode: ${source} Package.swift regeneration skipped`);
+            return;
+        }
         const wsFolders = vscode.workspace.workspaceFolders;
         if (!wsFolders || wsFolders.length === 0) { return; }
         generatePackageSwift(wsFolders[0].uri.fsPath, 'Debug', true, currentDestinationType(context.workspaceState), log, { onlyIf: () => workspaceManaged }).catch((error) => {
@@ -1407,10 +1427,55 @@ export function activate(context: vscode.ExtensionContext): void {
             const decision = await decideSwiftPMProject(projectFile, false);
             if (!decision || decision.outcome === 'keep' || decision.outcome === 'dismissed') { return; }
         }
+        // Decided before managing, whose file sync regenerates Package.swift, so nothing writes while the start is under way.
+        const toolchain = process.env.VSXCODE_IN_MEMORY === '1' ? await languageClientModule().inMemoryToolchain(log) : undefined;
+        if (toolchain) {
+            languageMode = 'in-memory';
+        }
+        const beginLanguageSupport = (selected: LanguageToolchain): Promise<LanguageSupport> => {
+            const start = startInMemoryLanguageSupport(selected);
+            // Kept from the first moment, so a window closed during the start stops what the start brings up.
+            languageSupport = start.catch(() => undefined);
+            return start;
+        };
+        // A stored selection lets the start run beside the setup; without one it waits for the setup's pick.
+        const early = toolchain && context.workspaceState.get<BuildTaskConfig>('buildTaskConfig') ? beginLanguageSupport(toolchain) : undefined;
         await manageWorkspace();
+        if (toolchain) {
+            try {
+                await (early ?? beginLanguageSupport(toolchain));
+                return;
+            } catch (error) {
+                // Back to the package: the generation below reads the project as it is now, which covers what the gates skipped.
+                languageMode = 'package';
+                log(`[language] in-memory mode could not start: ${(error as { message?: string }).message || String(error)}; using the generated package`);
+            }
+        }
         // A Generate command can switch the workspace to keep while build tasks are configured, so the run checks again.
         await generatePackageSwift(projectRoot, 'Debug', true, currentDestinationType(context.workspaceState), log, { onlyIf: () => workspaceManaged }).catch(() => {});
     })();
+
+    /** Starts VSXcode's own build server and SourceKit-LSP client for the stored selection; rejects when there is none or the start fails. */
+    async function startInMemoryLanguageSupport(toolchain: LanguageToolchain): Promise<LanguageSupport> {
+        const config = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
+        if (!config) {
+            throw new Error('no project, scheme and destination are selected');
+        }
+        const developerDir = (await toolchainAtActivation)?.developerDir;
+        if (!developerDir) {
+            throw new Error('no Xcode is selected');
+        }
+        return languageClientModule().startLanguageSupport({
+            workspaceFolder,
+            projectFilePath: definitionFileOf(path.join(projectRoot, config.projectFile)).path,
+            destination: getDestinationType(config),
+            schemeName: config.schemeName,
+            developerDir,
+            toolchain,
+            extensionVersion: (context.extension.packageJSON as { version: string }).version,
+            log
+        });
+    }
 
     // Seed the rename detector so the very next pbxproj edit can be
     // compared against the current value (otherwise the first watcher
@@ -2965,7 +3030,7 @@ export function activate(context: vscode.ExtensionContext): void {
     } // end setupFullExtension
 }
 
-export function deactivate(): void {
+export function deactivate(): Promise<void> | void {
     if (consoleExecution) {
         consoleExecution.terminate();
         consoleExecution = undefined;
@@ -2974,4 +3039,8 @@ export function deactivate(): void {
         buildExecution.terminate();
         buildExecution = undefined;
     }
+    // VS Code waits for this, within the time it gives a closing window. A start still under way is waited for.
+    const support = languageSupport;
+    languageSupport = undefined;
+    return support?.then((running) => running?.stop());
 }
