@@ -14,7 +14,14 @@ The extension activates on `workspaceContains:**/*.pbxproj`, `workspaceContains:
 
 > **Exception — SwiftPM-generated projects.** If the project was made by `swift package generate-xcodeproj` (object ids like `OBJ_12`), none of the automatic writes below start until the user answers VSXcode's prompt. If they chose **Keep it a SwiftPM package**, nothing below happens in that workspace (no Package.swift generation, settings or project-file sync), and `Package.swift` is the package's own manifest: edit it as normal. If they chose **Use VSXcode fully**, VSXcode first backed up the files it changes beside the originals (`Package.swift_backup`, `.vscode/settings.json_backup`, `.vscode/.swift-format_backup`, `project.pbxproj_backup` or `project.xcproj_backup`, with `-2`, `-3`… for later backups), and everything below applies. In such a workspace, a `Package.swift` without the "Managed by VSXcode" header is the package's own manifest.
 
+### Language support: two modes
+- **Which mode a workspace is in** is decided when its window opens. If the workspace root holds a `Package.swift` with the "Managed by VSXcode — changes will be overwritten" header, or the selected Xcode is 26 or earlier, the workspace is in **package mode**: the sections "Package.swift generation" and "SourceKit-LSP arguments" below apply. Otherwise (Xcode 27 or later, Swift 6.4) it is **served from memory**: VSXcode runs Xcode's SourceKit-LSP itself and tells it each file's target and compiler arguments from the project file. Code completion, diagnostics, hover and go-to-definition then work with **no `Package.swift`, no SourceKit-LSP settings and no `.build` folder** in the workspace, and without the Swift extension.
+- **Served from memory, don't create a `Package.swift`** for the Xcode project, and don't run the Generate Package.swift command to "fix" or "refresh" language support: that command writes the generated manifest and moves the workspace into package mode for good. A `Package.swift` of the user's own in the root (a real Swift package beside the project) is theirs: VSXcode leaves it alone, so you may edit it as part of the package's own work.
+- **Other targets and Swift packages** resolve from Xcode's build output, which VSXcode keeps current with background builds (the Build button's own build, never while a build, a run or a debug session of the user's is under way; for My Mac and a physical device only after one of the user's builds has signed the app). "No such module" in the editor right after a change in another target usually clears by itself once that build has ended; a build through `vsxcode.sidebar.build` settles it at once.
+- **To restart the language server**, run `vsxcode.restartLanguageServer`: it restarts VSXcode's own SourceKit-LSP, or in package mode the Swift extension's. If VSXcode's server could not start, VSXcode shows a warning with the reason; nothing is generated in its place.
+
 ### Package.swift generation
+- **Applies in package mode only** (see above).
 - **What**: A `Package.swift` file in the workspace root, generated from the project file (`<project>.xcodeproj/project.pbxproj` or `project.xcproj`). The generated file contains a "Managed by VSXcode — changes will be overwritten" header.
 - **Trigger**: First-time generation on activation, then re-generation whenever the project file changes (a `FileSystemWatcher` fires).
 - **Don't manually edit `Package.swift`.** Edits will be silently overwritten on the next project-file change. If you need to change something Package.swift exposes (platform deployment targets, swift settings, dependencies), modify the `.xcodeproj` source via Xcode or by editing the project file directly (see [Editing the project file](#editing-the-project-file)) — the extension will regenerate Package.swift to match.
@@ -28,18 +35,19 @@ The extension activates on `workspaceContains:**/*.pbxproj`, `workspaceContains:
 - **Exception**: targets using Xcode 16+ file system synchronized groups (`PBXFileSystemSynchronizedRootGroup`, a `folder` element in `project.xcproj`) need no project-file entry at all — Xcode auto-discovers files in the directory. The extension correctly skips project-file sync for these targets.
 
 ### Core Data codegen for IntelliSense
-- **What**: For models using class/category codegen, the extension runs Xcode's own generator (`momc`) into `~/Library/Developer/VSCode/DerivedSources/<workspaceKey>/<Target>/` and wires the files into `Package.swift`, so generated `NSManagedObject` subclasses resolve in SourceKit-LSP. Regenerates on activation, project-file changes, model edits, and Clean DerivedData.
+- **What**: For models using class/category codegen, the extension runs Xcode's own generator (`momc`) into `~/Library/Developer/VSCode/DerivedSources/<workspaceKey>/<Target>/` and hands the files to SourceKit-LSP as sources of the target (in package mode, by wiring them into `Package.swift`), so generated `NSManagedObject` subclasses resolve in the editor. Regenerates on activation, project-file changes, model edits, and Clean DerivedData.
 - **Don't "fix" `Cannot find 'SomeEntity' in scope` on codegen types** by generating subclass files into the target, checking generated classes into the repo, or flipping the model's codegen to Manual/None — the model file, the repository, and the project file are deliberately untouched by this feature, and duplicating the classes breaks the Xcode build.
 - If those errors appear anyway, trigger a regen — run **Clean DerivedData** (wipes and regenerates the codegen), save the project file, or reload the window — and check the output channel's `[codegen]` lines for momc failures.
 
 ### SourceKit-LSP arguments
+- **Applies in package mode only.** Served from memory, the selected device's SDK and triple reach SourceKit-LSP directly, a device switch needs no restart, and no settings are written.
 - **What**: While the Swift extension is installed and enabled, the extension keeps a block of SourceKit-LSP arguments for the selected device at the front of the workspace's `swift.buildArguments` (`.vscode/settings.json`), whose `-Xswiftc` pairs the Swift extension passes to SourceKit-LSP: SDK path, target triple, framework search paths and XCTest overlay paths from the iOS simulator SDK for a simulator, or from the iOS device SDK for a physical device. For My Mac it removes the block. Other entries in `swift.buildArguments` are kept. When the block changes, the extension restarts SourceKit-LSP itself.
 - If the Swift extension is not installed or is disabled, the block is not written and the generated package has no language server in the editor: the extension says so once per window, and build errors still reach the Problems view from the build tasks.
 - Only the side of `#if targetEnvironment(simulator)` that matches the selected device is type-checked. To check the other side, select a device of that kind in the sidebar.
 - **Don't manually edit the extension's block** (the `-Xswiftc` pairs from `-sdk` to `-enable-testing`). It is rewritten on the next Package.swift regeneration or device selection; entries of your own are kept, after it.
 - The Swift extension also passes `swift.buildArguments` to its own `swift build` and `swift test` tasks for the generated package, so those build for the selected iOS destination. A `swift build` run in a terminal doesn't read VS Code settings and is unaffected.
 - Earlier versions wrote `swift.sourcekit-lsp.serverArguments`; the extension moves its block out. A leftover value that VS Code flags as user-settings-only is ignored and can be deleted.
-- If you switch Xcode versions (`sudo xcode-select -s ...`), trigger a regeneration via the `Swift: Generate Package.swift from Xcode Project` command so the SDK paths refresh.
+- If you switch Xcode versions (`sudo xcode-select -s ...`): in package mode, trigger a regeneration via the `Swift: Generate Package.swift from Xcode Project` command so the SDK paths refresh. Served from memory, reload the window instead (the toolchain is read when the window opens); don't run the Generate command there.
 
 ### swift-format integration
 - **What**: VSXcode bundles its own `DocumentFormattingEditProvider` for swift-format (binary auto-detection from PATH/Homebrew, workspace/project config file discovery, format-on-save support, lint mode).
@@ -95,8 +103,9 @@ User-facing commands (palette and programmatic):
 
 | Command ID | Purpose |
 |---|---|
-| `vsxcode.createFromXcodeproj` | Generate Package.swift (Debug config) |
-| `vsxcode.createFromXcodeprojWithOptions` | Generate Package.swift with QuickPick config selection |
+| `vsxcode.createFromXcodeproj` | Generate Package.swift (Debug config). In a workspace served from memory this also moves it into package mode for good: run it only when the user asks for the generated package |
+| `vsxcode.createFromXcodeprojWithOptions` | Generate Package.swift with QuickPick config selection; the same holds |
+| `vsxcode.restartLanguageServer` | Restart the language server that serves the workspace (VSXcode's own SourceKit-LSP, or in package mode the Swift extension's) |
 | `vsxcode.generateBuildTasks` | Interactive build-task configuration wizard |
 | `vsxcode.sidebar.changeProject` | Select a different `.xcodeproj` |
 | `vsxcode.sidebar.changeTarget` | Select a different target within current project |
@@ -188,7 +197,8 @@ Before doing one of these manually, check the table:
 | Check an edit to `project.xcproj` | `xcrun xcprojformatter --update <project>.xcodeproj`, then `xcodebuild -list -project <project>.xcodeproj` (see [Editing the project file](#editing-the-project-file)) |
 | Format Swift code | Save the file (format-on-save) or invoke "Format Document" |
 | Configure swift-format rules | Open the **Code Format** sidebar panel |
-| Refresh SourceKit-LSP after Xcode version switch | Run command `vsxcode.createFromXcodeproj` to regenerate Package.swift and the SourceKit-LSP arguments |
+| Refresh SourceKit-LSP after Xcode version switch | Served from memory: reload the window. Package mode: run command `vsxcode.createFromXcodeproj` to regenerate Package.swift and the SourceKit-LSP arguments |
+| Language server misbehaves (stale or missing diagnostics) | Run command `vsxcode.restartLanguageServer` |
 | Clean the build cache (stale build state, disk space) | Run command `vsxcode.sidebar.cleanDerivedData` — do not `rm -rf` DerivedData by hand |
 
 ---
@@ -197,7 +207,7 @@ Before doing one of these manually, check the table:
 
 - It does not run `xcrun simctl boot` for arbitrary simulators outside the build flow — if you need a simulator booted independently, use the shell.
 - It does not modify Swift code itself (other than via swift-format). Refactors, fixes, feature work — that's still your job.
-- It does not manage Swift Package Manager dependencies (`Package.resolved` is written by SwiftPM during background index builds; remote/local SPM deps come from the `.xcodeproj`).
+- It does not manage Swift Package Manager dependencies (remote/local SPM deps come from the `.xcodeproj`; in package mode `Package.resolved` is written by SwiftPM during background index builds).
 - It does not manage signing certificates, provisioning profiles, or App Store Connect interactions.
 - It does not run `git` operations.
 
@@ -207,8 +217,8 @@ Before doing one of these manually, check the table:
 
 | Path | Purpose |
 |---|---|
-| `Package.swift` | Generated. Read-only from your perspective. |
-| `.vscode/settings.json` | Holds the extension's SourceKit-LSP block at the front of `swift.buildArguments`. Leave that block alone; other entries are yours. |
+| `Package.swift` | In package mode: generated, with the "Managed by VSXcode" header, and read-only from your perspective. Served from memory there is none for the Xcode project (one without that header is a package of the user's own). |
+| `.vscode/settings.json` | In package mode it holds the extension's SourceKit-LSP block at the front of `swift.buildArguments`. Leave that block alone; other entries are yours. Served from memory VSXcode writes nothing there by itself. |
 | `.vscode/.swift-format` | swift-format rule config (JSON). Edit via Code Format sidebar; raw edits also fine. |
 | `.vscode/tasks.json` | Optional. Add `xcode-build` task entries here if you want explicit task definitions. |
 | `<project>.xcodeproj/project.pbxproj` or `project.xcproj` | Source of truth for project structure: one or the other, never both. The extension reads it and (for Swift file and Core Data model create/delete on non-synchronized targets, and the sidebar's settings) writes to it. |

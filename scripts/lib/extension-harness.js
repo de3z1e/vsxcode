@@ -6,8 +6,9 @@
  * It runs the compiled extension's activate() against a stubbed `vscode` in a child process, one per activation, so
  * module state never carries over; workspace state persists between them in a JSON file. A step activates, runs a
  * registered command, or delivers watcher events; the child records dialogs, QuickPicks, setting and state updates,
- * watchers and their disposal, log lines and every file in the workspace, and prints one result per step. Asked for
- * `languageClient`, it also replaces vscode-languageclient with ./language-client-stand-in.js. With that, a step can
+ * watchers and their disposal, log lines and every file in the workspace, and prints one result per step. It always
+ * replaces vscode-languageclient with ./language-client-stand-in.js, so no run starts a real SourceKit-LSP;
+ * `languageClient` gives the stand-in its options. A step can
  * also start or end a debug session (`debug`), write or remove a file anywhere (`file`; with `exists` it records
  * whether each named path is there, with `untilNewer` it waits until one of the named files is newer than another),
  * count the processes whose command line holds a text (`processes`) and run the extension's `deactivate`; `untilLog`
@@ -18,8 +19,10 @@
  * Extensions other than VSXcode: `missingExtensions` names the ones `vscode.extensions.getExtension` finds nothing
  * for (every other id is there), and an `extensions` step makes some of them appear and tells the listeners of
  * `vscode.extensions.onDidChange`, or tells them with nothing changed. A notice with buttons
- * (`showInformationMessage`) is answered from the step's `notices`, as modal dialogs are from its `answers`; the
- * commands that show or install an extension are recorded, and so is `swift.restartLSPServer`. `globalStatePath`
+ * (`showInformationMessage`) is answered from the step's `notices`, as modal dialogs are from its `answers`; a warning
+ * with buttons that is not modal only by an entry of `notices` whose `when` names it. The
+ * commands that show or install an extension are recorded, and so is `swift.restartLSPServer`; of VSXcode's own
+ * commands, the two that a button of its warning runs (Restart Language Server, Generate Package.swift) are run. `globalStatePath`
  * names a file the global state is kept in between activations; without it every activation starts with an empty one,
  * as before.
  *
@@ -35,9 +38,13 @@
  * What the extension runs through the shell (`/bin/zsh -c`, as its background builds are run) is recorded with its
  * command line, as `shell` events.
  *
+ * `onState: { key, fire }` on a step delivers the watcher event `fire` at the moment the extension stores that key of
+ * the workspace state during the step, once: an event that arrives between a stored value and what follows it.
+ *
  * Settings: `getConfiguration(…).get` gives the value the fixture's `.vscode/settings.json` holds, else the fallback;
- * an `update` is recorded with its value, or as a removal, and never written; `failingSettings` names the settings
- * whose update is refused in VS Code's words.
+ * an `update` is recorded with its value, or as a removal, and with whether the workspace root held a `Package.swift`
+ * at that moment (`manifest`), and is never written; `failingSettings` names the settings whose update is refused in
+ * VS Code's words.
  */
 
 const fs = require('fs');
@@ -131,12 +138,19 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
     });
 
     const state = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, 'utf8')) : {};
+    // The running step's `onState`, until it has fired.
+    let onState;
     const workspaceState = {
         get: (key, fallback) => (key in state ? state[key] : fallback),
         update: async (key, value) => {
             if (value === undefined) { delete state[key]; } else { state[key] = value; }
             fs.writeFileSync(statePath, JSON.stringify(state));
             record('state', { key });
+            if (onState && onState.key === key) {
+                const { fire: event } = onState;
+                onState = undefined;
+                fire(event);
+            }
         },
         keys: () => Object.keys(state)
     };
@@ -235,7 +249,8 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                     if (failing.has(setting)) {
                         throw new Error('Unable to write into workspace settings. Please open the workspace settings to correct errors/warnings in the file and try again.');
                     }
-                    record('setting', { key: setting, ...(value === undefined ? { removed: true } : { value }) });
+                    // With whether the root held a Package.swift then: some settings have to be there before it appears.
+                    record('setting', { key: setting, ...(value === undefined ? { removed: true } : { value }), manifest: fs.existsSync(path.join(root, 'Package.swift')) });
                 }
             }),
             createFileSystemWatcher: (glob) => {
@@ -258,8 +273,14 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
             showWarningMessage: async (message, ...rest) => {
                 const options = rest[0] && typeof rest[0] === 'object' && !Array.isArray(rest[0]) ? rest[0] : undefined;
                 if (!options || !options.modal) {
-                    record('notice', { message: String(message) });
-                    return undefined;
+                    // A warning with buttons is answered only by an entry of `notices` that names it (`when`), so the
+                    // answers meant for other notices stay theirs; with none it closes without a choice.
+                    const buttons = rest.filter((item) => typeof item === 'string');
+                    const index = buttons.length === 0 ? -1 : notices.findIndex((entry) => entry !== null && typeof entry === 'object'
+                        && !entry.pending && entry.when !== undefined && String(message).includes(entry.when));
+                    const chosen = index >= 0 ? notices.splice(index, 1)[0].answer : undefined;
+                    record('notice', { message: String(message), ...(buttons.length > 0 ? { items: buttons, answer: chosen === undefined ? null : chosen } : {}) });
+                    return chosen === null ? undefined : chosen;
                 }
                 // An answer is a button label, null to dismiss, or { answer, during, when }: `during` delivers an event while
                 // the dialog is open, and `when` gives the answer only to a dialog whose message holds that text.
@@ -348,6 +369,11 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                 // What shows or installs another extension is recorded, and a restart of the Swift extension's
                 // language server; every other command is taken and dropped.
                 if (/^(extension\.open$|workbench\.extensions\.|swift\.restartLSPServer$)/.test(String(id))) { record('command', { id: String(id), args }); }
+                // The two commands of VSXcode's own that a button of its warning runs are run, and recorded.
+                if (/^vsxcode\.(restartLanguageServer|createFromXcodeproj)$/.test(String(id)) && commands.has(String(id))) {
+                    record('command', { id: String(id), args });
+                    return commands.get(String(id))(...args);
+                }
                 return undefined;
             }
         },
@@ -451,6 +477,7 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
         for (const step of steps) {
             const firstEvent = events.length;
             stepStart = hashFiles(root);
+            onState = step.onState;
             answers = [...(step.answers || [])];
             inputs = [...(step.inputs || [])];
             notices = [...(step.notices || [])];
@@ -561,12 +588,12 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
 
 /**
  * Runs the steps in a child process on the workspace (`{ root, statePath }`) and returns one result per step.
- * `options.environment` is added to the child's environment; `options.languageClient` asks for the stand-in client;
+ * `options.environment` is added to the child's environment; `options.languageClient` holds the stand-in client's options;
  * `options.missingExtensions` and `options.globalStatePath` are described at the top of this file.
  */
 function runSteps(workspace, steps, options = {}) {
     const child = spawnSync(process.execPath, [__filename, '--child', JSON.stringify({
-        ...workspace, steps, languageClient: options.languageClient, missingExtensions: options.missingExtensions, globalStatePath: options.globalStatePath,
+        ...workspace, steps, languageClient: options.languageClient || {}, missingExtensions: options.missingExtensions, globalStatePath: options.globalStatePath,
         swiftExtension: options.swiftExtension, failingSettings: options.failingSettings
     })], {
         encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: options.timeoutMs || 240000, env: { ...process.env, ...options.environment }

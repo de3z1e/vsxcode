@@ -56,9 +56,9 @@ export function swiftExtensionWatchWanted(state: vscode.Memento): boolean {
 /**
  * Once the Swift extension holds a folder its client answers every Swift file too: says so once per window and offers
  * the choices. Returns at once and nothing awaits what it starts, since that extension's activation may never settle.
- * `inMemory` says whether the mode is still the in-memory one, which the notice's first choice is for.
+ * `ownServerRuns` says whether VSXcode's own language server answers, which the notice's first choice is for.
  */
-export function watchSwiftExtension(state: vscode.Memento, log: (message: string) => void, inMemory: () => boolean): vscode.Disposable {
+export function watchSwiftExtension(state: vscode.Memento, log: (message: string) => void, ownServerRuns: () => boolean): vscode.Disposable {
     let disposed = false;
     let subscription: vscode.Disposable | undefined;
 
@@ -69,7 +69,7 @@ export function watchSwiftExtension(state: vscode.Memento, log: (message: string
             if (disposed || spokenInThisWindow || String(event?.operation) !== 'add' || !event.folder || serverIsOff()) { return; }
             spokenInThisWindow = true;
             log('[swift-extension] the Swift extension holds a folder here and its language server is on: Swift files get every answer twice');
-            void offerChoices(state, log, inMemory, event.folder.isRootFolder === true);
+            void offerChoices(state, log, ownServerRuns, event.folder.isRootFolder === true);
         } catch (error) {
             log(`[swift-extension] a folder event could not be read: ${reasonOf(error)}`);
         }
@@ -100,14 +100,14 @@ export function watchSwiftExtension(state: vscode.Memento, log: (message: string
     };
 }
 
-/** `inMemory` is asked when the answer comes: the notice can stay open after the mode has gone back to the generated package. */
-async function offerChoices(state: vscode.Memento, log: (message: string) => void, inMemory: () => boolean, rootPackage: boolean): Promise<void> {
+/** `ownServerRuns` is asked when the answer comes: VSXcode's server can have stopped while the notice was open. */
+async function offerChoices(state: vscode.Memento, log: (message: string) => void, ownServerRuns: () => boolean, rootPackage: boolean): Promise<void> {
     try {
         const choice = await vscode.window.showInformationMessage(rootPackage ? NOTICE + NOTICE_FOR_ROOT_PACKAGE : NOTICE, TURN_OFF, SHOW_EXTENSION, KEEP_BOTH);
         if (choice === TURN_OFF) {
-            if (!inMemory()) {
-                // The mode went back to the generated package meanwhile, whose language server is the one this turns off.
-                log("[swift-extension] the in-memory mode has ended since the notice was shown: the Swift extension's language server is left on");
+            if (!ownServerRuns()) {
+                // Nothing of VSXcode's answers any more: the Swift extension's language server is then the only one.
+                log("[swift-extension] VSXcode's own language server no longer runs: the Swift extension's is left on");
                 return;
             }
             try {

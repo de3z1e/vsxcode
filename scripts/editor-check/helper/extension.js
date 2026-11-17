@@ -171,7 +171,6 @@ async function runSteps(root, check, startedAt) {
                 }
                 case 'process':
                     result.pid = process.pid;
-                    result.inMemory = process.env.VSXCODE_IN_MEMORY || null;
                     result.swiftExtension = vscode.extensions.getExtension('swiftlang.swift-vscode') !== undefined;
                     break;
                 case 'problems': {

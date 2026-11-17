@@ -8,6 +8,9 @@ import type {
 } from '../types/interfaces';
 import { PLATFORM_DECLARATIONS, INDENT } from '../types/constants';
 
+/** The line a generated manifest carries; by it VSXcode takes a manifest in the workspace root for its own. */
+export const MANAGED_MANIFEST_MARKER = '// Managed by VSXcode — changes will be overwritten';
+
 function indent(level: number): string {
     return INDENT.repeat(level);
 }
@@ -218,7 +221,7 @@ export function buildPackageSwift({
     defaultLocalization: "${defaultLocalization}",` : '';
     return `// swift-tools-version: ${swiftVersion}
 // The swift-tools-version declares the minimum version of Swift required to build this package.
-// Managed by VSXcode — changes will be overwritten
+${MANAGED_MANIFEST_MARKER}
 
 import PackageDescription
 ${preamble ? `\n${preamble}\n` : ''}

@@ -94,6 +94,10 @@
                 "title": "Swift: Configure Build Tasks"
             },
             {
+                "command": "vsxcode.restartLanguageServer",
+                "title": "VSXcode: Restart Language Server"
+            },
+            {
                 "command": "vsxcode.sidebar.changeProject",
                 "title": "Change Project"
             },

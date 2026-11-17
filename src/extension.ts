@@ -61,7 +61,9 @@ import { SWIFT_EXTENSION_ID, restoreSwiftExtensionServer, swiftExtensionWatchWan
 import { XcodeDebugConfigProvider } from './providers/debugConfigProvider';
 import { SidebarProvider, autoConfigureBuildTasks, promptXcodeFirstLaunch } from './providers/sidebarProvider';
 import { XCTestController } from './providers/testController';
-import type { LanguageSelection, LanguageSupport, LanguageToolchain } from './providers/languageClient';
+import type { LanguageSelection, LanguageSupport } from './providers/languageClient';
+import { decideLanguageMode, probeLanguageToolchain, rootManifest } from './utils/languageMode';
+import type { LanguageMode, LanguageModeDecision, LanguageToolchain } from './utils/languageMode';
 import { updateBuildSetting } from './writers/projectEdit';
 import { createSwiftFileWatcher, reconcileSwiftFiles } from './sync/swiftFileSync';
 import { canonicalPath, enqueueWrite } from './sync/pbxprojSync';
@@ -149,10 +151,12 @@ function restartSourceKitLSP(logger: (message: string) => void): void {
     });
 }
 
-/** `in-memory` (only with VSXCODE_IN_MEMORY=1): VSXcode's own server and client, and package mode's automatic writes off. */
-let languageMode: 'package' | 'in-memory' = 'package';
-/** The in-memory language support, running or still starting, to stop when the window closes; nothing once its start failed. */
+/** `in-memory`: VSXcode's own server and client serve the workspace and package mode's automatic writes are off; entered only at activation. */
+let languageMode: LanguageMode = 'package';
+/** The in-memory support, running or starting, stopped on close; yields nothing after a failed start, undefined while none was begun. */
 let languageSupport: Promise<LanguageSupport | undefined> | undefined;
+/** Begins the start when none was begun and a selection is stored; a no-op until activation, finding nothing selected, arms it. */
+let beginLanguageSupportLater: () => void = () => undefined;
 /** What the user has under way in the scheme's build folder; the in-memory language support listens to it. */
 const userActivity = new UserActivity();
 /** Whether a device's development services are usable, asked once per device at a time, for the background builds. */
@@ -165,11 +169,18 @@ function languageClientModule(): typeof import('./providers/languageClient') {
 
 /**
  * In in-memory mode, has the build graph computed again and handed to the build server. The request goes to the
- * support the latest start yields, so one made while a start is under way runs as soon as that start resolves.
+ * support the latest start yields, so one made while a start is under way runs as soon as that start resolves; after
+ * a start that failed it does nothing, and only the restart command or Clean DerivedData starts again.
  */
 function refreshLanguageSupport(reason: string): void {
-    if (languageMode === 'in-memory') {
-        void languageSupport?.then((running) => running?.refresh(reason));
+    if (languageMode !== 'in-memory') {
+        return;
+    }
+    if (languageSupport) {
+        void languageSupport.then((running) => running?.refresh(reason));
+    } else {
+        // What stores a selection asks for a refresh right after: where none was there at activation, the start begins here.
+        beginLanguageSupportLater();
     }
 }
 
@@ -338,6 +349,8 @@ interface GenerationOptions {
     swiftPMChoice?: (projectFile: string) => Promise<SwiftPMProjectDecision>;
     /** Checked when the run starts, after any run queued ahead of it; false skips the run. */
     onlyIf?: () => boolean;
+    /** Called once VSXcode's manifest is to be in the root (approved, or already up to date); true when the window left in-memory mode for it. */
+    packageModeFrom?: () => Promise<boolean>;
 }
 
 function generatePackageSwift(rootPath: string, configurationName: string = 'Debug', silent: boolean = false, destinationType: DestinationType = 'simulator', logger: (message: string) => void = () => {}, options: GenerationOptions = {}): Promise<void> {
@@ -637,6 +650,9 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
     if (fs.existsSync(packagePath)) {
         const existingContents = await fsp.readFile(packagePath, 'utf8');
         if (existingContents === packageContents) {
+            if (options.packageModeFrom && (await options.packageModeFrom())) {
+                await configureSourceKitLSP(destinationType, platforms, logger);
+            }
             // Prune here too — a model deleted while the window was closed lands on this path.
             await pruneStaleOutputs();
             if (!silent) {
@@ -673,6 +689,11 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
         }
     }
 
+    if (options.packageModeFrom && (await options.packageModeFrom())) {
+        // Before the manifest, not after: the Swift extension starts its server when the manifest appears, and settings
+        // written after that restart a server that is still starting, which fails.
+        await configureSourceKitLSP(destinationType, platforms, logger);
+    }
     await fsp.writeFile(packagePath, packageContents, 'utf8');
     await pruneStaleOutputs();
     if (!silent) {
@@ -1292,11 +1313,14 @@ export function activate(context: vscode.ExtensionContext): void {
     // In-memory mode: the watch for the Swift extension's second language server, begun once VSXcode's client runs, never awaited.
     let swiftExtensionWatch: vscode.Disposable | undefined;
     let swiftExtensionWatched = false;
+    /** Whether VSXcode's own client runs: from a start that succeeded until a start fails or the mode ends. */
+    let ownClientRuns = false;
     const watchSwiftExtensionServer = (): void => {
         swiftExtensionWatch?.dispose();
         swiftExtensionWatched = true;
+        // The notice's first choice turns the Swift extension's server off: only while VSXcode's own answers.
         swiftExtensionWatch = swiftExtensionWatchWanted(context.workspaceState)
-            ? watchSwiftExtension(context.workspaceState, log, () => languageMode === 'in-memory')
+            ? watchSwiftExtension(context.workspaceState, log, () => ownClientRuns)
             : undefined;
     };
     const endSwiftExtensionWatch = (): void => {
@@ -1422,7 +1446,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
     // ── SwiftPM-generated projects ────────────────────────────
 
-    const askAboutSwiftPMProject = async ({ projectFile, entries }: SwiftPMProjectPrompt): Promise<SwiftPMProjectChoice | undefined> => {
+    const askAboutSwiftPMProject = async ({ projectFile, mode, entries }: SwiftPMProjectPrompt): Promise<SwiftPMProjectChoice | undefined> => {
         const fully = 'Use VSXcode fully';
         const keep = 'Keep it a SwiftPM package';
         const listing = entries.length > 0
@@ -1433,7 +1457,9 @@ export function activate(context: vscode.ExtensionContext): void {
             {
                 modal: true,
                 detail: [
-                    `${fully}: first copies each of these files to a backup beside it, then turns on everything — a generated Package.swift, SourceKit-LSP settings, build tasks and file sync.`,
+                    mode === 'package'
+                        ? `${fully}: first copies each of these files to a backup beside it, then turns on everything — a generated Package.swift, SourceKit-LSP settings, build tasks and file sync.`
+                        : `${fully}: first copies each of these files to a backup beside it, then turns on everything — VSXcode's own language support, build tasks and file sync. VSXcode generates no Package.swift and writes no SourceKit-LSP settings here, so Package.swift stays the package's own.`,
                     '',
                     ...listing,
                     '',
@@ -1460,9 +1486,9 @@ export function activate(context: vscode.ExtensionContext): void {
     });
 
     /** Asks about a SwiftPM-generated project; undefined when backing up failed, which leaves the workspace unchanged. */
-    const decideSwiftPMProject = async (projectFile: string, askEvenIfChosen: boolean): Promise<SwiftPMProjectDecision | undefined> => {
+    const decideSwiftPMProject = async (projectFile: string, askEvenIfChosen: boolean, mode: () => Promise<LanguageMode>): Promise<SwiftPMProjectDecision | undefined> => {
         try {
-            const decision = await swiftPMProjects.decide(projectFile, askEvenIfChosen);
+            const decision = await swiftPMProjects.decide(projectFile, askEvenIfChosen, mode);
             if (decision.backups.length > 0) {
                 const names = decision.backups.map((backup) => path.relative(projectRoot, backup)).join(', ');
                 vscode.window.showInformationMessage(`VSXcode backed up ${names} before managing ${projectFile}.`);
@@ -1490,26 +1516,45 @@ export function activate(context: vscode.ExtensionContext): void {
     const leaveWorkspaceUnmanaged = (): void => {
         workspaceManaged = false;
         stopProjectFileSync();
+        // A workspace left to itself has no language server of VSXcode's either; the mode ends in this step, its stop follows.
+        void leaveInMemoryMode('the workspace is kept as a SwiftPM package');
     };
 
-    /** The toolchain the in-memory mode was decided for, kept for a restart. */
+    /** The toolchain the in-memory mode was decided for, kept for every later start. */
     let languageToolchain: LanguageToolchain | undefined;
     /** The in-memory mode's watcher of every path in the workspace. */
     let diskWatcher: vscode.Disposable | undefined;
+    /** Activation has finished its setup and found nothing selected: from here a refresh request may begin the start. */
+    let laterStartArmed = false;
 
     // Once the workspace is managed, auto-configure, then generate Package.swift for the resolved
     // destination — sequenced so SourceKit-LSP matches the auto-picked device
     // (e.g. cleared to the host SDK for a macOS-only project). Non-blocking.
     void (async () => {
+        // Asked lazily: a workspace kept as a SwiftPM package is settled without it, so no probe runs there.
+        let decided: Promise<LanguageModeDecision> | undefined;
+        const decideMode = (): Promise<LanguageModeDecision> => {
+            decided ??= (async () => {
+                if (rootManifest(projectRoot) === 'managed') {
+                    return decideLanguageMode('managed', undefined);
+                }
+                const probe = await probeLanguageToolchain();
+                // Read again after the probe: a Generate command may have written the manifest meanwhile.
+                return decideLanguageMode(rootManifest(projectRoot), probe);
+            })();
+            return decided;
+        };
         // With no project at the root (one created deeper in the tree started this setup), there is nothing to ask about.
         const projectFile = firstXcodeProject();
         if (projectFile) {
-            const decision = await decideSwiftPMProject(projectFile, false);
+            const decision = await decideSwiftPMProject(projectFile, false, async () => (await decideMode()).mode);
             if (!decision || decision.outcome === 'keep' || decision.outcome === 'dismissed') { return; }
         }
-        // Decided before managing, whose file sync regenerates Package.swift, so nothing writes while the start is under way.
-        languageToolchain = process.env.VSXCODE_IN_MEMORY === '1' ? await languageClientModule().inMemoryToolchain(log) : undefined;
-        if (languageToolchain) {
+        // Before managing, whose file sync would otherwise regenerate Package.swift while the start is under way.
+        const { mode, why, toolchain } = await decideMode();
+        log(`[language] ${why}`);
+        if (mode === 'in-memory' && toolchain) {
+            languageToolchain = toolchain;
             languageMode = 'in-memory';
             // A synchronized folder gains and loses files without a project-file change, and any change makes the build
             // output older than the workspace: every path goes to the support, which knows what counts.
@@ -1522,18 +1567,20 @@ export function activate(context: vscode.ExtensionContext): void {
             );
             context.subscriptions.push(diskWatcher);
         }
+        const selected = (): boolean => context.workspaceState.get<BuildTaskConfig>('buildTaskConfig') !== undefined;
         // A stored selection lets the start run beside the setup; without one it waits for the setup's pick.
-        const early = languageToolchain && context.workspaceState.get<BuildTaskConfig>('buildTaskConfig') ? beginLanguageSupport(languageToolchain) : undefined;
+        const early = languageToolchain && selected() ? beginLanguageSupport(languageToolchain) : undefined;
         await manageWorkspace();
         if (languageToolchain) {
-            try {
-                await (early ?? beginLanguageSupport(languageToolchain));
-            } catch (error) {
-                await fallBackToPackage(error, 'could not start');
+            // A Generate command run meanwhile has ended the mode, and with it whatever had begun.
+            if (languageMode !== 'in-memory') { return; }
+            const start = early ?? (selected() ? beginLanguageSupport(languageToolchain) : undefined);
+            if (!start) {
+                log("[language] nothing is selected yet (a project, a target and a destination): VSXcode's language support starts once there is");
+                laterStartArmed = true;
                 return;
             }
-            // Beside the client, not part of its start: refreshes and the stop chain on that, and this may never settle.
-            watchSwiftExtensionServer();
+            await followStart(start, 'could not start');
             return;
         }
         // A Generate command can switch the workspace to keep while build tasks are configured, so the run checks again.
@@ -1548,25 +1595,83 @@ export function activate(context: vscode.ExtensionContext): void {
         return start;
     }
 
-    /** Back to the generated package: the generation reads the project as it is now, which covers what the in-memory mode held back. */
-    async function fallBackToPackage(error: unknown, what: string): Promise<void> {
+    beginLanguageSupportLater =(): void => {
+        const toolchain = languageToolchain;
+        if (!laterStartArmed || languageSupport || !toolchain || !workspaceManaged || languageMode !== 'in-memory'
+            || !context.workspaceState.get<BuildTaskConfig>('buildTaskConfig')) {
+            return;
+        }
+        laterStartArmed = false;
+        void followStart(beginLanguageSupport(toolchain), 'could not start');
+    };
+
+    /** Watches the Swift extension once a start succeeds (outside the start, since the watch may never settle); tells the user of one that fails. */
+    async function followStart(start: Promise<LanguageSupport>, what: string): Promise<void> {
+        let failure: { error: unknown } | undefined;
+        try {
+            await start;
+        } catch (error) {
+            failure = { error };
+        }
+        // The mode can have ended while the start was under way (a Generate command, Keep): what ended it stops what
+        // the start brought up, and a start that failed then is nobody's to hear of.
+        if (languageMode !== 'in-memory') { return; }
+        if (failure) {
+            languageSupportFailed(failure.error, what);
+            return;
+        }
+        ownClientRuns = true;
+        if (!swiftExtensionWatched) {
+            watchSwiftExtensionServer();
+        }
+    }
+
+    /**
+     * Generates nothing in its place: the Swift extension is optional, so a package may have no server behind it, and
+     * the folder would keep generated files for good. The mode stays, with no client running.
+     */
+    function languageSupportFailed(error: unknown, what: string): void {
+        const reason = (error as { message?: string }).message || String(error);
+        ownClientRuns = false;
+        endSwiftExtensionWatch();
+        log(`[language] VSXcode's language support ${what}: ${reason}`);
+        void vscode.window.showWarningMessage(
+            `VSXcode's language support ${what}: ${reason}. Try again, or generate Package.swift to use the Swift extension's language server instead.`,
+            'Try Again', 'Generate Package.swift'
+        ).then((choice) => {
+            if (choice === 'Try Again') {
+                void vscode.commands.executeCommand('vsxcode.restartLanguageServer');
+            } else if (choice === 'Generate Package.swift') {
+                void vscode.commands.executeCommand('vsxcode.createFromXcodeproj');
+            }
+        });
+    }
+
+    /** Ends the in-memory mode in the calling step; resolves, to whether the window was in it, once its processes are gone. */
+    async function leaveInMemoryMode(why: string): Promise<boolean> {
+        if (languageMode !== 'in-memory') { return false; }
+        const running = languageSupport;
         languageMode = 'package';
+        languageSupport = undefined;
+        laterStartArmed = false;
+        ownClientRuns = false;
         diskWatcher?.dispose();
         diskWatcher = undefined;
         endSwiftExtensionWatch();
-        log(`[language] in-memory mode ${what}: ${(error as { message?: string }).message || String(error)}; using the generated package`);
-        // A Generate command can switch the workspace to keep meanwhile, so the run checks again.
-        await generatePackageSwift(projectRoot, 'Debug', true, currentDestinationType(context.workspaceState), log, { onlyIf: () => workspaceManaged }).catch(() => {});
+        log(`[language] in-memory mode ends: ${why}`);
+        await (await running)?.stop().catch((error) => log(`[language] stopping failed: ${(error as { message?: string }).message || String(error)}`));
+        return true;
     }
 
     /**
      * Stops the language support, runs `between` and starts it again; requests made meanwhile wait for the new start.
-     * A start that fails goes back to the generated package, as at activation. Rejects with what `between` threw.
+     * After a start that failed there is nothing to stop, and this starts. A start that fails is told to the user, as
+     * at activation. Rejects with what `between` threw.
      */
     async function restartLanguageSupport(between: () => Promise<void>): Promise<void> {
         const toolchain = languageToolchain;
         const previous = languageSupport;
-        // Nothing to restart in package mode, nor before activation has begun its own start.
+        // Nothing to restart in package mode, nor while no start was begun: nothing is selected, or activation has not got there.
         if (languageMode !== 'in-memory' || !toolchain || !previous) {
             await between();
             return;
@@ -1582,11 +1687,7 @@ export function activate(context: vscode.ExtensionContext): void {
             return startInMemoryLanguageSupport(toolchain);
         })();
         languageSupport = restarted.catch(() => undefined);
-        try {
-            await restarted;
-        } catch (error) {
-            await fallBackToPackage(error, 'could not start again');
-        }
+        await followStart(restarted, 'could not start again');
         if (failure) {
             throw (failure as { error: unknown }).error;
         }
@@ -1702,11 +1803,14 @@ export function activate(context: vscode.ExtensionContext): void {
         const generation = generatePackageSwift(rootPath, configurationName, false, currentDestinationType(context.workspaceState), log, {
             swiftPMChoice: async (projectFile) => {
                 // A failed backup leaves the workspace as it was, like a dismissed dialog.
-                asked.decision = (await decideSwiftPMProject(projectFile, true)) ?? { outcome: 'dismissed', backups: [] };
+                // The command leads into package mode, so the question is about that mode's files.
+                asked.decision = (await decideSwiftPMProject(projectFile, true, async () => 'package')) ?? { outcome: 'dismissed', backups: [] };
                 // Keep applies before this run ends, so a regeneration queued behind it finds the workspace unmanaged.
                 if (asked.decision.outcome === 'keep') { leaveWorkspaceUnmanaged(); }
                 return asked.decision;
-            }
+            },
+            // VSXcode's manifest in the root is package mode: a window in in-memory mode leaves it here, for good.
+            packageModeFrom: () => leaveInMemoryMode('Package.swift is generated on request, so this workspace uses the generated package from now on')
         });
         // Using VSXcode fully applies even when generation fails afterwards; the failure still reaches the command's error message.
         await generation.catch(() => undefined);
@@ -1753,6 +1857,36 @@ export function activate(context: vscode.ExtensionContext): void {
             } catch (error) {
                 const message = (error as { message?: string }).message as string;
                 vscode.window.showErrorMessage(message);
+            }
+        }
+    );
+
+    // ── Restart Language Server ───────────────────────────────
+
+    const restartLanguageServerCommand = vscode.commands.registerCommand(
+        'vsxcode.restartLanguageServer',
+        async () => {
+            try {
+                if (languageMode === 'in-memory') {
+                    if (languageSupport) {
+                        // Also after a start that failed: there is then nothing to stop, and this starts.
+                        await restartLanguageSupport(async () => {});
+                    } else if (context.workspaceState.get<BuildTaskConfig>('buildTaskConfig')) {
+                        beginLanguageSupportLater();
+                    } else {
+                        vscode.window.showInformationMessage('VSXcode has no project, target and destination selected yet, so it runs no language server to restart.');
+                    }
+                    return;
+                }
+                // The generated package's language server, and a SwiftPM package's own, is the Swift extension's.
+                if (vscode.extensions.getExtension(SWIFT_EXTENSION_ID)) {
+                    await vscode.commands.executeCommand('swift.restartLSPServer');
+                    return;
+                }
+                vscode.window.showInformationMessage("VSXcode runs no language server of its own in this workspace. Here that is the Swift extension's, which is not installed or not enabled.");
+            } catch (error) {
+                const message = (error as { message?: string }).message || String(error);
+                vscode.window.showErrorMessage(`VSXcode could not restart the language server: ${message}`);
             }
         }
     );
@@ -3206,7 +3340,7 @@ export function activate(context: vscode.ExtensionContext): void {
     // ── Register all disposables ──────────────────────────────
 
     context.subscriptions.push(
-        generateCommand, generateWithOptionsCommand, generateBuildTasksCommand,
+        generateCommand, generateWithOptionsCommand, generateBuildTasksCommand, restartLanguageServerCommand,
         taskProvider, debugProvider, treeView, testController,
         changeProjectCmd, changeTargetCmd, changeSchemeCmd, changeBundleIdCmd,
         toggleDevBundleIdCmd, enableDevBundleIdCmd, disableDevBundleIdCmd, uninstallStaleAppsCmd,

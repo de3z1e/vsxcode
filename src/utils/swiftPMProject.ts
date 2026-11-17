@@ -3,6 +3,7 @@ import { promises as fsp } from 'fs';
 import * as path from 'path';
 
 import { usesSwiftPMObjectIds } from '../parsers/project';
+import type { LanguageMode } from './languageMode';
 import { PROJECT_FILE_NAMES } from './projectFile';
 
 // No vscode import: the dialog and the capabilities are passed in.
@@ -16,6 +17,12 @@ export type SwiftPMProjectOutcome = SwiftPMProjectChoice | 'dismissed' | 'not-sw
 /** Workspace-state key holding the choice per project file (`Name.xcodeproj`). */
 export const SWIFTPM_PROJECT_CHOICES_KEY = 'swiftPMProjectChoices';
 
+/**
+ * Workspace-state key holding the project files chosen to use fully from memory, with only that mode's files backed up.
+ * Kept apart from the choices above so a package-mode window, or an older version, asks before replacing the manifest.
+ */
+export const SWIFTPM_PROJECTS_FROM_MEMORY_KEY = 'swiftPMProjectsFromMemory';
+
 /** A file VSXcode would change, with the backup it would get. */
 export interface BackupEntry {
     file: string;
@@ -24,6 +31,8 @@ export interface BackupEntry {
 
 export interface SwiftPMProjectPrompt {
     projectFile: string;
+    /** The mode whose files the question is about. */
+    mode: LanguageMode;
     /** The files that exist, each with its next free backup name. */
     entries: BackupEntry[];
 }
@@ -50,11 +59,13 @@ export interface SwiftPMProjectDecision {
     backups: string[];
 }
 
-/** The files VSXcode may change in a workspace, limited to those that exist; the project's is whichever definition file it holds. */
-export function filesVSXcodeChanges(projectRoot: string, projectFile: string, workspaceSettingsFile: string): string[] {
+/**
+ * The files VSXcode may change in a workspace by itself, limited to those that exist; the project's is whichever
+ * definition file it holds. Only package mode generates `Package.swift` and writes SourceKit-LSP settings.
+ */
+export function filesVSXcodeChanges(projectRoot: string, projectFile: string, workspaceSettingsFile: string, mode: LanguageMode): string[] {
     return [
-        path.join(projectRoot, 'Package.swift'),
-        workspaceSettingsFile,
+        ...(mode === 'package' ? [path.join(projectRoot, 'Package.swift'), workspaceSettingsFile] : []),
         path.join(projectRoot, '.vscode', '.swift-format'),
         ...Object.values(PROJECT_FILE_NAMES).map((name) => path.join(projectRoot, projectFile, name))
     ].filter((file) => fs.existsSync(file));
@@ -86,16 +97,18 @@ export async function backUpFile(file: string): Promise<string> {
 export interface SwiftPMProjects {
     /**
      * Whether VSXcode may manage `projectFile`. A remembered choice is used as is unless `askEvenIfChosen`; otherwise the
-     * user is asked, and `full` backs up every file VSXcode would change before the choice is recorded.
+     * user is asked, and `full` backs up every file VSXcode would change in that mode before the choice is recorded.
+     * `mode` is asked for only when the remembered choice doesn't settle it, so a workspace kept as a package never
+     * needs it. `full` given for the in-memory mode's files is remembered for that mode alone.
      */
-    decide(projectFile: string, askEvenIfChosen: boolean): Promise<SwiftPMProjectDecision>;
+    decide(projectFile: string, askEvenIfChosen: boolean, mode: () => Promise<LanguageMode>): Promise<SwiftPMProjectDecision>;
 }
 
 export function createSwiftPMProjects(options: SwiftPMProjectsOptions): SwiftPMProjects {
     const { projectRoot, store, log } = options;
 
     return {
-        async decide(projectFile, askEvenIfChosen) {
+        async decide(projectFile, askEvenIfChosen, mode) {
             // Whichever definition file the bundle holds; mid format switch, when it holds both, either one's ids decide.
             let generated = false;
             for (const name of Object.values(PROJECT_FILE_NAMES)) {
@@ -115,9 +128,16 @@ export function createSwiftPMProjects(options: SwiftPMProjectsOptions): SwiftPMP
                 return { outcome: stored, backups: [] };
             }
 
-            const listed = filesVSXcodeChanges(projectRoot, projectFile, options.workspaceSettingsFile());
+            const asked = await mode();
+            const fromMemory = (): Record<string, boolean> => store.get<Record<string, boolean>>(SWIFTPM_PROJECTS_FROM_MEMORY_KEY, {});
+            if (!askEvenIfChosen && asked === 'in-memory' && fromMemory()[projectFile]) {
+                return { outcome: 'full', backups: [] };
+            }
+
+            const listed = filesVSXcodeChanges(projectRoot, projectFile, options.workspaceSettingsFile(), asked);
             const choice = await options.ask({
                 projectFile,
+                mode: asked,
                 entries: listed.map((file) => ({ file, backup: nextBackupPath(file) }))
             });
             if (choice !== 'full' && choice !== 'keep') {
@@ -128,14 +148,28 @@ export function createSwiftPMProjects(options: SwiftPMProjectsOptions): SwiftPMP
             const backups: string[] = [];
             if (choice === 'full') {
                 // Listed again: the dialog can stay open while files come and go.
-                for (const file of filesVSXcodeChanges(projectRoot, projectFile, options.workspaceSettingsFile())) {
+                for (const file of filesVSXcodeChanges(projectRoot, projectFile, options.workspaceSettingsFile(), asked)) {
                     backups.push(await backUpFile(file));
                 }
             }
             // Re-read before writing, since another window on this workspace may have recorded a choice meanwhile.
             const latest = store.get<Record<string, SwiftPMProjectChoice>>(SWIFTPM_PROJECT_CHOICES_KEY, {});
-            await store.update(SWIFTPM_PROJECT_CHOICES_KEY, { ...latest, [projectFile]: choice });
-            log(`[swiftpm] ${projectFile}: ${choice === 'full' ? `managing fully, ${backups.length} backup(s) written` : 'kept as a SwiftPM package'}`);
+            const { [projectFile]: wasFromMemory, ...othersFromMemory } = fromMemory();
+            if (choice === 'full' && asked === 'in-memory') {
+                // Only this mode's files were backed up: remembered for it alone, and a `keep` no longer holds.
+                await store.update(SWIFTPM_PROJECTS_FROM_MEMORY_KEY, { ...othersFromMemory, [projectFile]: true });
+                if (latest[projectFile]) {
+                    const { [projectFile]: _dropped, ...others } = latest;
+                    await store.update(SWIFTPM_PROJECT_CHOICES_KEY, others);
+                }
+            } else {
+                await store.update(SWIFTPM_PROJECT_CHOICES_KEY, { ...latest, [projectFile]: choice });
+                if (wasFromMemory) {
+                    await store.update(SWIFTPM_PROJECTS_FROM_MEMORY_KEY, othersFromMemory);
+                }
+            }
+            const how = asked === 'in-memory' ? 'managing fully, from memory' : 'managing fully';
+            log(`[swiftpm] ${projectFile}: ${choice === 'full' ? `${how}, ${backups.length} backup(s) written` : 'kept as a SwiftPM package'}`);
             return { outcome: choice, backups };
         }
     };

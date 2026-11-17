@@ -3,7 +3,8 @@
  * Language support check: does the in-memory mode keep the build server current?
  *
  * It runs the compiled extension's activate() in plain Node against a stubbed `vscode` (scripts/lib/
- * extension-harness.js), with VSXCODE_IN_MEMORY=1 and a stand-in for the client library that talks to VSXcode's
+ * extension-harness.js), in in-memory mode by the rule (a folder without VSXcode's Package.swift, a fit toolchain),
+ * with a stand-in for the client library that talks to VSXcode's
  * build server the way SourceKit-LSP does and records what it is told (scripts/lib/language-client-stand-in.js). On
  * temp copies of the SyncApp fixture in the JSON format it delivers what a real window would deliver: picks, watcher
  * events for the project file, for files and folders, for Core Data models, the Clean DerivedData command. After
@@ -16,9 +17,12 @@
  * held, unless that extension's server is off; a listener that returns while the notice is open; the three choices
  * (the setting written and then marked as VSXcode's, the extension's page, both kept and not asked again); an API
  * that fails, differs or never answers, which must hold nothing up; an extension that appears later; and the watch
- * gone once the mode has gone back to the package.
+ * gone while VSXcode's own client does not run: after Clean DerivedData's new start has failed nothing is generated,
+ * a warning says why, a notice still open writes nothing when answered, and the warning's Try Again starts the client
+ * and the watch again.
  *
- * One case runs without the variable: a model with generated classes must still reach Package.swift as before.
+ * One case runs in package mode, with VSXcode's Package.swift in the folder: a model with generated classes must still
+ * reach Package.swift as before.
  *
  * The background builds, and what VSXcode keeps of the compiler arguments Xcode prints, are checked on a temp copy of
  * the check's own project (scripts/fixtures/background-build/), whose build waits in a script phase while a marker
@@ -56,7 +60,6 @@ const { readRecord, recordFile } = require(path.join(OUT, 'buildServer', 'xcodeA
 
 const PROJECT = 'SyncApp.xcodeproj/project.xcproj';
 const SYNC_APP = fs.readFileSync(path.join(__dirname, 'fixtures', 'xcproj', 'synchronized.xcproj.txt'), 'utf8');
-const IN_MEMORY = { VSXCODE_IN_MEMORY: '1' };
 const PROJECT_CHANGED = { glob: '**/*.xcproj', event: 'change', relative: PROJECT };
 const MODEL = 'SyncApp/Model.xcdatamodeld';
 const CLASSES = ['generated:Item+CoreDataClass.swift', 'generated:Item+CoreDataProperties.swift', 'generated:Model+CoreDataModel.swift'];
@@ -106,9 +109,10 @@ const crashes = (result) => (result.events || []).filter((event) => event.type =
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 /** The graph lists sources by full path, which puts generated files (under the home folder) wherever that falls: only the set is compared. */
 const sameSources = (sources, expected) => same([...(sources || [])].sort(), [...expected].sort());
-const run = (workspace, steps, standIn = {}) => runSteps(workspace, steps, { environment: IN_MEMORY, languageClient: standIn });
+// The fixtures hold no Package.swift of VSXcode's and the toolchain is fit, so every activation is in in-memory mode by the rule.
+const run = (workspace, steps, standIn = {}) => runSteps(workspace, steps, { languageClient: standIn });
 /** The same beside a Swift extension that has its public API (the harness's `swiftExtension`). */
-const runBeside = (workspace, steps, swiftExtension, more = {}) => runSteps(workspace, steps, { environment: IN_MEMORY, languageClient: {}, swiftExtension, ...more });
+const runBeside = (workspace, steps, swiftExtension, more = {}) => runSteps(workspace, steps, { languageClient: {}, swiftExtension, ...more });
 /** The generated classes of the workspace's one target, with their modification times. */
 function generatedTimes(workspace) {
     const folder = path.join(derivedSourcesPathForWorkspace(workspace.root), 'SyncApp');
@@ -466,7 +470,7 @@ function besideTheSwiftExtension() {
     results = runSteps(workspace, [
         { kind: 'activate' },
         { kind: 'extensions', appear: [SWIFT_EXTENSION], notices: [{ pending: true, when: ANSWERS_TWICE }] }
-    ], { environment: IN_MEMORY, languageClient: {}, swiftExtension: HELD, missingExtensions: [SWIFT_EXTENSION] });
+    ], { languageClient: {}, swiftExtension: HELD, missingExtensions: [SWIFT_EXTENSION] });
     noCrash(results, 'the Swift extension appears');
     report(results.length === 2 && asked(results[0]) === 0 && doubled(results[0]).length === 0 && asked(results[1]) === 1 && doubled(results[1]).length === 1,
         'a Swift extension that appears while the window is open is watched from then on',
@@ -489,7 +493,29 @@ function besideTheSwiftExtension() {
         results.map((result) => `${asked(result)} activation(s), ${doubled(result).length} notice(s)`).join('; '));
     const carried = results[3] ? swiftWrites(results[3]).filter((event) => event.key === SERVER_OFF && event.value === true) : [];
     report(carried.length === 1 && storedKeys(workspace).includes(TURNED_OFF_KEY),
-        "and the first watch's notice, answered afterwards, is still carried out: the mode is the in-memory one", `${carried.length} write(s) of ${SERVER_OFF}`);
+        "and the first watch's notice, answered afterwards, is still carried out: VSXcode's client runs", `${carried.length} write(s) of ${SERVER_OFF}`);
+
+    // The first start fails: no client of VSXcode's, and so no watch. A folder the Swift extension takes then brings
+    // nothing. The restart command, which the warning's Try Again runs, starts the client and the watch with it: the
+    // folder that extension holds by then brings the window's one notice.
+    workspace = makeWorkspace();
+    results = runSteps(workspace, [
+        { kind: 'activate' },
+        { kind: 'swiftFolder', add: PACKAGE },
+        { kind: 'command', id: 'vsxcode.restartLanguageServer' },
+        { kind: 'swiftFolder', add: 'Packages/Other' }
+    ], { languageClient: { failStart: 1 }, swiftExtension: { folders: [] } });
+    noCrash(results, 'a start that fails, beside the Swift extension');
+    const unwatched = results[1] ? typed(results[1], 'swiftFolder')[0] : undefined;
+    report(results.length === 4 && events(results[0], 'start failed').length === 1 && asked(results[0]) === 0 && unwatched !== undefined && unwatched.listeners === 0 && doubled(results[1]).length === 0,
+        "while VSXcode's client does not run, the Swift extension is not asked for its folders and one it takes brings no notice",
+        unwatched ? `${asked(results[0])} activation(s), ${unwatched.listeners} listener(s)` : 'no step');
+    const afterStart = results.length === 4 ? doubled(results[2]).length + doubled(results[3]).length : -1;
+    report(results.length === 4 && events(results[2], 'started').length === 1 && afterStart === 1 && (typed(results[3], 'swiftFolder')[0] || {}).listeners === 1,
+        'the restart command starts the client and the watch: the folder already held brings one notice, and another folder no second one',
+        `${results[2] ? events(results[2], 'started').length : 0} start(s), ${afterStart} notice(s)`);
+    report(written(results, []).length === 0 && results.flatMap(swiftWrites).length === 0, 'and nothing is written meanwhile',
+        [...written(results, []), ...results.flatMap(swiftWrites).map((event) => event.key)].join(', '));
 }
 
 function cleanDerivedData() {
@@ -533,29 +559,40 @@ function cleanDerivedData() {
         report(kill !== undefined && kill.signal === 'SIGKILL' && kill.watched === true && !fs.existsSync(sentinel) && order.indexOf('kill') < order.indexOf('starting'),
             'a server that outlives its stop is killed before the index goes and before the new start', order.join(', '));
 
-        // Beside a Swift extension, whose folders VSXcode watches while the mode is in-memory.
+        // Beside a Swift extension, whose folders VSXcode watches while its own client runs.
         ({ workspace, sentinel } = prepare());
-        // The notice is open when the mode goes back, and is answered with its first choice afterwards.
+        // The notice is open when the new start fails, and is answered with its first choice afterwards. The restart
+        // command is what the warning's Try Again runs.
         results = runSteps(workspace, [
             { kind: 'activate' },
             { kind: 'swiftFolder', add: 'Packages/Kit', notices: [{ pending: true, when: ANSWERS_TWICE, releaseWith: TURN_OFF }] },
             clean,
             { kind: 'releaseNotices' },
-            { kind: 'swiftFolder', add: 'Packages/Other' }
-        ], { environment: IN_MEMORY, languageClient: { failStart: 2 }, swiftExtension: { folders: [] } });
+            { kind: 'swiftFolder', add: 'Packages/Other' },
+            { kind: 'command', id: 'vsxcode.restartLanguageServer' },
+            { kind: 'swiftFolder', add: 'Packages/Third' }
+        ], { languageClient: { failStart: 2 }, swiftExtension: { folders: [] } });
         noCrash(results, 'clean, with a start that fails');
-        const [, noticed, cleaned, answered, afterwards] = results;
-        report(cleaned !== undefined && (cleaned.log || []).some((line) => /in-memory mode could not start again: .*; using the generated package/.test(line))
-            && fs.existsSync(path.join(workspace.root, 'Package.swift')), 'a new start that fails is logged and the package is generated');
+        const [, noticed, cleaned, answered, afterwards, retried, third] = results;
+        const warned = cleaned ? typed(cleaned, 'notice').filter((event) => event.message.includes("VSXcode's language support could not start again: ")) : [];
+        report(cleaned !== undefined && (cleaned.log || []).filter((line) => line.includes("[language] VSXcode's language support could not start again: ")).length === 1
+            && warned.length === 1 && same(warned[0].items, ['Try Again', 'Generate Package.swift']),
+            'a new start that fails is logged and told once, in a warning with the two ways on', warned.map((event) => (event.items || []).join(' / ')).join(' | ') || 'no warning');
+        report(!fs.existsSync(path.join(workspace.root, 'Package.swift')) && written(results, []).length === 0 && results.flatMap(swiftWrites).length === 0,
+            'and nothing is generated or written in its place', [...written(results, []), ...results.flatMap(swiftWrites).map((event) => event.key)].join(', '));
         const later = afterwards ? typed(afterwards, 'swiftFolder')[0] : undefined;
         report(asked(results[0]) === 1 && noticed !== undefined && doubled(noticed).length === 1 && later !== undefined && later.listeners === 0 && doubled(afterwards).length === 0,
-            "and the watch on the Swift extension's folders ends with the mode: a folder it takes afterwards brings no notice",
+            "the watch on the Swift extension's folders ends with VSXcode's client: a folder it takes afterwards brings no notice",
             later ? `${later.listeners} listener(s) left` : 'no step');
         const wrote = answered ? swiftWrites(answered).filter((event) => event.key === SERVER_OFF) : [];
         report(answered !== undefined && (typed(answered, 'released')[0] || {}).count === 1 && wrote.length === 0 && !storedKeys(workspace).includes(TURNED_OFF_KEY)
-            && (answered.log || []).some((line) => line.includes('the in-memory mode has ended since the notice was shown')),
-            "a notice still open then, answered with its first choice, leaves the Swift extension's server on: package mode's language server is that one",
+            && (answered.log || []).some((line) => line.includes("VSXcode's own language server no longer runs")),
+            "a notice still open then, answered with its first choice, leaves the Swift extension's server on: it is the only one that answers",
             answered ? `${wrote.length} write(s) of ${SERVER_OFF}` : 'no step');
+        const again = third ? typed(third, 'swiftFolder')[0] : undefined;
+        report(retried !== undefined && events(retried, 'started').length === 1 && views(retried).length >= 1 && again !== undefined && again.listeners === 1 && doubled(third).length === 0,
+            'the restart command starts the client again, and the watch with it; the window has had its one notice',
+            `${retried ? events(retried, 'started').length : 0} start(s), ${again ? again.listeners : 0} listener(s), ${third ? doubled(third).length : 0} notice(s)`);
     } finally {
         fs.rmSync(schemeFolder, { recursive: true, force: true });
     }
@@ -622,7 +659,7 @@ function backgroundBuilds() {
     const clean = { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', inputs: [`Clean "${SCHEME}"`], answers: [{ answer: 'Delete', when: `scheme "${SCHEME}"` }] };
     try {
         // A first activation stores the selection; with a debug session active it builds nothing.
-        const [stored] = runSteps(workspace, [{ kind: 'activate' }], { environment: IN_MEMORY, languageClient: { debugSession: true } });
+        const [stored] = runSteps(workspace, [{ kind: 'activate' }], { languageClient: { debugSession: true } });
         noCrash([stored], 'background builds, the first activation');
         const config = JSON.parse(fs.readFileSync(workspace.statePath, 'utf8')).buildTaskConfig;
         if (!config || config.schemeName !== SCHEME || config.destinationType !== 'simulator') {
@@ -647,7 +684,7 @@ function backgroundBuilds() {
             /* 16 */ change(USES, sources[USES]),
             /* 17 */ { kind: 'deactivate' }
         ], {
-            environment: IN_MEMORY, timeoutMs: 600000,
+            timeoutMs: 600000,
             // It asks to prepare at its first start, after the second notice (the one a changed model brings, after
             // which SourceKit-LSP prepares by itself), and from the fourth notice on whenever the active document is named.
             languageClient: { debugSession: true, activeDocument: USES, prepareAtStart: 1, prepareOnNoticeNumber: 2, prepareOnNameFromNotice: 4 }
@@ -765,7 +802,7 @@ function backgroundBuilds() {
             /* 15 */ { kind: 'deactivate' },
             /* 16 */ { kind: 'processes', named }
         ], {
-            environment: IN_MEMORY, timeoutMs: 420000,
+            timeoutMs: 420000,
             languageClient: { debugSession: true, activeDocument: USES, prepareAtStart: 1, watchGone: sentinel }
         });
         noCrash(again, 'background builds, the second activation');
@@ -898,15 +935,18 @@ function packageMode() {
     console.log('package mode');
     const workspace = makeWorkspace();
     workspace.write(`${MODEL}/Model.xcdatamodel/contents`, model(['Item']));
-    // Whatever the shell exports: only "1" asks for the in-memory mode.
-    const [open] = runSteps(workspace, [{ kind: 'activate' }], { environment: { VSXCODE_IN_MEMORY: '' } });
+    // A manifest VSXcode generated some time ago: by its marker line the workspace is in package mode.
+    workspace.write('Package.swift', '// swift-tools-version: 5.9\n// Managed by VSXcode — changes will be overwritten\n\nimport PackageDescription\n\nlet package = Package(name: "SyncApp")\n');
+    const [open] = runSteps(workspace, [{ kind: 'activate' }]);
     noCrash([open], 'package mode');
     let manifest = '';
     try { manifest = fs.readFileSync(path.join(workspace.root, 'Package.swift'), 'utf8'); } catch { /* reported below */ }
     const flags = /\.unsafeFlags\(\[([^\]]*)\]\)/.exec(manifest);
     report(flags !== null && CLASSES.every((entry) => flags[1].includes(`/SyncApp/${entry.slice('generated:'.length)}"`)),
         'a model with generated classes reaches Package.swift as before', flags ? `${flags[1].split(',').length} file(s)` : 'no .unsafeFlags entry');
-    report(events(open).length === 0 && !(open.log || []).some((line) => line.includes('[language]')), 'and nothing of the in-memory mode runs');
+    const named = (open.log || []).filter((line) => line.includes('[language]'));
+    report(events(open).length === 0 && named.length === 1 && named[0].includes("package mode: the workspace root holds VSXcode's Package.swift"),
+        'and nothing of the in-memory mode runs: the log names the mode and its reason, and no more', named.map((line) => line.replace(/^\[[^\]]*\] /, '')).join(' | '));
 }
 
 function main() {

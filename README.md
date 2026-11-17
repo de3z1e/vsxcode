@@ -14,17 +14,18 @@ Lightweight Xcode project integration for VS Code — IntelliSense, build tasks,
 
 Open a folder containing an `.xcodeproj` — whether its project file is `project.pbxproj` or Xcode 27.2's JSON `project.xcproj` — and the extension handles the rest:
 
-1. **Auto-generates `Package.swift`** from the Xcode project on activation, with correct target paths, resources, dependencies, and Swift settings.
+1. **Gives the editor its Swift language support with nothing written in your project folder.** With Xcode 27 or later, VSXcode runs Xcode's own SourceKit-LSP and answers its questions from the project file: which target a file belongs to, and the compiler arguments Xcode would use for it. Code completion, diagnostics, hover and go-to-definition work for the project's targets, with or without the Swift extension, and no `Package.swift`, settings entry or `.build` folder is created. Older Xcodes, and folders that already hold a `Package.swift` VSXcode generated, keep the generated package: see [Language Support](#language-support).
 2. **Auto-configures build tasks** with sensible defaults (target, scheme, device/simulator). Bundle id is sourced live from the project file on every operation, so renames take effect immediately.
-3. **Configures SourceKit-LSP** for the active run destination so IntelliSense resolves the right SDK — the iOS simulator SDK for a simulator, the iOS device SDK for a physical device, or the macOS SDK when targeting My Mac — and restarts the language server when you switch.
-4. **Silently regenerates** `Package.swift` whenever the project file changes.
+3. **Follows the run destination** so IntelliSense resolves the right SDK — the iOS simulator SDK for a simulator, the iOS device SDK for a physical device, or the macOS SDK when targeting My Mac — and switches when you do, without restarting the language server.
+4. **Follows the project** — a changed project file, a file added to a synchronized folder, a changed build setting or Core Data model reaches the editor within a moment.
 5. **Syncs project files to the Xcode project** — when `.swift` files or `.xcdatamodeld` model bundles are added or removed in a target directory, the `.xcodeproj` is updated automatically (build file, file reference, group, and Sources-phase entries — plus the XCVersionGroup for model bundles). Swift files are matched by path, so a renamed or moved file or folder keeps its project entries and target memberships, and a new folder gets its group.
 6. **Resolves Core Data codegen in IntelliSense** — models using class/category codegen get their `NSManagedObject` subclasses generated with the same tool Xcode's build uses and fed to SourceKit-LSP, so generated types resolve without touching your model, project file, or repository — and regenerate automatically when you edit entities.
+7. **Builds in the background** so that imports of other targets and of Swift packages resolve: VSXcode keeps Xcode's build output current with the Build button's own build, while nothing of yours is building, running or being debugged.
 
 **SwiftPM-generated projects** — an `.xcodeproj` made by `swift package generate-xcodeproj` (its object ids look like `OBJ_12`) sits beside the package's own `Package.swift`, so VSXcode asks when the folder opens, before changing anything. The dialog lists the exact files involved:
 
-- **Use VSXcode fully** first copies each of those files that exists — `Package.swift`, `.vscode/settings.json` (or your `.code-workspace` file), `.vscode/.swift-format` and the project file (`project.pbxproj` or `project.xcproj`) — to a backup beside it (`Package.swift_backup`, then `_backup-2`, `_backup-3`… so no earlier backup is overwritten), then turns everything above on.
-- **Keep it a SwiftPM package** leaves the workspace untouched and remembers the choice. The commands still work when you run them, and **Generate Package.swift** offers both options again, so you can switch later.
+- **Use VSXcode fully** first copies each of those files that exists to a backup beside it (`project.pbxproj_backup`, then `_backup-2`, `_backup-3`… so no earlier backup is overwritten), then turns everything above on. With Xcode 27 or later the files are `.vscode/.swift-format` and the project file (`project.pbxproj` or `project.xcproj`): `Package.swift` stays the package's own, and VSXcode writes no SourceKit-LSP settings. In [package mode](#language-support) they are also `Package.swift` and `.vscode/settings.json` (or your `.code-workspace` file), which VSXcode then generates and writes.
+- **Keep it a SwiftPM package** leaves the workspace untouched and remembers the choice. The commands still work when you run them, and **Generate Package.swift** offers both options again, for package mode, so you can switch later.
 - Closing the dialog changes nothing; it asks again the next time the folder opens.
 
 ### Sidebar
@@ -47,12 +48,32 @@ Title bar actions: **Build**, **Build & Run**, **Refresh**, **Sync Project Files
 
 | Command | Description |
 |---------|-------------|
-| **Swift: Generate Package.swift from Xcode Project** | Generates `Package.swift` using the Debug configuration with a diff view. |
+| **Swift: Generate Package.swift from Xcode Project** | Generates `Package.swift` using the Debug configuration with a diff view, and switches the workspace to [package mode](#language-support). |
 | **Swift: Generate Package.swift from Xcode Project (with Options)** | Same as above but lets you choose Debug or Release configuration. |
+| **VSXcode: Restart Language Server** | Restarts the language server that serves the workspace: VSXcode's own SourceKit-LSP, or in package mode the Swift extension's. |
 | **Swift: Configure Build Tasks** | Manually configure build target, scheme, and device/simulator (bundle id is read from the project file). |
 | **Swift: Sync Project Files to Xcode Project** | Catches the `.xcodeproj` up with Swift files and Core Data models added, removed, renamed or moved while the watchers weren't running, asking before it removes entries whose files are gone. |
 
+### Language Support
+
+VSXcode gives the editor its language support in one of two ways, decided when a window opens:
+
+- **From memory** — the default with Xcode 27 or later (Swift 6.4). VSXcode starts Xcode's SourceKit-LSP itself and acts as its build server, so nothing is generated in the folder and no other extension is needed.
+- **Package mode** — VSXcode generates a `Package.swift` and a block of SourceKit-LSP arguments in the workspace settings, and the [Swift extension](https://marketplace.visualstudio.com/items?itemName=swiftlang.swift-vscode) runs SourceKit-LSP on that package, which it builds into `.build`. This is how earlier versions worked. It applies where the workspace root already holds a `Package.swift` that VSXcode generated, and with Xcode 26 or earlier.
+
+**Generate Package.swift** is the way into package mode: in a workspace served from memory it stops VSXcode's own language server, writes the settings and then the manifest, and the Swift extension takes over from there. A `Package.swift` of your own in the workspace root is left alone unless you run that command and confirm the diff.
+
+When the workspace is served from memory:
+
+- **Other targets and Swift packages** resolve from Xcode's build output, which VSXcode keeps current in the background: the Build button's own build runs when files have changed and nothing of yours is building, running or being debugged, and stops the moment you start a build. For a simulator this begins with the first open. For My Mac and a physical device it begins once one of your own builds has signed the app; those builds never ask for provisioning updates, and for a device they run only while the device can be built for.
+- **Xcode's own compiler arguments** replace the ones read from the project file once a build has compiled a target, which covers what the project file doesn't say: `.xcconfig` values, header maps, the plugins of package macros.
+- **Beside the Swift extension** — that extension starts a language server of its own for a folder that holds a `Package.swift` (a local package, or a package at the workspace root), and every Swift file then gets its answers twice. VSXcode says so once and offers to turn that server off for the workspace, to open the extension's page, or to keep both.
+- **If VSXcode's language server can't start**, a warning says why and offers **Try Again** and **Generate Package.swift**. Nothing is generated unless you choose it.
+- **After switching Xcode versions** (`xcode-select -s`), reload the window: the toolchain is read when the window opens.
+
 ### Package.swift Generation
+
+In package mode, and whenever you run a Generate command:
 
 - Detects the first `.xcodeproj` in the workspace (or lets you pick when multiple exist) and reads its project file, `project.pbxproj` or `project.xcproj`.
 - Extracts Swift tools version, platform deployment targets, targets, and product metadata.
@@ -112,7 +133,7 @@ Working with an AI coding assistant in a Swift project that uses VSXcode? Click 
 ### Dependencies
 
 - [LLDB DAP](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.lldb-dap) — automatically installed as a dependency. Debugs the app on simulators, devices and your Mac.
-- [Swift for VS Code](https://marketplace.visualstudio.com/items?itemName=swiftlang.swift-vscode) — not installed automatically. It provides the code completion and diagnostics (SourceKit-LSP) for the generated `Package.swift`; without it VSXcode still builds, runs, debugs, tests and formats, and tells you once per window that the editor's language support needs it.
+- [Swift for VS Code](https://marketplace.visualstudio.com/items?itemName=swiftlang.swift-vscode) — not installed automatically, and not needed with Xcode 27 or later, where VSXcode runs SourceKit-LSP itself. In [package mode](#language-support) it provides the code completion and diagnostics for the generated `Package.swift`; without it there VSXcode still builds, runs, debugs, tests and formats, and tells you once per window that the editor's language support needs it.
 
 ### Installation
 

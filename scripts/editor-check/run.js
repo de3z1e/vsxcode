@@ -13,7 +13,8 @@
  * the check builds compiles. The second target's build waits in a script phase while a marker file outside the
  * workspace exists, so the check decides when a build ends.
  *
- * With VSXCODE_IN_MEMORY=1 it checks the in-memory mode, in nine windows on one profile:
+ * By default it checks the in-memory mode, which a folder without a Package.swift of VSXcode's gets on a fit
+ * toolchain, in ten windows on one profile:
  *  - A first open with nothing built, with the client library's message trace on (every message VSXcode's
  *    SourceKit-LSP client sends and receives, in the file VS Code keeps for the client's output channel). The first
  *    background build starts and waits, and the importing file has no diagnostics meanwhile; VSXcode's Build command
@@ -54,20 +55,29 @@
  *  - A window for what would write in package mode: a project-file change and a device pick refresh the build graph
  *    and write nothing. It comes after the two above so that a pick of another kind of destination can't change
  *    what they build.
- *  - Two windows with an `xcrun` of the check's own first on the PATH, which changes only the lookup of
- *    sourcekit-lsp: none to find, then one that exits at once. Each opens the folder with nothing generated in it;
- *    VSXcode must say why and go back to the generated package.
+ *  - A window in which Generate Package.swift is run, after the two package-mode windows below: VSXcode's own
+ *    server stops and no entry of its client is left, the manifest is written with VSXcode's marker and the
+ *    destination's settings with it, the log holds no failed restart, and the Swift extension's server comes up
+ *    with those settings on its command line.
+ *  - Two windows with an `xcrun` of the check's own first on the PATH (scripts/lib/xcrun-shim.js), which changes
+ *    only the lookup of sourcekit-lsp. Each opens the folder with nothing generated in it. With none to find the
+ *    window is in package mode by its toolchain and generates the package; with one that exits at once VSXcode
+ *    says why its start failed, runs no server and writes nothing in the folder.
  *  - Two windows on an extensions folder that holds LLDB DAP alone, since the Swift extension is optional.
  *    In-memory mode: a project file gets its diagnostics and one hover result, the local package's file
- *    exactly one hover result and no build folder of the Swift extension's, a generated interface is Swift, and a
- *    Build made to fail leaves the failing file's error in the Problems view. Package mode (it comes after the
- *    in-memory windows, since it generates): Package.swift is generated, none of the Swift extension's settings is
- *    written, and VSXcode's log says why and holds no failed write.
+ *    exactly one hover result and no build folder of the Swift extension's, a generated interface is Swift, a
+ *    Build made to fail leaves the failing file's error in the Problems view, and the Restart Language Server
+ *    command brings another server process that serves the probe file again with no edit. Package mode (after the
+ *    in-memory windows; the check puts an outdated manifest of VSXcode's in the folder, by which this window and
+ *    the next are in package mode, and takes the settings away):
+ *    Package.swift is regenerated, none of the Swift extension's settings is written, and VSXcode's log says why
+ *    and holds no failed write.
  *  - A window in package mode with the Swift extension, after the one above, for which the check puts the entry
  *    back as the notice's choice left it: VSXcode removes the entry it wrote and restarts nothing, and the Swift
  *    extension's server runs with the workspace's swift.buildArguments, as they are then, on its command line.
- * Without the variable it checks that a window gets what the released extension gives, the generated Package.swift
- * and the swift.buildArguments block, loads none of the in-memory mode's code, and that a Build made to fail leaves
+ * With --package it checks package mode in a folder that holds an outdated Package.swift of VSXcode's, as an
+ * existing workspace does: the window gets what the released extension gives, the regenerated Package.swift
+ * and the swift.buildArguments block, loads none of the in-memory mode's code, and a Build made to fail leaves
  * the failing file's error in the Problems view, once and as the build tasks always reported it, which the Build
  * that succeeds takes away again.
  *
@@ -75,8 +85,8 @@
  * scheme. The check refuses to run when a folder named VSXcodeCheck… is already there, and removes the ones its run
  * made.
  *
- * Usage: npm run test:editor                         package mode
- *        VSXCODE_IN_MEMORY=1 npm run test:editor     in-memory mode
+ * Usage: npm run test:editor                 in-memory mode
+ *        npm run test:editor -- --package    package mode
  * Needs VS Code's `code` launcher, the Swift extension and LLDB DAP installed, and a full Xcode with Swift 6.4 or
  * later. VS Code windows open while it runs; leave them alone. VS Code draws no peek view in a window that isn't in
  * front (behind a locked screen, say): the check then says so and skips that one look at the view.
@@ -127,7 +137,13 @@ const LOOKED = 'open files asked to look at the build output again';
 /** The refresh a build's lines bring when they changed what is kept of Xcode's arguments. */
 const RECORDED = '\\[xcode-arguments\\]: build graph refreshed';
 const HELPER = path.join(__dirname, 'helper');
-const IN_MEMORY = process.env.VSXCODE_IN_MEMORY === '1';
+/** Which run this is: the in-memory windows, or with --package the one window in package mode. */
+const PACKAGE_RUN = process.argv.includes('--package');
+/** A manifest VSXcode generated some time ago: its marker line makes the folder an existing workspace, in package mode. */
+const OUTDATED_MANIFEST = '// swift-tools-version: 5.9\n// Managed by VSXcode — changes will be overwritten\n\nimport PackageDescription\n\nlet package = Package(name: "Outdated")\n';
+/** VSXcode's log line for the mode a window is in. */
+const IN_MEMORY_BY_RULE = /\[language\] in-memory mode: the workspace root holds no Package\.swift/;
+const PACKAGE_BY_MANIFEST = /\[language\] package mode: the workspace root holds VSXcode's Package\.swift/;
 const REQUIRED_EXTENSIONS = ['swiftlang.swift-vscode', 'llvm-vs-code-extensions.lldb-dap'];
 const manifest = require(path.join(REPO, 'package.json'));
 const EXTENSION_ID = `${manifest.publisher}.${manifest.name}`;
@@ -167,17 +183,7 @@ const EXTRA_FILES = {
 const WRITTEN_BY_STEPS = ['One/Later.swift'];
 const XCODES_OWN = ['VSXcodeCheckPackage/.swiftpm/'];
 const OUTSIDE_FILE = 'struct OutsideTheWorkspace {\n    let value = 1\n}\n';
-/** Stands in for xcrun in the fallback windows: only the lookup of sourcekit-lsp is changed. */
-const XCRUN_SHIM = `#!/bin/sh
-if [ "$1" = "--find" ] && [ "$2" = "sourcekit-lsp" ]; then
-    case "$VSXCODE_EDITOR_CHECK_SERVER" in
-        missing) echo 'xcrun: error: unable to find utility "sourcekit-lsp", not a developer tool or in PATH' >&2; exit 72 ;;
-        broken) echo "$(dirname "$0")/sourcekit-lsp"; exit 0 ;;
-    esac
-fi
-exec /usr/bin/xcrun "$@"
-`;
-
+const { writeXcrunShim, shimEnvironment } = require('../lib/xcrun-shim.js');
 const { compareVersions } = require('../lib/xcodebuild.js');
 
 let failures = 0;
@@ -363,9 +369,7 @@ function prepare(installed) {
     fs.writeFileSync(setup.outside, OUTSIDE_FILE);
     setup.filesBefore = filesUnder(setup.workspace);
 
-    fs.mkdirSync(setup.shim);
-    fs.writeFileSync(path.join(setup.shim, 'xcrun'), XCRUN_SHIM, { mode: 0o755 });
-    fs.writeFileSync(path.join(setup.shim, 'sourcekit-lsp'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    writeXcrunShim(setup.shim);
 
     // Where the compiled extension keeps the workspace's index and its generated Core Data classes; removed at the end,
     // so they have to be where expected.
@@ -392,7 +396,6 @@ async function openWindow(setup, label, { steps, environment = {}, trace = false
     fs.writeFileSync(setup.checkFile, JSON.stringify({ steps, results: setup.resultsFile, logs: setup.logs, channel: CHANNEL_FILE, scheme: EDITOR_SCHEME }));
     const sessionsBefore = new Set(fs.existsSync(setup.logs) ? fs.readdirSync(setup.logs) : []);
     const variables = { ...process.env, ...environment, VSXCODE_EDITOR_CHECK: setup.checkFile };
-    if (environment.VSXCODE_IN_MEMORY === undefined) { delete variables.VSXCODE_IN_MEMORY; }
     const launched = spawnSync('code', [
         '--user-data-dir', setup.userData, '--extensions-dir', extensions,
         ...(trace ? ['--log', `${EXTENSION_ID}:trace`] : []),
@@ -471,7 +474,8 @@ async function reportClosed(processId, foldersBefore) {
     report(left.length === 0, "and removes the build server's folder", left.join(', '));
 }
 
-const servedProcess = (log) => Number(/sourcekit-lsp \(process (\d+)\) serves/.exec(log)?.[1]);
+// The last one a window's log names: after a restart, the server that was running when the window closed.
+const servedProcess = (log) => Number([...log.matchAll(/sourcekit-lsp \(process (\d+)\) serves/g)].pop()?.[1]);
 /**
  * What VSXcode's own server answered to the hover requests its client sent for a file, from the client's message
  * trace: the window's hover count is every provider's, and the Swift extension answers too for a package it took.
@@ -512,7 +516,6 @@ async function checkInMemory(setup) {
     const simulatorLine = lineOf(probe, 'onlyOnSimulator');
     const flip = path.join(setup.workspace, 'One', 'Flip.swift');
     const storeLine = lineOf(path.join(setup.workspace, 'One', 'UsesStore.swift'), 'item.title');
-    const inMemory = { VSXCODE_IN_MEMORY: '1' };
     const written = (files) => files.filter((file) => !setup.filesBefore.includes(file) && !WRITTEN_BY_STEPS.includes(file)
         && !file.startsWith(BUNDLE) && !XCODES_OWN.some((own) => file.startsWith(own)));
 
@@ -520,7 +523,6 @@ async function checkInMemory(setup) {
     fs.writeFileSync(setup.marker, '');
     let foldersBefore = buildServerFolders();
     const first = await openWindow(setup, 'a first open, in-memory mode', {
-        environment: inMemory,
         trace: true,
         steps: [
             { do: 'process', name: 'process' },
@@ -617,7 +619,8 @@ async function checkInMemory(setup) {
     const sent = trace.filter((entry) => entry.kind === 'Sending request' || entry.kind === 'Sending notification');
     const initialize = sent.find((entry) => entry.method === 'initialize')?.body;
 
-    report(result('process').inMemory === '1', 'the variable reaches the extension host');
+    report(IN_MEMORY_BY_RULE.test(log), "the window is in in-memory mode by the rule: no Package.swift of VSXcode's, a fit toolchain",
+        (/\[language\] (in-memory|package) mode: [^\n]*/.exec(log) || [])[0]);
     report((result('loaded').loaded || []).length === IN_MEMORY_MODULES.length, "and the host loads the mode's own modules",
         `${(result('loaded').loaded || []).length} of ${IN_MEMORY_MODULES.length}`);
 
@@ -738,7 +741,6 @@ async function checkInMemory(setup) {
     const kept = await addCheckoutTarget(setup);
     foldersBefore = buildServerFolders();
     const reopened = await openWindow(setup, 'the same folder opened again', {
-        environment: inMemory,
         trace: true,
         steps: [
             { do: 'open', file: 'One/Probe.swift' },
@@ -802,7 +804,6 @@ async function checkInMemory(setup) {
     // ── Beside the Swift extension: once it takes the local package its own server answers too, and VSXcode offers to turn it off ──
     foldersBefore = buildServerFolders();
     const beside = await openWindow(setup, "the Swift extension's server starts beside VSXcode's", {
-        environment: inMemory,
         steps: [
             { do: 'swiftFolders', name: 'atStart' },
             { do: 'hover', name: 'served', file: USES, find: 'UsesKit', offset: 2, atLeast: 1, timeoutMs: 120000 },
@@ -849,7 +850,6 @@ async function checkInMemory(setup) {
     // ── Without the Swift extension: VSXcode's own client is the only one, also for the local package's files ──
     foldersBefore = buildServerFolders();
     const alone = await openWindow(setup, 'in-memory mode without the Swift extension', {
-        environment: inMemory,
         extensions: setup.extensionsWithoutSwift,
         steps: [
             { do: 'process', name: 'process' },
@@ -869,6 +869,13 @@ async function checkInMemory(setup) {
             { do: 'problems', name: 'afterFailedBuild', file: path.basename(KIT), atLeast: 1, timeoutMs: 20000 },
             { do: 'replace', file: KIT, find: BROKEN_LINE, with: '' },
             { do: 'wait', ms: 1500 },
+            // The restart command: another server process, which serves the probe file again with no edit.
+            { do: 'open', file: 'One/Probe.swift' },
+            { do: 'servers', name: 'serversBefore' },
+            { do: 'command', name: 'restart', command: 'vsxcode.restartLanguageServer' },
+            { do: 'servers', name: 'serversAfter' },
+            { do: 'diagnostics', name: 'diagnosticsAfterRestart', file: 'One/Probe.swift', lines: [simulatorLine], timeoutMs: 60000 },
+            { do: 'hover', name: 'hoverAfterRestart', file: 'One/Probe.swift', find: 'OtherThing', offset: 2, atLeast: 1, timeoutMs: 30000 },
             { do: 'files', name: 'files' }
         ]
     });
@@ -885,6 +892,12 @@ async function checkInMemory(setup) {
     report(aloneTasks.some((task) => task.name === 'Build' && task.exitCode !== 0) && aloneReported.length === 1 && aloneReported[0].source === 'swiftc' && aloneReported[0].severity === 0,
         "a Build made to fail leaves the failing file's error in the Problems view",
         `${aloneTasks.map((task) => `${task.name}: exit ${task.exitCode}`).join(', ')}; ${aloneReported.map((entry) => `[${entry.source}] ${entry.message}`).join(' | ') || 'no entry'}`);
+    const serversBefore = alone.result('serversBefore').servers || [];
+    const serversAfter = alone.result('serversAfter').servers || [];
+    report(serversBefore.length === 1 && serversAfter.length === 1 && serversAfter[0] !== serversBefore[0],
+        "the Restart Language Server command brings another server process of VSXcode's", `${serversBefore.length} before, ${serversAfter.length} after`);
+    report(alone.result('diagnosticsAfterRestart').matched === true && alone.result('hoverAfterRestart').count === 1 && !/could not start again/.test(alone.log),
+        'which serves the probe file again with no edit: its one error, and one hover result', `${alone.result('hoverAfterRestart').count} result(s)`);
     const aloneFiles = alone.result('files').files || [];
     report(aloneFiles.length > 0 && written(aloneFiles).length === 0, 'and nothing is generated in the workspace folder', written(aloneFiles).join(', '));
     await reportClosed(servedProcess(alone.log), foldersBefore);
@@ -892,7 +905,6 @@ async function checkInMemory(setup) {
     // ── What would regenerate Package.swift or write the settings block in package mode: a project-file change, a device pick ──
     foldersBefore = buildServerFolders();
     const picking = await openWindow(setup, 'a project-file change and a device pick', {
-        environment: inMemory,
         steps: [
             { do: 'open', file: 'One/Probe.swift' },
             { do: 'diagnostics', name: 'diagnostics', file: 'One/Probe.swift', lines: [simulatorLine], timeoutMs: 120000 },
@@ -913,18 +925,23 @@ async function checkInMemory(setup) {
     await reportClosed(servedProcess(picking.log), foldersBefore);
 
     // ── Package mode without the Swift extension: the package is generated, and nothing of that extension's is written ──
+    // The folder as an existing workspace of that kind has it: an outdated manifest of VSXcode's, and no settings.
+    // By that manifest this window and the next are in package mode.
+    for (const name of GENERATED) { fs.rmSync(path.join(setup.workspace, name), { recursive: true, force: true }); }
+    fs.writeFileSync(path.join(setup.workspace, 'Package.swift'), OUTDATED_MANIFEST);
     const packageAlone = await openWindow(setup, 'package mode without the Swift extension', {
         extensions: setup.extensionsWithoutSwift,
         steps: [
             { do: 'process', name: 'process' },
-            { do: 'waitForFile', name: 'package', file: 'Package.swift', timeoutMs: 120000 },
+            { do: 'waitForLog', name: 'configured', pattern: 'the Swift extension is not installed or not enabled', timeoutMs: 120000 },
             { do: 'wait', ms: 3000 },
             { do: 'files', name: 'files' }
         ]
     });
-    report(packageAlone.result('process').swiftExtension === false && packageAlone.result('process').inMemory === null,
-        'the window has no Swift extension and no variable');
-    report(packageAlone.result('package').found === true && hasPackage(setup), 'the workspace gets the generated Package.swift');
+    report(packageAlone.result('process').swiftExtension === false && PACKAGE_BY_MANIFEST.test(packageAlone.log),
+        "the window has no Swift extension and is in package mode by VSXcode's manifest");
+    report(packageAlone.result('configured').found === true && hasPackage(setup) && fs.readFileSync(path.join(setup.workspace, 'Package.swift'), 'utf8') !== OUTDATED_MANIFEST,
+        'the outdated Package.swift is regenerated');
     report(!(packageAlone.result('files').files || []).some((file) => file.startsWith('.vscode/')), "none of the Swift extension's settings is written",
         (packageAlone.result('files').files || []).filter((file) => file.startsWith('.vscode/')).join(', '));
     report(/the Swift extension is not installed or not enabled/.test(packageAlone.log) && !/could not write|restart failed/.test(packageAlone.log),
@@ -942,7 +959,7 @@ async function checkInMemory(setup) {
             { do: 'wait', ms: 2000 }
         ]
     });
-    report(serverBack.result('process').swiftExtension === true && serverBack.result('process').inMemory === null, 'the window has the Swift extension and no variable');
+    report(serverBack.result('process').swiftExtension === true && PACKAGE_BY_MANIFEST.test(serverBack.log), "the window has the Swift extension and is in package mode by VSXcode's manifest");
     report(serverBack.result('removed').found === true && !/destination arguments changed; restarting the language server|restart failed/.test(serverBack.log),
         'VSXcode removes the entry it wrote, and restarts nothing in that window');
     let backSettings = {};
@@ -955,38 +972,85 @@ async function checkInMemory(setup) {
         "and the Swift extension's server runs with the workspace's swift.buildArguments as they are now",
         `${servers.length} server(s); ${block.length} argument(s) in the settings; the first got ${(servers[0] || '').split(' ').length} word(s)`);
 
-    // ── The fallbacks: no SourceKit-LSP to find, then one that exits at once ──
-    const fallback = async (label, server, expected, reason) => {
-        // Each fallback has to generate on its own: whatever an earlier window generated goes first.
+    // ── Generate Package.swift in an in-memory window: the way into package mode ──
+    // After the package-mode windows: with the Swift extension there the command's settings pass also clears what says
+    // that VSXcode turned that extension's server off, which the window above needs. The folder holds nothing generated.
+    for (const name of GENERATED) { fs.rmSync(path.join(setup.workspace, name), { recursive: true, force: true }); }
+    foldersBefore = buildServerFolders();
+    const generating = await openWindow(setup, 'Generate Package.swift in an in-memory window', {
+        steps: [
+            { do: 'open', file: 'One/Probe.swift' },
+            { do: 'diagnostics', name: 'before', file: 'One/Probe.swift', lines: [simulatorLine], timeoutMs: 120000 },
+            { do: 'buildsSettled', name: 'settled' },
+            { do: 'command', name: 'generate', command: 'vsxcode.createFromXcodeproj' },
+            { do: 'servers', name: 'own' },
+            // Whatever VSXcode's client had reported for the file is gone with it.
+            { do: 'diagnostics', name: 'left', file: 'One/Probe.swift', lines: [], timeoutMs: 5000 },
+            { do: 'languageServers', name: 'servers', atLeast: 1, timeoutMs: 60000 },
+            { do: 'wait', ms: 2000 }
+        ]
+    });
+    report(IN_MEMORY_BY_RULE.test(generating.log) && generating.result('before').matched === true, "the window opens in in-memory mode, with the probe file's error from VSXcode's client");
+    report(/\[language\] in-memory mode ends: Package\.swift is generated on request/.test(generating.log) && (generating.result('own').servers || ['?']).length === 0,
+        "the command ends the mode: no server of VSXcode's runs after it", `${(generating.result('own').servers || []).length} server(s)`);
+    report(generating.result('left').matched === true, "and no entry of its client is left for the probe file",
+        (generating.result('left').found || []).map((entry) => `[${entry.source}] ${entry.message}`).join(' | '));
+    let generatedSettings = {};
+    try { generatedSettings = JSON.parse(fs.readFileSync(path.join(setup.workspace, '.vscode', 'settings.json'), 'utf8')); } catch { /* none written: My Mac has no block */ }
+    // Whatever destination the pick window stored: for a simulator or a device VSXcode's block, for My Mac none of its own.
+    const generatedBlock = Array.isArray(generatedSettings['swift.buildArguments']) ? generatedSettings['swift.buildArguments'] : [];
+    report(hasPackage(setup) && !/restart failed|could not write/.test(generating.log), "the manifest is written with VSXcode's marker, and the log holds no failed restart or write");
+    const generatedServers = generating.result('servers').servers || [];
+    report(generatedServers.length >= 1 && generatedServers.every((given) => (generatedBlock.length > 0 ? given.includes(generatedBlock.join(' ')) : !given.includes('-Xswiftc'))),
+        "the Swift extension's server comes up with the workspace's swift.buildArguments as the command left them",
+        `${generatedServers.length} server(s); ${generatedBlock.length} argument(s) in the settings`);
+    await reportClosed(servedProcess(generating.log), foldersBefore);
+    removeSwiftExtensionBuild(setup, generating);
+
+    // ── A toolchain without SourceKit-LSP, and a start that fails: none to find, then one that exits at once ──
+    const withShim = async (label, lookup, steps) => {
+        // Each opens the folder with nothing generated in it: whatever an earlier window generated goes first.
         for (const name of GENERATED) { fs.rmSync(path.join(setup.workspace, name), { recursive: true, force: true }); }
         const leftovers = written(filesUnder(setup.workspace));
         const before = buildServerFolders();
-        const window = await openWindow(setup, label, {
-            environment: { ...inMemory, PATH: `${setup.shim}:${process.env.PATH}`, VSXCODE_EDITOR_CHECK_SERVER: server },
-            steps: [
-                { do: 'waitForFile', name: 'package', file: 'Package.swift', timeoutMs: 120000 },
-                { do: 'wait', ms: 2000 }
-            ]
-        });
+        const window = await openWindow(setup, label, { environment: shimEnvironment(setup.shim, lookup), steps });
         report(leftovers.length === 0, 'the folder held nothing generated when the window opened', leftovers.join(', '));
-        report(expected.test(window.log), reason, (expected.exec(window.log)?.[0] || '').slice(0, 150));
-        report(window.result('package').found === true && hasPackage(setup), 'and the workspace gets the generated Package.swift');
         report(!/sourcekit-lsp \(process \d+\) serves|is running again/.test(window.log), 'no server of VSXcode runs');
         const left = [...buildServerFolders()].filter((name) => !before.has(name));
         report(left.length === 0, 'and no build server folder stays', left.join(', '));
+        return window;
     };
-    await fallback('no SourceKit-LSP to find', 'missing', /\[language\] in-memory mode needs sourcekit-lsp[^\n]*/,
-        'VSXcode says the mode needs sourcekit-lsp and stays with the package');
-    await fallback('a SourceKit-LSP that exits at once', 'broken', /\[language\] in-memory mode could not start: [^\n]*; using the generated package/,
-        'VSXcode says the start failed and goes back to the package');
+    const unfit = await withShim('no SourceKit-LSP to find', 'missing', [
+        { do: 'waitForFile', name: 'package', file: 'Package.swift', timeoutMs: 120000 },
+        { do: 'wait', ms: 2000 }
+    ]);
+    const byToolchain = /\[language\] package mode: in-memory mode needs sourcekit-lsp[^\n]*/;
+    report(byToolchain.test(unfit.log), 'VSXcode says that the in-memory mode needs sourcekit-lsp: the window is in package mode by its toolchain',
+        (byToolchain.exec(unfit.log)?.[0] || '').slice(0, 150));
+    report(unfit.result('package').found === true && hasPackage(setup), 'and the workspace gets the generated Package.swift, as on an older Xcode');
+
+    const failing = await withShim('a SourceKit-LSP that exits at once', 'broken', [
+        { do: 'waitForLog', name: 'failed', pattern: "VSXcode's language support could not start: ", timeoutMs: 120000 },
+        { do: 'wait', ms: 3000 },
+        { do: 'files', name: 'files' }
+    ]);
+    const failure = /\[language\] VSXcode's language support could not start: [^\n]*/;
+    report(IN_MEMORY_BY_RULE.test(failing.log) && failing.result('failed').found === true, 'in in-memory mode, VSXcode says why its own language support could not start',
+        (failure.exec(failing.log)?.[0] || '').slice(0, 150));
+    const failingFiles = failing.result('files').files || [];
+    report(failingFiles.length > 0 && written(failingFiles).length === 0 && !fs.existsSync(path.join(setup.workspace, 'Package.swift')),
+        'and nothing is generated in its place: no Package.swift, no settings file', written(failingFiles).join(', '));
 }
 
 async function checkPackage(setup) {
     const foldersBefore = buildServerFolders();
-    const { result, log } = await openWindow(setup, 'a first open, package mode', {
+    // The folder as an existing workspace has it: a manifest VSXcode generated some time ago.
+    fs.writeFileSync(path.join(setup.workspace, 'Package.swift'), OUTDATED_MANIFEST);
+    const { result, log } = await openWindow(setup, 'an existing workspace, package mode', {
         steps: [
             { do: 'process', name: 'process' },
-            { do: 'waitForFile', name: 'package', file: 'Package.swift', timeoutMs: 120000 },
+            // The settings are written right before the manifest.
+            { do: 'waitForLog', name: 'package', pattern: 'destination arguments changed', timeoutMs: 120000 },
             { do: 'wait', ms: 3000 },
             { do: 'loaded', name: 'loaded', modules: IN_MEMORY_MODULES },
             // What a build reports reaches the Problems view through VSXcode's own matcher.
@@ -998,15 +1062,16 @@ async function checkPackage(setup) {
             { do: 'problems', name: 'afterFixedBuild', file: path.basename(KIT), exactly: 0, timeoutMs: 20000 }
         ]
     });
-    report(result('process').inMemory === null, 'no variable reaches the extension host');
+    report(PACKAGE_BY_MANIFEST.test(log), "the window is in package mode by VSXcode's manifest in the folder", (/\[language\] (in-memory|package) mode: [^\n]*/.exec(log) || [])[0]);
     report(Array.isArray(result('loaded').loaded) && result('loaded').loaded.length === 0, "and the host loads none of the in-memory mode's modules",
         (result('loaded').loaded || []).map((file) => path.relative(REPO, file)).join(', '));
-    report(result('package').found === true && hasPackage(setup), 'the workspace gets the generated Package.swift');
+    report(result('package').found === true && hasPackage(setup) && fs.readFileSync(path.join(setup.workspace, 'Package.swift'), 'utf8') !== OUTDATED_MANIFEST,
+        'the outdated Package.swift is regenerated');
     let settings = {};
     try { settings = JSON.parse(fs.readFileSync(path.join(setup.workspace, '.vscode', 'settings.json'), 'utf8')); } catch { /* reported below */ }
     report(Array.isArray(settings['swift.buildArguments']) && settings['swift.buildArguments'].includes('-sdk'),
         'and the swift.buildArguments block');
-    report(log.length > 0 && !/\[language\]/.test(log), "VSXcode's log names no in-memory mode");
+    report(log.length > 0 && !/\[language\] (?!package mode: )/.test(log), "VSXcode's log holds nothing of the in-memory mode beyond the line that names the mode");
     const failedTasks = result('failedBuild').tasks || [];
     const reported = result('afterFailedBuild').found || [];
     report(failedTasks.some((task) => task.name === 'Build' && task.exitCode !== 0) && reported.length === 1 && reported[0].source === 'swiftc' && reported[0].severity === 0
@@ -1036,7 +1101,7 @@ async function main() {
         stop(`builds into ${setup.derivedDataBase} under its fixture's scheme names and deletes what it built: ${fixtureBuildFolders(setup).join(', ')} exist${fixtureBuildFolders(setup).length === 1 ? 's' : ''} there already. Remove or rename ${fixtureBuildFolders(setup).length === 1 ? 'it' : 'them'} first.`);
     }
     try {
-        await (IN_MEMORY ? checkInMemory(setup) : checkPackage(setup));
+        await (PACKAGE_RUN ? checkPackage(setup) : checkInMemory(setup));
     } finally {
         // The marker goes first: a waiting script of a stopped build ends with it.
         fs.rmSync(setup.marker, { force: true });

@@ -1,10 +1,8 @@
-import { execFile as execFileCallback } from 'child_process';
 import type { ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import { promises as fsp } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { promisify } from 'util';
 import * as vscode from 'vscode';
 import type {
     ClientCapabilities, DocumentSelector, DynamicFeature, ErrorHandler, FeatureState, LanguageClient, LanguageClientOptions,
@@ -26,12 +24,9 @@ import {
 import type { CoreDataTarget } from '../utils/coreDataCodegen';
 import { derivedDataBasePath, derivedDataPathForScheme, indexPathForWorkspace, productDirForDestination, productsRootForScheme } from '../utils/destination';
 import type { UserActivity } from '../utils/userActivity';
-import { compareVersions, detectSwiftToolsVersion, isXcodeFirstLaunchComplete } from '../utils/version';
+import type { LanguageToolchain } from '../utils/languageMode';
+import { isXcodeFirstLaunchComplete } from '../utils/version';
 
-const execFile = promisify(execFileCallback);
-
-/** The first toolchain whose SourceKit-LSP was measured with VSXcode's build server. */
-const MINIMUM_SWIFT_VERSION = '6.4';
 /** SourceKit-LSP's scheme for the documents it generates (interfaces, macro expansions). */
 const SERVER_SCHEME = 'sourcekit-lsp';
 /** Their scheme in the editor: VSXcode's own, since the Swift extension's content provider owns `sourcekit-lsp`. */
@@ -51,11 +46,6 @@ const LOOK_AGAIN_MS = [250, 1000];
 /** What a build's output for the editor doesn't depend on: changes there don't make it older. */
 const NOT_BUILD_INPUT_FOLDERS: ReadonlySet<string> = new Set(['.git', 'xcuserdata']);
 const NOT_BUILD_INPUT_FILES: ReadonlySet<string> = new Set(['.DS_Store']);
-
-export interface LanguageToolchain {
-    sourcekitLSP: string;
-    swiftVersion: string;
-}
 
 /** What the build graph is computed for. */
 export interface LanguageSelection {
@@ -109,22 +99,6 @@ export interface LanguageSupport {
      * folder; resolves once the build's and the server's processes are gone, within the time a closing window gives.
      */
     stop(): Promise<void>;
-}
-
-/** The selected toolchain when it has Swift 6.4 or later and a sourcekit-lsp; otherwise logs why and gives undefined. */
-export async function inMemoryToolchain(log: (message: string) => void): Promise<LanguageToolchain | undefined> {
-    const swiftVersion = await detectSwiftToolsVersion();
-    if (!swiftVersion || compareVersions(swiftVersion, MINIMUM_SWIFT_VERSION) < 0) {
-        log(`[language] in-memory mode needs Swift ${MINIMUM_SWIFT_VERSION} or later; the selected toolchain has ${swiftVersion ? `Swift ${swiftVersion}` : 'no readable Swift version'}`);
-        return undefined;
-    }
-    try {
-        const { stdout } = await execFile('xcrun', ['--find', 'sourcekit-lsp'], { encoding: 'utf8' });
-        return { sourcekitLSP: stdout.trim(), swiftVersion };
-    } catch (error) {
-        log(`[language] in-memory mode needs sourcekit-lsp: ${(error as { message?: string }).message || String(error)}`);
-        return undefined;
-    }
 }
 
 // vscode.Uri does not round-trip a query that holds both `=` and `%3D`, which SourceKit-LSP's URIs do; Node's URL does.
