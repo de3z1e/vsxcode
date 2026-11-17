@@ -531,7 +531,7 @@ const SCENARIOS = [
         }
     },
     {
-        name: 'SwiftPM project, kept, and the Swift extension appears: still nothing changes',
+        name: 'SwiftPM project, kept: a device pick, the build-task wizard and the Swift extension appearing write nothing',
         run() {
             const expect = expectations('kept');
             const simulator = availableSimulatorName();
@@ -559,7 +559,34 @@ const SCENARIOS = [
             expect.that(of(appeared, 'setting').length === 0, `settings written: ${of(appeared, 'setting').map((event) => event.key)}`);
             const after = changedFiles(initial, hashFiles(workspace.root));
             expect.that(after.length === 0, `files changed: ${after}`);
-            return { workspace, problems: expect.problems, logs: [open, picked, appeared] };
+
+            // The same pick with the Swift extension there, whose settings VSXcode could write.
+            const withIt = makeWorkspace('swiftpm');
+            fs.writeFileSync(withIt.statePath, JSON.stringify({ buildTaskConfig: stored }));
+            // With an iOS deployment target, so that a simulator has arguments to be written: the fixture's project is for the Mac alone.
+            const projectPath = path.join(withIt.root, 'SampleKit.xcodeproj', 'project.pbxproj');
+            const forMac = 'MACOSX_DEPLOYMENT_TARGET = 10.13;';
+            const project = fs.readFileSync(projectPath, 'utf8');
+            expect.that(project.includes(forMac), "the fixture's project has no macOS deployment target to add an iOS one to");
+            fs.writeFileSync(projectPath, project.split(forMac).join(`${forMac}\n\t\t\t\tIPHONEOS_DEPLOYMENT_TARGET = 15.0;`));
+            const before = hashFiles(withIt.root);
+            // The build-task wizard chooses a destination too; its scheme question comes only for a project with several.
+            const [, pickedWithIt, configured] = runSteps(withIt, [
+                { kind: 'activate', answers: [KEEP] },
+                { kind: 'command', id: 'vsxcode.sidebar.selectSimulator', inputs: simulator ? [simulator] : [] },
+                { kind: 'command', id: 'vsxcode.generateBuildTasks', inputs: simulator && stored ? [simulator, stored.schemeName] : [] }
+            ]);
+            for (const [what, result] of [['the device pick', pickedWithIt], ['the build-task wizard', configured]]) {
+                checkNoCrash(result, expect);
+                expect.that(of(result, 'state').some((event) => event.key === 'buildTaskConfig'), `with the Swift extension there, ${what} stored nothing`);
+                expect.that(of(result, 'setting').length === 0, `with the Swift extension there, ${what} wrote ${of(result, 'setting').map((event) => event.key)}`);
+                expect.that(of(result, 'command').length === 0, `and ran ${of(result, 'command').map((event) => event.id)}`);
+            }
+            const afterWithIt = changedFiles(before, hashFiles(withIt.root));
+            expect.that(afterWithIt.length === 0, `files changed: ${afterWithIt}`);
+            fs.rmSync(withIt.root, { recursive: true, force: true });
+            fs.rmSync(withIt.statePath, { force: true });
+            return { workspace, problems: expect.problems, logs: [open, picked, appeared, pickedWithIt, configured] };
         }
     },
     {

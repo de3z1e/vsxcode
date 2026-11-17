@@ -679,7 +679,7 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
     }
 }
 
-async function configureBuildTasks(rootPath: string, workspaceState: vscode.Memento, logger: (message: string) => void): Promise<void> {
+async function configureBuildTasks(rootPath: string, workspaceState: vscode.Memento, logger: (message: string) => void, managesWorkspace: () => boolean): Promise<void> {
     const entries = await fsp.readdir(rootPath, { withFileTypes: true });
     const xcodeProjects = entries.filter(
         (entry) => entry.isDirectory() && entry.name.endsWith('.xcodeproj')
@@ -836,7 +836,10 @@ async function configureBuildTasks(rootPath: string, workspaceState: vscode.Meme
 
     await workspaceState.update('buildTaskConfig', buildTaskConfig);
     refreshLanguageSupport('[build-tasks]');
-    await configureSourceKitLSP(buildTaskConfig.destinationType ?? 'simulator', parseDeploymentTargets(pbxContents), logger);
+    // Asked now, after the questions: in a workspace kept as a SwiftPM package the selection is stored and no settings are written.
+    if (managesWorkspace()) {
+        await configureSourceKitLSP(buildTaskConfig.destinationType ?? 'simulator', parseDeploymentTargets(pbxContents), logger);
+    }
 
     vscode.window.showInformationMessage(
         `Build tasks configured for ${selectedTarget.name} on ${simulatorPick.label}`
@@ -1739,7 +1742,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 if (!workspaceFolders || workspaceFolders.length === 0) {
                     throw new Error('Open a workspace folder before running this command.');
                 }
-                await configureBuildTasks(workspaceFolders[0].uri.fsPath, context.workspaceState, log);
+                await configureBuildTasks(workspaceFolders[0].uri.fsPath, context.workspaceState, log, () => workspaceManaged);
                 sidebarProvider.refresh();
             } catch (error) {
                 const message = (error as { message?: string }).message as string;
@@ -2087,7 +2090,8 @@ export function activate(context: vscode.ExtensionContext): void {
                     destinationType: pick.destinationType,
                 });
                 const updated = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
-                if (updated) { await reconfigureSourceKitLSP(projectRoot, updated, log); }
+                // A workspace kept as a SwiftPM package can hold a selection from before: store the pick, write no settings.
+                if (updated && workspaceManaged) { await reconfigureSourceKitLSP(projectRoot, updated, log); }
             }
         }
     );
