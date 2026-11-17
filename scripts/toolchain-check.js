@@ -209,6 +209,62 @@ function checkDevicectlParsing() {
     report(same(parsePhysicalDevices({ result: { devices: 'nope' } }), []), 'malformed devices list → no devices');
 }
 
+// ── A device's development services ──────────────────────────────────────────────────
+//
+// What `devicectl device info ddiServices --no-auto-mount-ddis` wrote for a phone a build could name, for one whose
+// services were not there, and for one that failed outright (Xcode 27.2, 2026-11-17); placeholders for every value.
+
+async function checkDeviceServices() {
+    console.log('whether a device can be built for');
+    const { parseDDIServicesUsable, createDeviceServicesQuestion } = require(path.join(OUT, 'utils/simulator.js'));
+    const same = (actual, expected) => JSON.stringify(actual) === JSON.stringify(expected);
+    const usable = {
+        info: { commandType: 'devicectl.device.info.ddiServices', jsonVersion: 5, outcome: 'success' },
+        result: {
+            ddiMetadata: { contentIsCompatible: true, developmentRevision: 0, isCryptexDDI: true, isUsable: true, platform: 'iOS', variant: 'external' },
+            deviceIdentifier: 'CORE0000-0000-4000-8000-000000000001'
+        }
+    };
+    report(parseDDIServicesUsable(usable) === true, 'a result that says the services are usable → yes');
+    report(parseDDIServicesUsable({ info: usable.info, result: { deviceIdentifier: 'CORE0000-0000-4000-8000-000000000002' } }) === false,
+        'a result without the metadata (services not there, nothing mounted) → no');
+    report(parseDDIServicesUsable({ ...usable, result: { ...usable.result, ddiMetadata: { ...usable.result.ddiMetadata, isUsable: false } } }) === false, 'metadata that says not usable → no');
+    report(parseDDIServicesUsable({ error: { code: 12040, domain: 'com.apple.dt.CoreDeviceError' } }) === false, 'an error with no result → no');
+    report([null, undefined, 'text', [], { result: 'nope' }, { result: { ddiMetadata: { isUsable: 'true' } } }].every((document) => parseDDIServicesUsable(document) === false),
+        'anything else → no');
+
+    // The question: one at a time per device, its answer used for 5 s more.
+    let now = 0;
+    const calls = [];
+    const pending = [];
+    const question = createDeviceServicesQuestion((id) => new Promise((resolve, reject) => { calls.push(id); pending.push({ id, resolve, reject }); }), () => now);
+    const turn = () => new Promise((resolve) => setImmediate(resolve));
+    const first = question('A');
+    const second = question('A');
+    const other = question('B');
+    await turn();
+    report(same(calls, ['A', 'B']), 'questions about one device asked while one is under way share it; another device gets its own', calls.join(', '));
+    pending.find((entry) => entry.id === 'A').resolve(true);
+    pending.find((entry) => entry.id === 'B').resolve(false);
+    report(same(await Promise.all([first, second, other]), [true, true, false]), 'each device gets its own answer');
+    now = 4999;
+    report(await question('A') === true && await question('B') === false && same(calls, ['A', 'B']), 'an answer serves the questions about its device that come within 5 s after it');
+    now = 5001;
+    const later = question('A');
+    await turn();
+    report(same(calls, ['A', 'B', 'A']), 'after that the device is asked again');
+    pending[2].reject(new Error('devicectl failed'));
+    report(await later === false, 'a question that fails reads as no');
+    const again = question('A');
+    await turn();
+    report(same(calls, ['A', 'B', 'A']) && await again === false, 'and that answer too is used for 5 s');
+
+    // The real question, about an id that names no device: devicectl ends with an error.
+    const began = Date.now();
+    const real = await createDeviceServicesQuestion()('00000000-0000-0000-0000-000000000000');
+    report(real === false, 'the real question, asked about an id that names no device, reads as no', `${Date.now() - began} ms`);
+}
+
 // ── Supported Swift language modes ───────────────────────────────────────────────────
 //
 // Swift 6.4 renamed the option in the note `swiftc -swift-version invalid` rejects with, so both wordings must parse.
@@ -327,6 +383,7 @@ async function checkPrepareDeviceSupport() {
 async function main() {
     checkHelpers();
     checkDevicectlParsing();
+    await checkDeviceServices();
     checkSwiftVersionParsing();
     const installed = XCODE_APPS.filter((app) => fs.existsSync(path.join(app, 'Contents', 'Developer')));
     if (installed.length === 0) {

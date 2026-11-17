@@ -32,6 +32,9 @@
  * open: whoever awaits its answer keeps waiting, until a `releaseNotices` step answers every open notice with its
  * `releaseWith` (or closes it without a choice). An `extensions` step can also make extensions go (`disappear`).
  *
+ * What the extension runs through the shell (`/bin/zsh -c`, as its background builds are run) is recorded with its
+ * command line, as `shell` events.
+ *
  * Settings: `getConfiguration(…).get` gives the value the fixture's `.vscode/settings.json` holds, else the fallback;
  * an `update` is recorded with its value, or as a removal, and never written; `failingSettings` names the settings
  * whose update is refused in VS Code's words.
@@ -405,6 +408,14 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
     };
     require.cache.vscode = { id: 'vscode', filename: 'vscode', loaded: true, exports: vscode };
     process.on('unhandledRejection', (reason) => record('rejection', { reason: String((reason && reason.stack) || reason) }));
+
+    // What the extension runs through the shell: its background builds, by their command lines.
+    const childProcess = require('child_process');
+    const spawnProcess = childProcess.spawn;
+    childProcess.spawn = function (command, args, ...rest) {
+        if (command === '/bin/zsh' && Array.isArray(args) && args[0] === '-c') { record('shell', { commandLine: String(args[1]) }); }
+        return spawnProcess.call(this, command, args, ...rest);
+    };
 
     const context = {
         subscriptions: [],

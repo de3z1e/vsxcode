@@ -51,7 +51,7 @@ const { createPrepare, runBackgroundBuild } = require(path.join(OUT, 'buildServe
 const { createDriverReader } = require(path.join(OUT, 'buildServer/xcodeArguments.js'));
 const { UserActivity } = require(path.join(OUT, 'utils/userActivity.js'));
 const { TaskTerminal } = require(path.join(OUT, 'providers/taskProvider.js'));
-const { backgroundBuildCommandLine, buildCommandLine, buildForTestingCommandLine } = require(path.join(OUT, 'generators/buildTasks.js'));
+const { backgroundBuildAllowed, backgroundBuildCommandLine, buildCommandLine, buildForTestingCommandLine, builtAppSignaturePath } = require(path.join(OUT, 'generators/buildTasks.js'));
 
 let failures = 0;
 function report(ok, label, detail) {
@@ -76,9 +76,16 @@ const processesNamed = (text) => spawnSync('pgrep', ['-f', text], { encoding: 'u
  * A coordinator whose build the check starts and ends by hand. A change counts as reported late for `lateReportMs`
  * after a build's end: none by default, so that a change made right after a build is one made outside it.
  */
-function coordinator({ output = false, action = 'build', lateReportMs = 0, reads = false } = {}) {
-    const state = { output, busy: false, firstLaunch: true, command: { commandLine: 'the build', action, productsFolder: '/products' }, builds: [], looks: 0, log: [], during: undefined, readers: [] };
+function coordinator({ output = false, action = 'build', lateReportMs = 0, reads = false, question = false, slowFirstLaunch = false } = {}) {
+    const state = {
+        output, busy: false, firstLaunch: true, command: { commandLine: 'the build', action, productsFolder: '/products' }, builds: [], looks: 0, log: [], during: undefined, readers: [],
+        // With `question`, each asking of the destination's conditions waits here until the check answers it; with
+        // `slowFirstLaunch`, so does each first-launch check.
+        questions: [], firstLaunches: []
+    };
     const prepare = createPrepare({
+        allowed: question === 'rejects' ? () => Promise.reject(new Error('the question failed'))
+            : question ? () => new Promise((resolve) => { state.questions.push(resolve); }) : undefined,
         // With `reads`, each build's output goes through the reader the language support uses; `'failing'` gives one
         // that fails when it is asked for, `'failing at the end'` one that fails when told that the build has ended.
         output: reads ? () => {
@@ -97,7 +104,7 @@ function coordinator({ output = false, action = 'build', lateReportMs = 0, reads
         build: () => state.command,
         cwd: '/',
         busy: () => state.busy,
-        firstLaunchComplete: async () => state.firstLaunch,
+        firstLaunchComplete: slowFirstLaunch ? () => new Promise((resolve) => { state.firstLaunches.push(resolve); }) : async () => state.firstLaunch,
         lookAgain: () => { state.looks += 1; },
         log: (message) => state.log.push(message),
         hasOutput: () => state.output,
@@ -299,6 +306,8 @@ async function checkCoordinator() {
         // One change by the user while a build ran: the follow-up sees none and is simply current.
         const { state, prepare } = coordinator({ output: true });
         await prepare.prepare();
+        // The request is answered before the owed build starts: the checks before a start run beside the reply.
+        await ticks();
         prepare.changed(true);
         state.builds[0].end();
         await ticks();
@@ -374,7 +383,7 @@ async function checkCoordinator() {
         state.command = undefined;
         const request = watch(prepare.prepare());
         await ticks();
-        report(request.done && state.builds.length === 0, 'with no background build (no selection, My Mac, a device) a request is answered at once');
+        report(request.done && state.builds.length === 0, 'with no background build (no selection, a test target on My Mac or a device) a request is answered at once');
         prepare.userEnded('build', undefined, true);
         await ticks();
         report(state.builds.length === 0 && state.looks === 1, "and a build of the user's still asks the files to look again, with nothing owed");
@@ -389,6 +398,130 @@ async function checkCoordinator() {
         prepare.settle();
         await ticks();
         report(state.builds.length === 0, 'and nothing owed is built');
+    }
+
+    console.log("a destination's conditions (My Mac, a device)");
+    {
+        const { state, prepare } = coordinator({ output: true, question: true });
+        const request = watch(prepare.prepare());
+        await ticks();
+        report(request.done && state.questions.length === 1 && state.builds.length === 0,
+            'a request that has output to use is answered before the question is', `${state.questions.length} question(s) open, ${state.builds.length} build(s)`);
+        state.questions[0](false);
+        await ticks();
+        report(state.builds.length === 0 && state.looks === 0, 'while the answer is no, nothing is built');
+        const again = watch(prepare.prepare());
+        await ticks();
+        state.questions[1](true);
+        await ticks();
+        report(again.done && state.builds.length === 1, 'with yes, the build that is owed starts', `${state.builds.length} build(s)`);
+        state.builds[0].end();
+        await ticks();
+        report(state.looks === 1, 'and open files look again when it has ended');
+    }
+    {
+        const { state, prepare } = coordinator({ output: true, question: true });
+        const first = watch(prepare.prepare());
+        const second = watch(prepare.prepare());
+        await ticks();
+        state.questions.forEach((answer) => answer(true));
+        await ticks();
+        report(first.done && second.done && state.questions.length === 2 && state.builds.length === 1,
+            'two requests answered while a question is open start one owed build, not two', `${state.builds.length} build(s)`);
+    }
+    {
+        const { state, prepare } = coordinator({ output: true, question: true, slowFirstLaunch: true });
+        const request = watch(prepare.prepare());
+        await ticks();
+        report(request.done && state.firstLaunches.length === 1 && state.questions.length === 0 && state.builds.length === 0,
+            'nor does that request wait for a first-launch check that takes long');
+        state.firstLaunches[0](true);
+        await ticks();
+        report(state.questions.length === 1 && state.builds.length === 0, 'the question comes after that check');
+        state.questions[0](true);
+        await ticks();
+        report(state.builds.length === 1, 'and the owed build starts after both', `${state.builds.length} build(s)`);
+    }
+    {
+        const { state, prepare } = coordinator({ output: true, question: 'rejects' });
+        const request = watch(prepare.prepare());
+        await ticks();
+        report(request.done && state.builds.length === 0 && state.log.some((line) => /could not be asked: the question failed/.test(line)),
+            'a question that fails counts as no, and the log says so');
+    }
+    {
+        const { state, prepare } = coordinator({ output: true, question: true });
+        await prepare.prepare();
+        await ticks();
+        state.busy = true;
+        state.questions[0](true);
+        await ticks();
+        report(state.builds.length === 0, "a build of the user's that begins while the question is open keeps the background build from starting");
+    }
+    {
+        const { state, prepare } = coordinator({ output: true, question: true });
+        await prepare.prepare();
+        await ticks();
+        state.command = { ...state.command, commandLine: 'the build for another destination' };
+        state.questions[0](true);
+        await ticks();
+        report(state.builds.length === 0, 'an answer for a selection that has changed meanwhile starts nothing: the next request asks for the new one');
+    }
+    {
+        const { state, prepare } = coordinator({ output: true, question: true, slowFirstLaunch: true });
+        await prepare.prepare();
+        await ticks();
+        state.command = { ...state.command, commandLine: 'the build for another destination' };
+        state.firstLaunches[0](true);
+        await ticks();
+        report(state.questions.length === 0 && state.builds.length === 0,
+            'a selection that changes before the conditions are asked is not asked about: an answer belongs to the command it lets start');
+    }
+    {
+        const { state, prepare } = coordinator({ output: true, question: true });
+        prepare.changed();
+        prepare.settle();
+        await ticks();
+        report(state.questions.length === 1 && state.builds.length === 0, "the look after the user's activity ends asks the question too");
+        state.questions[0](false);
+        await ticks();
+        prepare.settle();
+        await ticks();
+        state.questions[1](true);
+        await ticks();
+        report(state.builds.length === 1, 'and starts the owed build on a yes', `${state.builds.length} build(s)`);
+    }
+    {
+        const { state, prepare } = coordinator({ question: true });
+        const request = watch(prepare.prepare());
+        await ticks();
+        report(!request.done && state.questions.length === 1, 'with nothing built, a request asks before it is answered');
+        state.questions[0](false);
+        await ticks();
+        report(request.done && state.builds.length === 0, 'and a no answers it with no build');
+    }
+    {
+        const { state, prepare } = coordinator({ slowFirstLaunch: true });
+        const request = watch(prepare.prepare());
+        await ticks();
+        report(!request.done && state.builds.length === 0, 'with nothing built, a request still waits for the first-launch check');
+        state.firstLaunches[0](true);
+        await ticks();
+        report(!request.done && state.builds.length === 1, 'and then for the build, as before');
+        state.builds[0].end();
+        await ticks();
+        report(request.done, 'which answers it');
+    }
+    {
+        const { state, prepare } = coordinator({ output: true, question: true });
+        prepare.changed();
+        const started = prepare.userStarting();
+        prepare.userEnded('build', started.token, true);
+        await ticks();
+        const request = watch(prepare.prepare());
+        await ticks();
+        report(request.done && state.questions.length === 0 && state.builds.length === 0,
+            "the user's own Build that ran to its end makes the output current, with no question asked");
     }
 
     console.log('what a build prints');
@@ -718,8 +851,58 @@ function checkCommandLine() {
     const tests = backgroundBuildCommandLine({ ...simulator, targetName: 'MyAppTests' }, true);
     report(tests?.commandLine === buildForTestingCommandLine({ ...simulator, targetName: 'MyAppTests' }) && tests.action === 'build-for-testing',
         "for a test target the Build for Testing task's own", tests?.commandLine);
-    report(backgroundBuildCommandLine({ ...simulator, destinationType: 'device', deviceIdentifier: 'A0000000-0000-0000-0000-000000000002' }, false) === undefined, 'there is none for a physical device');
-    report(backgroundBuildCommandLine({ ...simulator, simulatorDevice: 'My Mac', simulatorUdid: '', destinationType: 'mac' }, false) === undefined, 'nor for My Mac');
+    // My Mac and a physical device: the Build task's own without the flag that lets xcodebuild talk to the developer site.
+    const FLAG = ' -allowProvisioningUpdates';
+    const device = { ...simulator, simulatorDevice: 'My iPhone', simulatorUdid: '00000000-0000000000000002', destinationType: 'device', isPhysicalDevice: true, deviceIdentifier: 'A0000000-0000-0000-0000-000000000002' };
+    const mac = { ...simulator, simulatorDevice: 'My Mac', simulatorUdid: '', destinationType: 'mac' };
+    for (const [label, config] of [['a physical device', device], ['My Mac', mac]]) {
+        const own = buildCommandLine(config);
+        const background = backgroundBuildCommandLine(config, false);
+        report(own.split(FLAG).length === 2 && background?.commandLine === own.replace(FLAG, '') && background.action === 'build',
+            `for ${label} it is the Build task's own without the provisioning flag`, background?.commandLine);
+        report(backgroundBuildCommandLine({ ...config, targetName: 'MyAppTests' }, true) === undefined, `and there is none for a test target on ${label}`);
+    }
+    report(/ -destination "id=00000000-0000000000000002" /.test(backgroundBuildCommandLine(device, false)?.commandLine || ''), 'a device is named as the Build task names it');
+    report(/&& touch -c ".*\/Debug\/MyApp\.app"$/.test(backgroundBuildCommandLine(mac, false)?.commandLine || ''), "My Mac's keeps the touch of the built app");
+}
+
+async function checkConditions() {
+    console.log('whether a build may start for My Mac or a device');
+    const base = { projectFile: 'MyApp.xcodeproj', schemeName: 'MyApp', targetName: 'MyApp', productName: 'MyApp' };
+    const simulator = { ...base, simulatorDevice: 'iPhone', simulatorUdid: '00000000-0000-0000-0000-000000000001', destinationType: 'simulator' };
+    const device = { ...base, simulatorDevice: 'My iPhone', simulatorUdid: '00000000-0000000000000002', destinationType: 'device', isPhysicalDevice: true, deviceIdentifier: 'A0000000-0000-0000-0000-000000000002' };
+    const mac = { ...base, simulatorDevice: 'My Mac', simulatorUdid: '', destinationType: 'mac' };
+    report(builtAppSignaturePath(simulator) === undefined
+        && String(builtAppSignaturePath(mac)).endsWith('/MyApp/Build/Products/Debug/MyApp.app/Contents/_CodeSignature/CodeResources')
+        && String(builtAppSignaturePath(device)).endsWith('/MyApp/Build/Products/Debug-iphoneos/MyApp.app/_CodeSignature/CodeResources'),
+        "the signature is looked for in the built app: under Contents for My Mac, at the bundle's top for a device, nowhere for a simulator");
+    /** What one decision asked, and its answer. */
+    const decide = async (config, signed, usable) => {
+        const asked = { files: [], devices: [] };
+        const answer = await backgroundBuildAllowed(config, {
+            exists: (file) => { asked.files.push(file); return signed; },
+            servicesUsable: async (id) => { asked.devices.push(id); return usable; }
+        });
+        return { answer, asked };
+    };
+    const noWords = (why) => typeof why === 'string' && why.length > 0 && !/background build/.test(why);
+    let { answer, asked } = await decide(simulator, false, false);
+    report(answer.allowed === true && asked.files.length === 0 && asked.devices.length === 0, 'a simulator has no conditions, and nothing is asked');
+    ({ answer, asked } = await decide(mac, false, true));
+    report(answer.allowed === false && noWords(answer.why) && /My Mac/.test(answer.why) && asked.devices.length === 0,
+        'My Mac with no signed app: no, with the reason', answer.why);
+    ({ answer, asked } = await decide(mac, true, false));
+    report(answer.allowed === true && asked.files.length === 1 && asked.files[0] === builtAppSignaturePath(mac) && asked.devices.length === 0,
+        'My Mac with a signed app: yes, and no device is asked');
+    ({ answer, asked } = await decide(device, false, true));
+    report(answer.allowed === false && noWords(answer.why) && asked.devices.length === 0, 'a device with no signed app: no, and the device is not asked', answer.why);
+    ({ answer, asked } = await decide(device, true, false));
+    report(answer.allowed === false && noWords(answer.why) && /development services/.test(answer.why) && asked.devices.join() === 'A0000000-0000-0000-0000-000000000002',
+        'a device with a signed app whose services are not usable: no, asked by its CoreDevice id', answer.why);
+    ({ answer, asked } = await decide(device, true, true));
+    report(answer.allowed === true && answer.why === undefined, 'a device with a signed app and usable services: yes');
+    ({ answer, asked } = await decide({ ...device, deviceIdentifier: undefined }, true, true));
+    report(answer.allowed === true && asked.devices.join() === '00000000-0000000000000002', 'a selection without a CoreDevice id is asked by its UDID');
 }
 
 (async () => {
@@ -728,6 +911,7 @@ function checkCommandLine() {
     await checkActivity();
     await checkTerminal();
     checkCommandLine();
+    await checkConditions();
     if (failures > 0) {
         console.log(`\n${failures} prepare check failure(s).`);
         process.exit(1);

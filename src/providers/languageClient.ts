@@ -84,6 +84,11 @@ export interface LanguageSupportOptions {
      * target: the Build button's own command line and its action. Nothing when none is to run.
      */
     backgroundBuild: (testTarget: boolean) => { commandLine: string; action: 'build' | 'build-for-testing' } | undefined;
+    /**
+     * Whether that build may start now for the stored selection, and why not: My Mac and a device set conditions. Asked
+     * when a build would start; it may ask a device, which takes a moment or seconds.
+     */
+    backgroundBuildAllowed?: () => Promise<{ allowed: boolean; why?: string }>;
     log: (message: string) => void;
 }
 
@@ -482,7 +487,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     let model = first.model;
     let stopped = false;
 
-    /** The Build button's build for the stored selection, where a simulator is selected. */
+    /** The Build button's build for the stored selection, where it has one to run in the background. */
     const backgroundBuild = (): BackgroundBuild | undefined => {
         const selection = options.selection();
         if (!selection) {
@@ -524,8 +529,24 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             }
         };
     };
+    // What the conditions last answered, so that the log says each change once and not each question.
+    let lastAllowed: string | undefined;
+    const backgroundBuildAllowed = async (): Promise<boolean> => {
+        const answer = options.backgroundBuildAllowed ? await options.backgroundBuildAllowed() : { allowed: true };
+        const said = answer.allowed ? '' : answer.why ?? 'nothing is built in the background now';
+        if (said !== lastAllowed) {
+            if (said !== '') {
+                log(`[language] ${said}`);
+            } else if (lastAllowed !== undefined) {
+                log('[language] building in the background is possible again');
+            }
+            lastAllowed = said;
+        }
+        return answer.allowed;
+    };
     const preparing = createPrepare({
         build: backgroundBuild,
+        allowed: backgroundBuildAllowed,
         cwd: root,
         // A debug session reads the object files and binaries a build rewrites.
         busy: () => options.userActivity.active || vscode.debug.activeDebugSession !== undefined,

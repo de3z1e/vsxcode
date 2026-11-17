@@ -60,17 +60,19 @@ export function productDirForDestination(dest: DestinationType): string {
 
 /**
  * The destination tokens for an xcodebuild invocation. Never `-sdk`: it overrides SDKROOT on every target, package
- * macros included, and a macro built for the simulator can't run on the Mac.
+ * macros included, and a macro built for the simulator can't run on the Mac. Without `provisioning` the flag that
+ * lets xcodebuild talk to the developer site is left out, for a build the user did not start.
  */
-export function xcodebuildDestinationFlags(config: BuildTaskConfig): string[] {
+export function xcodebuildDestinationFlags(config: BuildTaskConfig, provisioning: boolean = true): string[] {
     const dest = getDestinationType(config);
+    const provisioningFlag = provisioning ? ['-allowProvisioningUpdates'] : [];
     if (dest === 'mac') {
-        return [`-destination 'platform=macOS'`, '-allowProvisioningUpdates'];
+        return [`-destination 'platform=macOS'`, ...provisioningFlag];
     }
     const udid = config.simulatorUdid || config.simulatorDevice;
     const flags = [`-destination "id=${udid}"`];
     if (dest === 'device') {
-        flags.push('-allowProvisioningUpdates');
+        flags.push(...provisioningFlag);
     }
     return flags;
 }

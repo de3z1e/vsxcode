@@ -99,6 +99,12 @@ export interface PrepareOptions {
     busy(): boolean;
     /** Whether Xcode is set up; no build can run before that. */
     firstLaunchComplete(): Promise<boolean>;
+    /**
+     * Whether this build may start now, where its destination sets conditions (My Mac and a device: something of the
+     * user's built and signed there, a device whose development services are usable). Asked after the first-launch
+     * check; it can take seconds, so a request that has output to use is answered before it. Without it, yes.
+     */
+    allowed?: (build: BackgroundBuild) => Promise<boolean>;
     /** A build no request waited for ended, or one of the user's did: open files are to look at the output again. */
     lookAgain(): void;
     log(message: string): void;
@@ -115,9 +121,10 @@ export interface PrepareOptions {
 export interface Prepare {
     /**
      * What one prepare request of SourceKit-LSP waits for. Answered at once while something of the user's is under
-     * way, while the output is current, when there is no build to run, and when output of an earlier build exists
-     * (an owed build then brings it up to date and open files look again when it has ended). Only with nothing built
-     * yet does the request wait for the build. Never rejects.
+     * way, while the output is current, when there is no build to run, and when output of an earlier build exists:
+     * what a start depends on (Xcode set up, the destination's conditions) is then asked beside the reply, and an
+     * owed build brings the output up to date, after which open files look again. Only with nothing built yet does
+     * the request wait: for those checks and for the build. Never rejects.
      */
     prepare(): Promise<void>;
     /** How many prepare requests there have been. */
@@ -180,6 +187,8 @@ export function createPrepare(options: PrepareOptions): Prepare {
     let disposed = false;
 
     const isCurrent = (): boolean => builtAt === changes;
+    /** The build under way, read anew: after an await it may be another than before. */
+    const runningNow = (): Running | undefined => running;
     const build = (): BackgroundBuild | undefined => {
         try {
             return options.build();
@@ -245,34 +254,46 @@ export function createPrepare(options: PrepareOptions): Prepare {
         return entry;
     };
 
-    const settle = (): void => {
-        if (disposed || options.busy() || isCurrent() || running || !build()) {
+    /** Whether a build may start: Xcode is set up, and the destination's conditions hold. Takes a moment, or seconds; never rejects. */
+    const mayStart = async (command: BackgroundBuild): Promise<boolean> => {
+        try {
+            if (!(await options.firstLaunchComplete())) {
+                return false;
+            }
+            // Asked only for this command's selection, so an answer always belongs to the command it lets start.
+            if (build()?.commandLine !== command.commandLine) {
+                return false;
+            }
+            return options.allowed ? await options.allowed(command) : true;
+        } catch (error) {
+            options.log(`[language] whether to build in the background could not be asked: ${(error as { message?: string }).message || String(error)}`);
+            return false;
+        }
+    };
+
+    /** Starts the owed build once the checks allow it; the state is read again after them, since they take a while. */
+    const startOwed = async (asked: BackgroundBuild, why: string): Promise<void> => {
+        if (!(await mayStart(asked))) {
             return;
         }
-        void options.firstLaunchComplete().then((complete) => {
-            // Looked at again: the check took a moment.
-            const command = complete && !disposed && !options.busy() && !isCurrent() && !running ? build() : undefined;
-            if (command) {
-                start(command, true, 'your build or run ended and the workspace changed meanwhile');
-            }
-        }, () => undefined);
+        const command = !disposed && !options.busy() && !isCurrent() && !running ? build() : undefined;
+        if (command && command.commandLine === asked.commandLine) {
+            start(command, true, why);
+        }
+    };
+
+    const settle = (): void => {
+        const command = disposed || options.busy() || isCurrent() || running ? undefined : build();
+        if (command) {
+            void startOwed(command, 'your build or run ended and the workspace changed meanwhile');
+        }
     };
 
     return {
         async prepare(): Promise<void> {
             requests += 1;
-            if (disposed || options.busy() || isCurrent() || !build()) {
-                return;
-            }
-            let complete = false;
-            try {
-                complete = await options.firstLaunchComplete();
-            } catch {
-                complete = false;
-            }
-            // Looked at again, in the step that starts a build: the check took a moment.
-            const command = complete && !disposed && !options.busy() && !isCurrent() ? build() : undefined;
-            if (!command) {
+            const asked = disposed || options.busy() || isCurrent() ? undefined : build();
+            if (!asked) {
                 return;
             }
             if (running) {
@@ -281,8 +302,26 @@ export function createPrepare(options: PrepareOptions): Prepare {
                 }
                 return;
             }
-            if (hasOutput(command.productsFolder)) {
-                start(command, true, 'the build output is older than the workspace');
+            if (hasOutput(asked.productsFolder)) {
+                // Earlier output serves the editor meanwhile: answer now, and run the checks beside the reply.
+                void startOwed(asked, 'the build output is older than the workspace');
+                return;
+            }
+            // Nothing is built yet: the request waits for the build, and so for the checks before it.
+            if (!(await mayStart(asked))) {
+                return;
+            }
+            // Looked at again, in the step that starts a build: the checks took a moment.
+            const command = !disposed && !options.busy() && !isCurrent() ? build() : undefined;
+            if (!command || command.commandLine !== asked.commandLine) {
+                return;
+            }
+            // Another request may have started the build while this one asked.
+            const begun = runningNow();
+            if (begun) {
+                if (!begun.owed) {
+                    await begun.done;
+                }
                 return;
             }
             await start(command, false, 'nothing is built yet').done;

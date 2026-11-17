@@ -44,11 +44,13 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { spawnSync } = require('child_process');
 const { runSteps } = require('./lib/extension-harness.js');
 
 const REPO = path.resolve(__dirname, '..');
 const OUT = path.join(REPO, 'out');
 const { indexPathForWorkspace, derivedDataPathForScheme, derivedDataBasePath } = require(path.join(OUT, 'utils', 'destination.js'));
+const { buildCommandLine, builtAppSignaturePath } = require(path.join(OUT, 'generators', 'buildTasks.js'));
 const { derivedSourcesPathForWorkspace, workspaceKey } = require(path.join(OUT, 'utils', 'coreDataCodegen.js'));
 const { readRecord, recordFile } = require(path.join(OUT, 'buildServer', 'xcodeArguments.js'));
 
@@ -160,20 +162,31 @@ function selection() {
     console.log('a device pick');
     // A project that builds for macOS too, so the picker has a My Mac entry and the graph computes the target for macOS.
     const workspace = makeWorkspace(replaceOnce(SYNC_APP, '    "SDKROOT": "iphoneos",\n', '    "SDKROOT": "iphoneos",\n    "SUPPORTED_PLATFORMS": "iphoneos iphonesimulator macosx",\n'));
-    // The stand-in asks to prepare after the notice the pick brings, as SourceKit-LSP does after a changed model.
+    // The stand-in asks to prepare after the notice the pick brings, as SourceKit-LSP does after a changed model. Not
+    // where the scheme's real build folder holds a Mac app that a build has signed: VSXcode would then build there in
+    // the background, and the check builds only into folders it made.
+    const signedMacApp = path.join(derivedDataPathForScheme('SyncApp'), 'Build', 'Products', 'Debug', 'SyncApp.app', 'Contents', '_CodeSignature', 'CodeResources');
+    const prepares = !fs.existsSync(signedMacApp);
+    if (!prepares) {
+        console.log(`  NOTE  ${path.dirname(path.dirname(path.dirname(signedMacApp)))} is a signed app already, so the prepare request for My Mac is left out: it would start a build there`);
+    }
     const [open, pick] = run(workspace, [
         { kind: 'activate' },
         { kind: 'command', id: 'vsxcode.sidebar.selectSimulator', inputs: ['My Mac'] }
-    ], { prepareOnNotice: true });
+    ], prepares ? { prepareOnNotice: true } : {});
     noCrash([open, pick], 'device pick');
     const view = lastView(pick);
     report(/-simulator$/.test((lastView(open) || {}).triple || '') && view !== undefined && /-apple-macos/.test(view.triple || ''),
         'My Mac brings a macOS triple', `${(lastView(open) || {}).triple} then ${view && view.triple}`);
     report(events(pick, 'notice').length === 1 && refreshed(pick).length === 1, 'with one refresh and one notice',
         `${refreshed(pick).length} refresh(es), ${events(pick, 'notice').length} notice(s)`);
-    report(events(pick, 'prepare answered').length === 1 && ![...(open.log || []), ...(pick.log || [])].some((line) => /background build/.test(line)),
-        'a prepare request for My Mac is answered and no build runs in the background',
-        `${events(pick, 'prepare answered').length} answer(s)`);
+    const stored = JSON.parse(fs.readFileSync(workspace.statePath, 'utf8')).buildTaskConfig || {};
+    report(builtAppSignaturePath(stored) === signedMacApp, "the signature VSXcode looks for is in the fixture scheme's build folder, where the check looked", builtAppSignaturePath(stored));
+    if (prepares) {
+        report(events(pick, 'prepare answered').length === 1 && ![...(open.log || []), ...(pick.log || [])].some((line) => /background build/.test(line)),
+            'a prepare request for My Mac is answered and no build runs in the background',
+            `${events(pick, 'prepare answered').length} answer(s)`);
+    }
     report(written([open, pick], []).length === 0, 'and nothing is written in the workspace', written([open, pick], []).join(', '));
 }
 
@@ -800,6 +813,87 @@ function backgroundBuilds() {
     }
 }
 
+// ── My Mac: background builds once a build of the user's has signed the app ──
+
+function backgroundBuildsForMyMac() {
+    console.log('background builds for My Mac');
+    // The Xcode 27 app fixture builds for the Mac. Its scheme's build folder is a real one, named for the scheme.
+    const SCHEME = 'SwiftUISample';
+    const schemeFolder = derivedDataPathForScheme(SCHEME);
+    if (fs.existsSync(schemeFolder)) {
+        console.log(`  NOTE  ${schemeFolder} exists already, so these cases are left out: the check builds into and deletes only a folder it made`);
+        return;
+    }
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-language-support-')));
+    const workspace = { root, statePath: path.join(root, '..', `${path.basename(root)}-state.json`) };
+    const write = (relative, contents) => {
+        fs.mkdirSync(path.dirname(path.join(root, relative)), { recursive: true });
+        fs.writeFileSync(path.join(root, relative), contents);
+    };
+    // Signed to run locally: with the fixture's placeholder team a build without the provisioning flag cannot sign.
+    const fixture = fs.readFileSync(path.join(__dirname, 'fixtures', 'pbxproj', 'xcode27-swiftui.txt'), 'utf8');
+    const TEAM = 'DEVELOPMENT_TEAM = ABCDE12345;';
+    write(`${SCHEME}.xcodeproj/project.pbxproj`, fixture.split(TEAM).join('DEVELOPMENT_TEAM = ""; CODE_SIGN_IDENTITY = "-";'));
+    write(`${SCHEME}/${SCHEME}App.swift`, `import SwiftUI\n\n@main\nstruct ${SCHEME}App: App {\n    var body: some Scene {\n        WindowGroup {\n            ContentView()\n        }\n    }\n}\n`);
+    const view = (text) => `import SwiftUI\n\nstruct ContentView: View {\n    var body: some View {\n        Text("${text}")\n    }\n}\n`;
+    write(`${SCHEME}/ContentView.swift`, view('Hello'));
+    workspaces.push(workspace);
+    const STARTED = 'background build started';
+    const ENDED = 'background build ended';
+    const NOT_YET = 'nothing is built in the background for My Mac yet';
+    const shells = (result) => typed(result, 'shell').map((event) => event.commandLine);
+    const logged = (result, text) => (result.log || []).filter((line) => line.includes(text)).length;
+    try {
+        report(fixture.split(TEAM).length === 3, "the fixture names its placeholder team in both of the target's configurations");
+        // Nothing built: My Mac is picked, and the stand-in asks to prepare after the notice the pick brings.
+        // Each of these steps ends once the log gives the reason: the checks before a start take a moment.
+        let results = run(workspace, [
+            { kind: 'activate' },
+            { kind: 'command', id: 'vsxcode.sidebar.selectSimulator', inputs: ['My Mac'], untilLog: NOT_YET, timeoutMs: 60000 }
+        ], { prepareOnNotice: true });
+        noCrash(results, 'My Mac, nothing built');
+        const picked = results[1] || {};
+        const stored = (JSON.parse(fs.readFileSync(workspace.statePath, 'utf8')).buildTaskConfig || {});
+        report(stored.destinationType === 'mac' && stored.schemeName === SCHEME, 'My Mac is the stored selection for the fixture', `${stored.destinationType}, ${stored.schemeName}`);
+        report(events(picked, 'prepare answered').length === 1 && shells(picked).length === 0 && logged(picked, STARTED) === 0 && logged(picked, NOT_YET) === 1,
+            'with nothing built for My Mac a prepare request is answered, nothing is built, and the log says once why',
+            `${events(picked, 'prepare answered').length} answer(s), ${shells(picked).length} shell command(s), ${logged(picked, NOT_YET)} reason line(s)`);
+
+        // A build of the user's: the Build task's command line for the selection, which signs the app. It goes without
+        // the provisioning flag here, which makes no difference to what is built for a project with no team.
+        const own = buildCommandLine(stored).replace(' -allowProvisioningUpdates', '');
+        const built = spawnSync('/bin/zsh', ['-c', own], { cwd: root, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 300000 });
+        const signature = path.join(schemeFolder, 'Build', 'Products', 'Debug', `${SCHEME}.app`, 'Contents', '_CodeSignature', 'CodeResources');
+        report(builtAppSignaturePath(stored) === signature, 'the signature is looked for where the Build command leaves it', builtAppSignaturePath(stored));
+        report(built.status === 0 && fs.existsSync(signature), 'the Build command for My Mac builds the fixture and signs its app', `exit ${built.status}`);
+
+        // A file changes, the window opens again and the stand-in asks to prepare at its start.
+        write(`${SCHEME}/ContentView.swift`, view('Hello again'));
+        results = run(workspace, [{ kind: 'activate', untilLog: ENDED, timeoutMs: 180000 }], { prepareAtStart: 1 });
+        noCrash(results, 'My Mac, a signed app');
+        const [after] = results;
+        const commands = after ? shells(after) : [];
+        report(commands.length === 1 && logged(after, STARTED) === 1 && (after.log || []).some((line) => /background build ended: exit 0 after/.test(line)),
+            'with the app signed, a prepare request brings one background build, which ends with exit 0',
+            `${commands.length} shell command(s); ${(after && after.log || []).filter((line) => /background build (started|ended)/.test(line)).map((line) => line.replace(/^.*background build /, '')).join(' | ').slice(0, 160)}`);
+        report(commands.length === 1 && commands[0] === own && !/allowProvisioningUpdates/.test(commands[0]) && /-destination 'platform=macOS'/.test(commands[0]),
+            "its command line is the Build task's own for My Mac, with no provisioning flag");
+        report(after !== undefined && events(after, 'prepare answered').length === 1 && logged(after, NOT_YET) === 0, 'the request was answered, and the log gives no reason against building');
+
+        // The signature goes: a build of the user's has not signed what is there.
+        fs.rmSync(path.dirname(signature), { recursive: true, force: true });
+        write(`${SCHEME}/ContentView.swift`, view('Hello once more'));
+        results = run(workspace, [{ kind: 'activate', untilLog: NOT_YET, timeoutMs: 60000 }], { prepareAtStart: 1 });
+        noCrash(results, 'My Mac, the signature gone');
+        const [unsigned] = results;
+        report(unsigned !== undefined && events(unsigned, 'prepare answered').length === 1 && shells(unsigned).length === 0 && logged(unsigned, STARTED) === 0 && logged(unsigned, NOT_YET) === 1,
+            "with the app's signature gone nothing is built, and the log says once why",
+            unsigned ? `${shells(unsigned).length} shell command(s), ${logged(unsigned, NOT_YET)} reason line(s)` : 'no result');
+    } finally {
+        fs.rmSync(schemeFolder, { recursive: true, force: true });
+    }
+}
+
 function packageMode() {
     console.log('package mode');
     const workspace = makeWorkspace();
@@ -826,6 +920,7 @@ function main() {
         besideTheSwiftExtension();
         cleanDerivedData();
         backgroundBuilds();
+        backgroundBuildsForMyMac();
         packageMode();
     } finally {
         for (const workspace of workspaces) {

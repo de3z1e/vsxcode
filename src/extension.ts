@@ -27,7 +27,7 @@ import { parseResourcesForTarget, scanForUnhandledFiles } from './parsers/resour
 import { generateSwiftSettings, effectiveSwiftMajor } from './generators/swiftSettings';
 import { generateLinkerSettings } from './generators/linkerSettings';
 import { buildPackageSwift, formatPackageDependencyEntry } from './generators/packageSwift';
-import { listAvailableSimulators, listPhysicalDevices, devicectlInstall, checkDeviceReady, getMyMacDestination, listSimulatorAppProcesses, waitForNewSimulatorAppProcess } from './utils/simulator';
+import { listAvailableSimulators, listPhysicalDevices, devicectlInstall, checkDeviceReady, getMyMacDestination, listSimulatorAppProcesses, waitForNewSimulatorAppProcess, createDeviceServicesQuestion } from './utils/simulator';
 import { findDeviceSymbols, deviceSupportFolderName, prepareDeviceSupport, PrepareAbortedError } from './utils/deviceSupport';
 import type { SimulatorAppQuery, SimulatorAppProcess, PhysicalDevice } from './utils/simulator';
 import { getDestinationType, builtAppPath, derivedDataBasePath, indexPathForWorkspace } from './utils/destination';
@@ -54,7 +54,7 @@ import {
     pruneStaleDerivedSources
 } from './utils/coreDataCodegen';
 import { XcodeBuildTaskProvider, TASK_TYPE } from './providers/taskProvider';
-import { backgroundBuildCommandLine } from './generators/buildTasks';
+import { backgroundBuildAllowed, backgroundBuildCommandLine } from './generators/buildTasks';
 import { UserActivity } from './utils/userActivity';
 import { resolveProductName } from './utils/productName';
 import { SWIFT_EXTENSION_ID, restoreSwiftExtensionServer, swiftExtensionWatchWanted, watchSwiftExtension } from './providers/swiftExtensionWatch';
@@ -155,6 +155,8 @@ let languageMode: 'package' | 'in-memory' = 'package';
 let languageSupport: Promise<LanguageSupport | undefined> | undefined;
 /** What the user has under way in the scheme's build folder; the in-memory language support listens to it. */
 const userActivity = new UserActivity();
+/** Whether a device's development services are usable, asked once per device at a time, for the background builds. */
+const deviceServicesUsable = createDeviceServicesQuestion();
 
 /** Loaded when the in-memory mode is asked for: a window in package mode loads neither the client nor the build server. */
 function languageClientModule(): typeof import('./providers/languageClient') {
@@ -1616,6 +1618,10 @@ export function activate(context: vscode.ExtensionContext): void {
             backgroundBuild: (testTarget) => {
                 const config = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
                 return config && backgroundBuildCommandLine(config, testTarget);
+            },
+            backgroundBuildAllowed: async () => {
+                const config = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
+                return config ? backgroundBuildAllowed(config, { exists: fs.existsSync, servicesUsable: deviceServicesUsable }) : { allowed: true };
             },
             log
         });
