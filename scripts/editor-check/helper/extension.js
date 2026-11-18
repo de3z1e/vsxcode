@@ -1,8 +1,11 @@
 'use strict';
 /**
- * Helper extension for scripts/editor-check/run.js. Loaded beside VSXcode in the isolated VS Code window, it runs
- * the steps the runner wrote to the file VSXCODE_EDITOR_CHECK names, records what each one saw and when, writes the
- * results and quits the window. Without that variable it does nothing.
+ * Helper extension for scripts/editor-check/run.js. Loaded beside VSXcode in the isolated VS Code window, it takes
+ * the runner's orders from the folder VSXCODE_EDITOR_CHECK names, one after another: a list of steps to run, whose
+ * results it writes with what each one saw and when; a reload of the window; a reload onto an empty folder in the
+ * workspace's place, which ends VSXcode as a closed window does; the uninstall of an extension; the end of VS Code.
+ * A reload starts a new extension host, whose helper goes on with the next order. Without that variable it does
+ * nothing.
  */
 const vscode = require('vscode');
 const fs = require('fs');
@@ -10,6 +13,25 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 
 const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+/**
+ * What the log files with such a name gained since the scenario began, from each file's size in bytes at its start
+ * (`check.logsBefore`; a file it doesn't name is new): the run's one log folder keeps some files across hosts.
+ */
+function logged(check, test) {
+    const files = [];
+    const walk = (folder) => {
+        for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+            const full = path.join(folder, entry.name);
+            if (entry.isDirectory()) { walk(full); } else if (test(entry.name)) { files.push(full); }
+        }
+    };
+    walk(check.logs);
+    return files.sort().map((file) => {
+        const bytes = fs.readFileSync(file);
+        return bytes.subarray(Math.min((check.logsBefore || {})[file] || 0, bytes.length)).toString('utf8');
+    }).join('\n');
+}
 
 async function until(condition, timeoutMs, stepMs = 250) {
     const deadline = Date.now() + timeoutMs;
@@ -44,20 +66,12 @@ function vsxcodeServers() {
 }
 
 /**
- * The documents the server last asked the client to peek at, read from the client library's message trace: the
- * file VS Code keeps for the client's output channel in this window's log folder.
+ * The documents the server last asked the client to peek at in this scenario, read from the client library's
+ * message trace: the file VS Code keeps for the client's output channel.
  */
 function peekedDocuments(check) {
-    const files = [];
-    const walk = (folder) => {
-        for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
-            const full = path.join(folder, entry.name);
-            if (entry.isDirectory()) { walk(full); } else if (entry.name === check.channel) { files.push(full); }
-        }
-    };
-    try { walk(check.logs); } catch { return undefined; }
-    files.sort();
-    const trace = files.length > 0 ? fs.readFileSync(files[files.length - 1], 'utf8') : '';
+    let trace;
+    try { trace = logged(check, (name) => name === check.channel); } catch { return undefined; }
     const at = trace.lastIndexOf("Received request 'workspace/peekDocuments");
     if (at === -1) { return undefined; }
     // The parameters follow the header line as JSON, up to the next line that starts an entry.
@@ -70,19 +84,9 @@ function peekedDocuments(check) {
     }
 }
 
-/** VSXcode's own log so far: the file VS Code keeps for its output channel in this window's log folder. */
+/** VSXcode's own log in this scenario so far: the file VS Code keeps for its output channel. */
 function vsxcodeLog(check) {
-    const files = [];
-    const walk = (folder) => {
-        for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
-            const full = path.join(folder, entry.name);
-            if (entry.isDirectory()) { walk(full); } else if (/VSXcode\.log$/.test(entry.name)) { files.push(full); }
-        }
-    };
-    try { walk(check.logs); } catch { return ''; }
-    // One log folder per start of VS Code: this window's is the newest.
-    files.sort((left, right) => fs.statSync(left).mtimeMs - fs.statSync(right).mtimeMs);
-    return files.length > 0 ? fs.readFileSync(files[files.length - 1], 'utf8') : '';
+    try { return logged(check, (name) => /VSXcode\.log$/.test(name)); } catch { return ''; }
 }
 
 /** The editor's URI for a document the server names, as VSXcode's client makes it: Node's URL keeps the query as it is. */
@@ -361,21 +365,72 @@ async function runSteps(root, check, startedAt) {
     return results;
 }
 
+/**
+ * Takes the runner's orders one after another: `<control>/orders/<n>.json`, each written whole and answered in the
+ * file it names. The number of the next one is kept in `<control>/next`, so that the extension host a reload starts
+ * goes on where the one before it stopped. An answer names this extension host's process and, for an order with
+ * `watch`, whether that extension is active in it.
+ */
+async function serve(control, root, startedAt) {
+    const nextFile = path.join(control, 'next');
+    for (;;) {
+        const number = fs.existsSync(nextFile) ? Number(fs.readFileSync(nextFile, 'utf8')) : 1;
+        const file = path.join(control, 'orders', `${number}.json`);
+        while (!fs.existsSync(file)) { await sleep(50); }
+        const order = JSON.parse(fs.readFileSync(file, 'utf8'));
+        fs.writeFileSync(nextFile, String(number + 1));
+        // Written whole, then renamed: the runner reads it as soon as it exists.
+        const answer = (value) => {
+            const watched = order.watch ? vscode.extensions.getExtension(order.watch) : undefined;
+            const told = { host: process.pid, ...(order.watch ? { active: Boolean(watched && watched.isActive) } : {}), ...value };
+            fs.writeFileSync(`${order.answer}.part`, JSON.stringify(told, null, 2));
+            fs.renameSync(`${order.answer}.part`, order.answer);
+        };
+        try {
+            if (order.do === 'steps') {
+                const results = await runSteps(root, order, startedAt).then(
+                    (found) => found,
+                    (error) => [{ do: 'run', error: String((error && error.stack) || error) }]
+                );
+                answer({ results });
+            } else if (order.do === 'park') {
+                // The swap comes before the reload: VS Code starts the next extension host without waiting for this
+                // one. No editor stays open, since a restored one would bring its language's extensions up.
+                await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+                fs.renameSync(root, order.held);
+                fs.mkdirSync(root);
+                answer({});
+                void vscode.commands.executeCommand('workbench.action.reloadWindow');
+                return;
+            } else if (order.do === 'reload') {
+                answer({});
+                void vscode.commands.executeCommand('workbench.action.reloadWindow');
+                return;
+            } else if (order.do === 'uninstall') {
+                // Gone already after a new launch: the uninstall holds for the extensions folder.
+                const there = vscode.extensions.getExtension(order.id) !== undefined;
+                if (there) { await vscode.commands.executeCommand('workbench.extensions.uninstallExtension', order.id); }
+                answer({ there });
+            } else if (order.do === 'quit') {
+                answer({});
+                void vscode.commands.executeCommand('workbench.action.quit');
+                return;
+            } else {
+                // `hello`: the answer says that this extension host is up, and which process it is.
+                answer({});
+            }
+        } catch (error) {
+            answer({ error: String((error && error.stack) || error) });
+        }
+    }
+}
+
 function activate() {
     const startedAt = Date.now();
-    const checkFile = process.env.VSXCODE_EDITOR_CHECK;
+    const control = process.env.VSXCODE_EDITOR_CHECK;
     const root = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0].uri.fsPath;
-    if (!checkFile || !root) { return; }
-    const check = JSON.parse(fs.readFileSync(checkFile, 'utf8'));
-    runSteps(root, check, startedAt).then(
-        (results) => results,
-        (error) => [{ do: 'run', error: String((error && error.stack) || error) }]
-    ).then(async (results) => {
-        // Written whole, then renamed: the runner reads it as soon as it exists.
-        fs.writeFileSync(`${check.results}.part`, JSON.stringify(results, null, 2));
-        fs.renameSync(`${check.results}.part`, check.results);
-        await vscode.commands.executeCommand('workbench.action.quit');
-    });
+    if (!control || !root) { return; }
+    void serve(control, root, startedAt);
 }
 
 module.exports = { activate, deactivate() {} };
