@@ -14,7 +14,7 @@ import { buildGraph } from '../buildServer/buildGraph';
 import type { BuildGraphTarget } from '../buildServer/buildGraph';
 import { createPrepare } from '../buildServer/prepare';
 import type { BackgroundBuild, BuildOutcome, BuildOutput } from '../buildServer/prepare';
-import { createStandIns } from '../buildServer/standInModules';
+import { createStandIns, triedTargets, withStandIns } from '../buildServer/standInModules';
 import type { StandInTarget } from '../buildServer/standInModules';
 import type { EditorBuildAction } from '../generators/buildTasks';
 import { applyRecord, createArgumentsStore, createDriverReader, emptyRecord, packageTargets, productsFolderOf, translationFingerprint } from '../buildServer/xcodeArguments';
@@ -403,7 +403,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     /** The workspace project's name as Xcode's lines give it. */
     const projectNameOf = (projectFilePath: string): string => path.basename(path.dirname(projectFilePath), '.xcodeproj');
 
-    /** The project targets as they are served, each with the products folder it is built for. */
+    /** The targets modules are made for, as they are served, each with the products folder it is built for. */
     let standInTargets: StandInTarget[] = [];
     /** Resolves once the last build's lines are filed and, where they changed the record, served. */
     let filed: Promise<void> = Promise.resolve();
@@ -471,23 +471,16 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         }
         const applied = applyRecord(graph, record, packagesHeld.targets, applying);
         fromXcode = applied.fromXcode;
-        // The folder of VSXcode's own modules first, for the project's targets; a package's imports none of them.
         const folders = new Map(graph.map((target) => [target.name, productsFolderOf(target, applying.productsRoot)]));
-        const served: StandInTarget[] = [];
-        const targets = applied.targets.map((target) => {
-            const productsFolder = folders.get(target.name);
-            if (productsFolder === undefined) {
-                return target;
-            }
-            const compilerArguments = ['-I', standIns.folderFor(productsFolder), ...target.compilerArguments];
-            served.push({
-                name: target.name, moduleName: target.moduleName, sources: target.sources, dependencies: target.dependencies,
-                compilerArguments, productsFolder, fromXcode: applied.recorded.has(target.name)
-            });
-            return { ...target, compilerArguments };
+        const served = withStandIns(applied.targets, {
+            packageNames: new Set(packagesHeld.targets.map((target) => target.name)),
+            folderOf: (name) => folders.get(name),
+            destinationFolder: applying.destinationFolder,
+            fromXcode: applied.recorded,
+            folderFor: (productsFolder) => standIns.folderFor(productsFolder)
         });
-        standInTargets = served;
-        return { model: { projectDir: root, targets }, destination: selection.destination, pending: classes.pending };
+        standInTargets = served.standIns;
+        return { model: { projectDir: root, targets: served.targets }, destination: selection.destination, pending: classes.pending };
     };
 
     const first = await computeModel(false);
@@ -553,12 +546,9 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                     }).then(undefined, () => undefined);
                 }
                 if (!stopped && selection && !outcome.stopped) {
-                    const projectName = projectNameOf(selection.projectFilePath);
                     // In this step: what it removes is gone before open files are asked to look again.
-                    standIns.buildEnded(
-                        { compiled: outcome.compiled, exitCode: outcome.exitCode, tried: new Set(reader.blocks.filter((block) => block.project === projectName).map((block) => block.target)) },
-                        targetsAtStart
-                    );
+                    const tried = triedTargets(reader.blocks, projectNameOf(selection.projectFilePath), targetsAtStart, productDirForDestination(selection.destination));
+                    standIns.buildEnded({ compiled: outcome.compiled, exitCode: outcome.exitCode, tried }, targetsAtStart);
                 }
                 return { errors: reader.errors, driverLines: reader.blocks.length };
             }

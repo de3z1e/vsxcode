@@ -41,6 +41,7 @@ const MINIMUM_XCODE = '27.2';
 const MINIMUM_IOS = '27.0';
 
 const xcodeArguments = require(path.join(OUT, 'buildServer/xcodeArguments.js'));
+const { triedTargets } = require(path.join(OUT, 'buildServer/standInModules.js'));
 const {
     applyRecord, createArgumentsStore, createDriverReader, emptyRecord, fileBlock, leanArguments, packageTargets,
     readFileList, readRecord, recordFile, splitCommandLine, translationFingerprint, writeRecord
@@ -74,6 +75,11 @@ function checkReader(first, second) {
         'the first excerpt gives its four driver blocks, the package\'s among them', named(whole.blocks).join(', '));
     report(same(named(read([second]).blocks), ['Kit of Graph [arm64]', 'App of Graph [arm64]', 'AppTests of Graph [arm64]']),
         'the second gives the three targets that build compiled again', named(read([second]).blocks).join(', '));
+    // What a build's end knows of a target from its block alone, before the lines are filed: the package's target is
+    // in no model yet when the first build of a workspace ends.
+    const tried = triedTargets(whole.blocks, 'Graph', [], 'Debug-iphonesimulator').map((entry) => `${entry.name} = ${entry.moduleName} in ${entry.productsFolder}`);
+    report(same(tried, ['LocalKit/LocalKit = LocalKit in Debug-iphonesimulator', 'App = App in Debug-iphonesimulator', 'AppTests = AppTests in Debug-iphonesimulator']),
+        "a block gives its target's name as the model names it, its module name and its products folder, for the package's target and the project's own; the one built to the Mac's folder is passed by under a simulator", tried.join('; '));
     report(whole.blocks.every((block) => /\/swiftc$/.test(block.commandLine[0]) && block.commandLine.includes('-module-name')),
         'each with its command line, the compiler\'s path first');
     report((first.match(/^SwiftDriver\\ Compilation /gm) || []).length === 4 && whole.blocks.length === 4,
@@ -346,6 +352,8 @@ async function checkRecord(firstText, secondText) {
         withHost.map((target) => target.name).join(', '));
     const fromDestination = withHost[0].compilerArguments[withHost[0].compilerArguments.indexOf('-target') + 1];
     report(/-simulator$/.test(fromDestination), 'and that one from the destination\'s folder', fromDestination);
+    report(withHost[0].productsFolder === 'Debug-iphonesimulator' && syntax.productsFolder === 'Debug',
+        'each package target says which products folder its lines were taken from', `${withHost[0].productsFolder}, ${syntax.productsFolder}`);
 
     // Two DerivedData folders.
     const otherDerivedData = path.join(root, 'other-scheme');

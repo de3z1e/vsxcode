@@ -1166,6 +1166,55 @@ function modulesXcodeDidNotDeliver() {
             `as it was: ${said(root, asItWas)}; with the new function: ${said(root, withNew)}`);
     }
 
+    // ── A package's own target that does not compile, nothing built ──
+    {
+        const { workspace, root, sources } = fixtureWorkspace();
+        const PACKAGE = 'VSXcodeCheckPackage';
+        const CORE = 'VSXcodeCheckCore';
+        const CORE_TARGET = `${PACKAGE}/${CORE}`;
+        const PACKAGE_TARGET = `${PACKAGE}/${PACKAGE}`;
+        const CORE_FILE = `${PACKAGE}/Sources/${CORE}/Core.swift`;
+        // The package gets a second target, which its first imports and which the main target reaches through it.
+        workspace.write(`${PACKAGE}/Package.swift`, `// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(\n    name: "${PACKAGE}",\n    products: [.library(name: "${PACKAGE}", targets: ["${PACKAGE}"])],\n    targets: [\n        .target(name: "${CORE}"),\n        .target(name: "${PACKAGE}", dependencies: ["${CORE}"])\n    ]\n)\n`);
+        const core = (withError) => `public struct CoreWords {\n    public static let hello = "hello "\n\n    public init() {}\n}\n\npublic extension CoreWords {\n    func murmur() -> String {\n        "m"\n    }\n${withError ? broken('broken') : ''}}\n`;
+        workspace.write(CORE_FILE, core(true));
+        workspace.write(`${PACKAGE}/Sources/${PACKAGE}/Greeter.swift`, `import ${CORE}\n\npublic struct PackageGreeter {\n    public init() {}\n\n    public func greet(_ text: String) -> String {\n        CoreWords.hello + text\n    }\n\n    public func murmur() -> String {\n        CoreWords().murmur()\n    }\n}\n`);
+        workspace.write(USES, `${sources[USES]}\nfunc usesMurmur() -> String {\n    PackageGreeter().murmur()\n}\n`);
+        const first = runSteps(workspace, [
+            /* 0 */ { kind: 'activate', untilLog: madeLine(MAIN), timeoutMs: 300000 },
+            /* 1 */ { kind: 'deactivate' }
+        ], { timeoutMs: 600000, languageClient: { activeDocument: USES, prepareAtStart: 1, fullArguments: true } });
+        noCrash(first, "a package's own target that does not compile, nothing built");
+        const sequence = sequenceOf([first[0]]);
+        const ended = at(sequence, /^log: .*background build ended: exit 65/);
+        const served = at(sequence, /^log: .*\[xcode-arguments\]: build graph refreshed/, ended);
+        const marks = [CORE_TARGET, PACKAGE_TARGET, MAIN].flatMap((name) => [
+            at(sequence, new RegExp(`^log: .*${making(name)}with Xcode's arguments`)), at(sequence, new RegExp(`^log: .*${madeLine(name)}`))
+        ]);
+        const answered = at(sequence, /^language: prepare answered/);
+        report(ended !== -1 && ended < served && served < marks[0] && marks.every((mark, index) => mark !== -1 && (index === 0 || marks[index - 1] < mark)) && marks[5] < answered,
+            "a package's target that this build was the first to compile, and left without a module, gets one from Xcode's arguments once the build's lines are served: the target the package's first target imports, then that one, then the main target, and the request is answered then",
+            `ended ${ended}, served ${served}, made in the order ${marks.join(', ')}, answered ${answered} of ${sequence.length}`);
+        const folder = path.join(editorDerivedDataPath(root), 'VSXcode', 'Modules', 'Debug-iphonesimulator');
+        const begins = (name) => { const list = argumentsOf(first, name); return Array.isArray(list) && list[0] === '-I' && list[1] === folder; };
+        const main = typecheck(root, argumentsOf(first, MAIN));
+        report(same(modulesIn(root), [CORE, MAIN, PACKAGE].sort()) && begins(CORE_TARGET) && begins(PACKAGE_TARGET) && begins(MAIN) && main.status === 0,
+            "the package targets' arguments, as the build server answers them, begin with the folder of VSXcode's modules like the main target's, and the main target's type-check with what it reaches through the package",
+            `${modulesIn(root).join(', ')}; main: ${said(root, main)}`);
+
+        // ── A second window: the error put right ──
+        workspace.write(CORE_FILE, core(false));
+        const second = runSteps(workspace, [
+            /* 0 */ { kind: 'activate', untilLog: LOOKED, timeoutMs: 300000 },
+            /* 1 */ { kind: 'deactivate' }
+        ], { timeoutMs: 600000, languageClient: { activeDocument: USES, prepareAtStart: 1, fullArguments: true } });
+        noCrash(second, "a package's own target that does not compile, the error put right");
+        const fixed = logOf(second);
+        const fixedMain = typecheck(root, argumentsOf(second, MAIN));
+        report(count(fixed, /background build ended: exit 0/) === 1 && count(fixed, new RegExp(`\\[stand-in\\] removed the module made for (${CORE}|${PACKAGE}|${MAIN}) `)) === 3 && same(modulesIn(root), []) && fixedMain.status === 0,
+            "with the error put right, the build that succeeds removes the three modules, and the main target's arguments type-check from Xcode's own", `${modulesIn(root).join(', ') || 'none left'}; ${said(root, fixedMain)}`);
+    }
+
     // ── Builds that compile nothing ──
     {
         const { workspace, root } = fixtureWorkspace();

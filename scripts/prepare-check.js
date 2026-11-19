@@ -54,7 +54,7 @@ Module._resolveFilename = function (request, ...rest) {
 require.cache.vscode = { id: 'vscode', filename: 'vscode', loaded: true, exports: new Proxy({ EventEmitter }, { get: (target, key) => (key in target ? target[key] : {}) }) };
 
 const { createPrepare, runBackgroundBuild, unregisterApps } = require(path.join(OUT, 'buildServer/prepare.js'));
-const { createStandIns, responseFileArgument } = require(path.join(OUT, 'buildServer/standInModules.js'));
+const { createStandIns, responseFileArgument, triedTargets, withStandIns } = require(path.join(OUT, 'buildServer/standInModules.js'));
 const { createDriverReader } = require(path.join(OUT, 'buildServer/xcodeArguments.js'));
 const { UserActivity } = require(path.join(OUT, 'utils/userActivity.js'));
 const { TaskTerminal } = require(path.join(OUT, 'providers/taskProvider.js'));
@@ -1165,6 +1165,12 @@ function standInsFixture({ limitMs, auto = 'module' } = {}) {
         write(source, `// ${name}\n`);
         return { name, moduleName: name, sources: [source], dependencies, compilerArguments: ['-I', path.join(modulesRoot, FOLDER), '-module-name', name, source], productsFolder: FOLDER, fromXcode: false, ...extra };
     };
+    /** A package's target, named as the model names it, with a source that holds the given lines. */
+    const packageTarget = (name, lines = '', extra = {}) => {
+        const source = path.join(root, 'work', 'Package', name, `${name}.swift`);
+        write(source, `${lines}\n// ${name}\n`);
+        return { name: `Pkg/${name}`, moduleName: name, sources: [source], dependencies: [], compilerArguments: ['-I', path.join(modulesRoot, FOLDER), '-module-name', name, source], productsFolder: FOLDER, fromXcode: true, package: true, ...extra };
+    };
     const products = path.join(productsRoot, FOLDER);
     /** Xcode's module of a target in the products folder: plain, inside a framework named otherwise, or behind the Mac's link. */
     const deliver = (name, how = 'plain', bytes = 'xcode') => {
@@ -1187,7 +1193,7 @@ function standInsFixture({ limitMs, auto = 'module' } = {}) {
     const saved = (file) => fs.appendFileSync(file, '// saved\n');
     const madeFromOf = (name, folder = FOLDER) => path.join(modulesRoot, folder, `${name}.madefrom`);
     const emitted = () => state.emits.map((emit) => emit.target);
-    return { root, FOLDER, modulesRoot, products, state, standIns, target, deliver, moduleOf, madeFromOf, made, staging, saved, emitted, write, remove: () => fs.rmSync(root, { recursive: true, force: true }) };
+    return { root, FOLDER, modulesRoot, products, state, standIns, target, packageTarget, deliver, moduleOf, madeFromOf, made, staging, saved, emitted, write, remove: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 
 async function checkStandIns() {
@@ -1195,9 +1201,11 @@ async function checkStandIns() {
     const fixtures = [];
     const fixture = (options) => { const made = standInsFixture(options); fixtures.push(made); return made; };
     // How a build ended: one in which a compiler ran, one that failed before any did, one that ended well with nothing to compile.
-    const compiled = (tried, exitCode = 65) => ({ compiled: true, exitCode, tried: new Set(tried) });
-    const nothingCompiled = { compiled: false, exitCode: 74, tried: new Set() };
-    const nothingToCompile = { compiled: false, exitCode: 0, tried: new Set() };
+    // A tried target is given by its name where its module is named alike and it is built for the simulator, else as a target.
+    const triedOf = (entry, folder) => (typeof entry === 'string' ? { name: entry, moduleName: entry, productsFolder: folder } : { name: entry.name, moduleName: entry.moduleName, productsFolder: entry.productsFolder });
+    const compiled = (tried, exitCode = 65, folder = 'Debug-iphonesimulator') => ({ compiled: true, exitCode, tried: tried.map((entry) => triedOf(entry, folder)) });
+    const nothingCompiled = { compiled: false, exitCode: 74, tried: [] };
+    const nothingToCompile = { compiled: false, exitCode: 0, tried: [] };
     try {
         {
             // What a build tried and left without a module is made, dependencies first.
@@ -1480,6 +1488,178 @@ async function checkStandIns() {
             await f.standIns.prepare(['Main'], () => all);
             report(f.state.emits.length === 1 && f.state.emits[0].stopAsked && f.state.log.some((line) => /no module for Kit: the emit was stopped after/.test(line)) && f.staging().length === 0,
                 'an emit that does not end within its limit is stopped and logged, and not run again by a look with nothing changed', `${f.state.emits.length} emit(s)`);
+        }
+        {
+            // A package's target: made before the project target whose sources import it.
+            const f = fixture();
+            const core = f.packageTarget('Core');
+            const main = f.target('Main');
+            f.write(main.sources[0], 'import Core\n');
+            const tests = f.target('Tests', ['Main']);
+            const all = [core, main, tests];
+            f.standIns.buildEnded(compiled([core, main, tests]), all);
+            await f.standIns.prepare(['Tests'], () => all);
+            report(same(f.emitted(), ['Core', 'Main']) && same(f.made(), ['Core', 'Main']),
+                "a package target a build tried and left without a module gets one before the project target that imports it, whose dependencies name no package target", f.emitted().join(', '));
+            // A request for a package's own file.
+            const upper = f.packageTarget('Upper', 'import Core');
+            const withUpper = [core, upper, main, tests];
+            fs.rmSync(f.moduleOf('Core'));
+            f.standIns.buildEnded(compiled([core, upper, main, tests]), withUpper);
+            const before = f.state.emits.length;
+            await f.standIns.prepare(['Pkg/Upper'], () => withUpper);
+            report(same(f.emitted().slice(before), ['Core']), 'a request for a package target makes what that target imports, and not the target itself', f.emitted().slice(before).join(', ') || 'nothing');
+        }
+        {
+            // Which package target another imports is read off its import lines, whatever their form and however the names sort.
+            const forms = ['import {M}', 'import {M}.Sub', 'import struct {M}.Thing', '@testable import {M}', '@_exported import struct {M}.Thing', 'public import {M}', 'internal import {M}',
+                'package import {M}', 'private import {M}', 'fileprivate import {M}', '@preconcurrency import {M}', '@_spi(Internals) import {M}', '    import {M}', 'import Foundation; import {M}'];
+            const wrong = [];
+            for (const form of forms) {
+                for (const [importer, imported] of [['Alpha', 'Zeta'], ['Zeta', 'Alpha']]) {
+                    const f = fixture();
+                    const one = f.packageTarget(importer, `import Foundation\nimport ${importer}\n${form.replace('{M}', imported)}`);
+                    const other = f.packageTarget(imported);
+                    const app = f.target('App');
+                    f.write(app.sources[0], 'import Alpha\nimport Zeta\n');
+                    const tests = f.target('Tests', ['App']);
+                    const all = [one, other, app, tests];
+                    f.standIns.buildEnded(compiled(all), all);
+                    await f.standIns.prepare(['Tests'], () => all);
+                    if (!same(f.emitted(), [imported, importer, 'App'])) { wrong.push(`${form} with ${importer} importing ${imported}: ${f.emitted().join(', ')}`); }
+                }
+            }
+            report(wrong.length === 0, `of two package targets the one the other imports is made first, whichever way their names sort, for ${forms.length} forms of the line; an import of the target's own module and of a module that is no package's is passed by`, wrong.join(' | '));
+            // A line that is commented out names no import: the names' order is all there is.
+            const f = fixture();
+            const alpha = f.packageTarget('Alpha', '// import Zeta\n    // import Zeta');
+            const zeta = f.packageTarget('Zeta');
+            const app = f.target('App');
+            f.write(app.sources[0], 'import Alpha\nimport Zeta\n');
+            const tests = f.target('Tests', ['App']);
+            const all = [alpha, zeta, app, tests];
+            f.standIns.buildEnded(compiled(all), all);
+            await f.standIns.prepare(['Tests'], () => all);
+            report(same(f.emitted(), ['Alpha', 'Zeta', 'App']), 'a line commented out is not read as an import', f.emitted().join(', '));
+        }
+        {
+            // A module made again makes those that import it be made again; a file's imports are read again once it is saved.
+            const f = fixture();
+            const aaa = f.packageTarget('Aaa');
+            const zzz = f.packageTarget('Zzz', 'import Aaa');
+            const main = f.target('Main');
+            f.write(main.sources[0], 'import Zzz\n');
+            const tests = f.target('Tests', ['Main']);
+            const all = [aaa, zzz, main, tests];
+            f.standIns.buildEnded(compiled(all), all);
+            await f.standIns.prepare(['Tests'], () => all);
+            const first = f.emitted();
+            f.saved(aaa.sources[0]);
+            await f.standIns.prepare(['Tests'], () => all);
+            report(same(first, ['Aaa', 'Zzz', 'Main']) && same(f.emitted().slice(3), ['Aaa', 'Zzz', 'Main']),
+                "a module of the imported package target made again makes the importing package target's be made again in the same look, and the project target's that imports that one", f.emitted().slice(3).join(', '));
+            // The other way round now: Aaa imports Zzz, and Zzz nothing.
+            f.write(zzz.sources[0], '// nothing imported any more, and longer than before\n');
+            f.write(aaa.sources[0], 'import Zzz\n// the import is new\n');
+            f.write(main.sources[0], 'import Aaa\n');
+            await f.standIns.prepare(['Tests'], () => all);
+            report(same(f.emitted().slice(6), ['Zzz', 'Aaa', 'Main']), 'a file saved with another import is read again: the module it now imports is made first', f.emitted().slice(6).join(', '));
+        }
+        {
+            // Behind a module Xcode delivered nothing is read: what such a target imports is not followed.
+            const f = fixture();
+            const hidden = f.packageTarget('Hidden');
+            const kit = f.target('Kit');
+            f.write(kit.sources[0], 'import Hidden\n');
+            const main = f.target('Main', ['Kit']);
+            const tests = f.target('Tests', ['Main']);
+            const all = [hidden, kit, main, tests];
+            f.deliver('Kit');
+            f.standIns.buildEnded(compiled([hidden, kit, main, tests]), all);
+            await f.standIns.prepare(['Tests'], () => all);
+            report(same(f.emitted(), ['Main']), "what a target imports is read only where it needs a module: a package target that only a delivered target imports gets none on a request that reaches it through that target", f.emitted().join(', '));
+        }
+        {
+            // A package target this build was the first to compile, and a build that ended well.
+            const f = fixture();
+            const main = f.target('Main');
+            f.write(main.sources[0], 'import Core\n');
+            const tests = f.target('Tests', ['Main']);
+            const core = f.packageTarget('Core');
+            const fromItsBlock = { name: 'Pkg/Core', moduleName: 'Core', productsFolder: f.FOLDER };
+            f.standIns.buildEnded({ compiled: true, exitCode: 65, tried: [fromItsBlock, ...compiled([main, tests]).tried] }, [main, tests]);
+            await f.standIns.prepare(['Tests'], () => [core, main, tests]);
+            report(same(f.emitted(), ['Core', 'Main']), 'a target a failed build tried that the targets did not hold yet, given as its block names it, is a missing one: once the targets hold it, a look makes its module', f.emitted().join(', '));
+            f.deliver('Core');
+            f.standIns.buildEnded(compiled([core, main, tests]), [core, main, tests]);
+            report(same(f.made(), ['Main']), "and a build that delivered it removes VSXcode's", f.made().join(', '));
+            // A target of a kind that delivers no module where VSXcode looks, as a package's executable target is.
+            const tool = f.packageTarget('Tool');
+            const all = [core, tool, main, tests];
+            f.write(main.sources[0], 'import Core\nimport Tool\n');
+            f.deliver('Main');
+            f.standIns.buildEnded(compiled([tool, main, tests], 0), all);
+            const servedAsked = f.state.servedAsked;
+            const quiet = await f.standIns.prepare(['Tests'], () => { throw new Error('the targets are not asked for'); });
+            report(quiet === false && f.state.servedAsked === servedAsked && same(f.made(), []) && !f.state.log.some((line) => /a look failed/.test(line)),
+                'a build that ended well leaves nothing missing though it tried a target the products folder holds no module of: a look after it resolves from memory', f.made().join(', ') || 'nothing made');
+            f.standIns.buildEnded(compiled([tool, tests]), all);
+            const emitsBefore = f.state.emits.length;
+            await f.standIns.prepare(['Tests'], () => all);
+            report(f.state.servedAsked === servedAsked + 1 && f.state.emits.length === emitsBefore, 'the same build with a failing exit code leaves that target missing: a look looks, and makes nothing while no target that needs a module imports it',
+                `${f.state.servedAsked - servedAsked} wait(s), ${f.state.emits.length - emitsBefore} emit(s)`);
+        }
+        {
+            // A project target built for another folder than the package target it imports.
+            const f = fixture();
+            const core = f.packageTarget('Core');
+            const macMain = f.target('MacMain', [], { productsFolder: 'Debug' });
+            f.write(macMain.sources[0], 'import Core\n');
+            const macTests = f.target('MacTests', ['MacMain'], { productsFolder: 'Debug' });
+            const all = [core, macMain, macTests];
+            f.standIns.buildEnded(compiled([core, macMain, macTests]), all);
+            await f.standIns.prepare(['MacTests'], () => all);
+            report(same(f.emitted(), ['MacMain']) && same(f.made(), []) && same(f.made('Debug'), ['MacMain']),
+                'an import is followed only to a package target built to the importer\'s own folder: nothing is made for the other on its account, in either folder', `${f.emitted().join(', ')}; ${f.made('Debug').join(', ')} in the Mac's folder`);
+        }
+        {
+            // Which of the model's targets modules are made for, and what a build's end takes from its blocks.
+            const app = { name: 'App', moduleName: 'App', sources: ['/w/App.swift'], dependencies: ['Kit', 'LocalKit/LocalKit', 'swift-syntax/SwiftSyntax'], compilerArguments: ['-module-name', 'App', '/w/App.swift'] };
+            const macOnly = { name: 'MacOnly', moduleName: 'MacOnly', sources: ['/w/Mac.swift'], dependencies: [], compilerArguments: ['-module-name', 'MacOnly', '/w/Mac.swift'] };
+            const localKit = { name: 'LocalKit/LocalKit', moduleName: 'LocalKit', sources: ['/w/LocalKit.swift'], dependencies: [], compilerArguments: ['-module-name', 'LocalKit', '/w/LocalKit.swift'], productsFolder: 'Debug-iphonesimulator' };
+            const syntax = { name: 'swift-syntax/SwiftSyntax', moduleName: 'SwiftSyntax', sources: ['/c/Syntax.swift'], dependencies: [], compilerArguments: ['-module-name', 'SwiftSyntax', '/c/Syntax.swift'], productsFolder: 'Debug', dependency: true };
+            const model = [app, macOnly, localKit, syntax];
+            const options = {
+                packageNames: new Set([localKit.name, syntax.name]), folderOf: (name) => ({ App: 'Debug-iphonesimulator', MacOnly: 'Debug' })[name],
+                destinationFolder: 'Debug-iphonesimulator', fromXcode: new Set(['App']), folderFor: (folder) => `/modules/${folder}`
+            };
+            const served = withStandIns(model, options);
+            const made = (name) => served.standIns.find((target) => target.name === name);
+            const argumentsOf = (name) => served.targets.find((target) => target.name === name).compilerArguments;
+            report(same(served.standIns.map((target) => target.name), ['App', 'MacOnly', 'LocalKit/LocalKit'])
+                && same(argumentsOf('App').slice(0, 2), ['-I', '/modules/Debug-iphonesimulator']) && same(argumentsOf('MacOnly').slice(0, 2), ['-I', '/modules/Debug'])
+                && same(argumentsOf('LocalKit/LocalKit').slice(0, 2), ['-I', '/modules/Debug-iphonesimulator']) && same(argumentsOf(syntax.name), syntax.compilerArguments),
+                "modules are made for the project's targets, each with the folder of its own products folder first, and for the package target taken from the destination's folder; the one taken from the Mac's folder under a simulator is served as it is",
+                served.standIns.map((target) => target.name).join(', '));
+            report(same(made('App').dependencies, ['Kit']) && made('App').fromXcode === true && made('MacOnly').fromXcode === false && made('LocalKit/LocalKit').package === true
+                && made('LocalKit/LocalKit').fromXcode === true && made('App').package === undefined && same(made('App').compilerArguments, argumentsOf('App')),
+                "a project target's dependencies name no package target there, and a package target is marked as one, with Xcode's arguments", made('App').dependencies.join(', '));
+            const forTheMac = withStandIns(model, { ...options, destinationFolder: 'Debug', folderOf: (name) => ({ App: 'Debug', MacOnly: 'Debug' })[name] });
+            report(same(forTheMac.standIns.map((target) => target.name), ['App', 'MacOnly', 'swift-syntax/SwiftSyntax']) && same(forTheMac.targets.find((target) => target.name === syntax.name).compilerArguments.slice(0, 2), ['-I', '/modules/Debug']),
+                "with the Mac's folder as the destination's, the package target taken from it is one of them", forTheMac.standIns.map((target) => target.name).join(', '));
+
+            const block = (project, target, folder, moduleName = target) => ({ project, target, architecture: 'arm64', commandLine: ['/x/swiftc', '-module-name', moduleName, '-I', `/dd/Build/Products/${folder}`, '-target', 'arm64-apple-ios17.0-simulator'] });
+            const blocks = [block('Graph', 'App', 'Debug-iphonesimulator', 'RenamedByXcode'), block('LocalKit', 'LocalKit', 'Debug-iphonesimulator'), block('Tools', 'Tool-product', 'Debug-iphonesimulator', 'Tool'),
+                block('swift-syntax', 'SwiftSyntax', 'Debug'), block('swift-syntax', 'SwiftSyntax', 'Debug'), block('Graph', 'MacOnly', 'Debug')];
+            const held = [{ ...made('App') }, { ...made('MacOnly') }];
+            const tried = triedTargets(blocks, 'Graph', held, 'Debug-iphonesimulator');
+            report(same(tried, [
+                { name: 'App', moduleName: 'App', productsFolder: 'Debug-iphonesimulator' },
+                { name: 'LocalKit/LocalKit', moduleName: 'LocalKit', productsFolder: 'Debug-iphonesimulator' },
+                { name: 'Tools/Tool-product', moduleName: 'Tool', productsFolder: 'Debug-iphonesimulator' },
+                { name: 'MacOnly', moduleName: 'MacOnly', productsFolder: 'Debug' }
+            ]), "what a build's end takes from its blocks: for a target that is held its own module name and folder; for a package target that is not held, the module name and folder read off its block when that folder is the destination's, and nothing for one built to another folder, also where a Mac-only project target is built there",
+                JSON.stringify(tried.map((entry) => `${entry.name} ${entry.moduleName} ${entry.productsFolder}`)));
         }
         {
             // What an earlier window left.

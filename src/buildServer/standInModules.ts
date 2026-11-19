@@ -5,15 +5,20 @@ import * as path from 'path';
 
 import { shellQuoted } from '../generators/buildTasks';
 import { runBackgroundBuild } from './prepare';
+import { leanArguments } from './xcodeArguments';
+import type { DriverBlock, ModelTarget } from './xcodeArguments';
 
 // Made only where the products folder holds no module: one made with errors allowed gives importers of the broken declaration false errors.
 
-/** A project target as these modules see it: what VSXcode serves for it, and where its products go. */
+/** A target as these modules see it: what VSXcode serves for it, and where its products go. */
 export interface StandInTarget {
     name: string;
     moduleName: string;
     sources: readonly string[];
-    /** Names of the targets it depends on; one that is no project target here is passed by. */
+    /**
+     * Names of the targets it depends on by the build graph; one that is no target here is passed by. What it depends
+     * on among the package targets is read off its sources' import lines.
+     */
     dependencies: readonly string[];
     /** The arguments served for it, the sources among them. */
     compilerArguments: readonly string[];
@@ -21,6 +26,15 @@ export interface StandInTarget {
     productsFolder: string;
     /** Whether the arguments are Xcode's own, read from a build, for the log. */
     fromXcode: boolean;
+    /** A package's target, or one of another project: Xcode's lines are all that is known of it. */
+    package?: boolean;
+}
+
+/** What a build's end knows of a target it tried: the name the model gives it, its module, and where it is built to. */
+export interface TriedTarget {
+    name: string;
+    moduleName: string;
+    productsFolder: string;
 }
 
 /** How an emit ended. Only exit 0 with a module file gave one. */
@@ -61,13 +75,12 @@ export interface StandIns {
     /** A build of the editor's begins: an emit under way is stopped, and its module not moved into place. */
     buildStarting(): void;
     /**
-     * A build of the editor's that was not stopped has ended. `tried` names the project targets it printed a driver
-     * block for. One that failed before any compiler ran could not start: nothing is removed, and builds compile
-     * nothing from then on. After any other, the targets it tried and left without a module are the missing ones from
-     * now on (none where it ended well with nothing to compile), and every other module of VSXcode's in their folders
-     * is removed, in this step.
+     * A build of the editor's that was not stopped has ended. `tried` holds the targets it printed a driver block for.
+     * One that failed before any compiler ran could not start: nothing is removed, and builds compile nothing from
+     * then on. After any other, the targets it tried and left without a module are the missing ones from now on, none
+     * where it ended well, and every other module of VSXcode's in their folders is removed, in this step.
      */
-    buildEnded(build: { compiled: boolean; exitCode: number | null; tried: ReadonlySet<string> }, targets: readonly StandInTarget[]): void;
+    buildEnded(build: { compiled: boolean; exitCode: number | null; tried: readonly TriedTarget[] }, targets: readonly StandInTarget[]): void;
     /**
      * Makes the modules the asked targets' dependencies need, dependencies first. `targets` is asked once the last
      * build's lines are served. Resolves with whether something was left because nothing could be made then. Never
@@ -99,6 +112,11 @@ const STOP_WITH: NodeJS.Signals = 'SIGINT';
 const TEMP_FOLDER = 'tmp';
 /** What a framework that mixes Swift and Objective-C is compiled with: its importers need the Objective-C module too. */
 const OBJECTIVE_C_SIDE = '-import-underlying-module';
+/**
+ * An import line: what may stand before `import` (attributes, an access level), a kind after it, then the module's
+ * name. Also after a `;`. A line commented out with `//` does not begin so.
+ */
+const IMPORT_LINE = /(?:^|;)[ \t]*(?:@[A-Za-z_]+(?:\([^)\n]*\))?[ \t]+)*(?:(?:public|package|internal|fileprivate|private)[ \t]+)?import[ \t]+(?:(?:struct|class|enum|protocol|typealias|func|let|var)[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)/gm;
 const STAGING = /^staging-(\d+)-/;
 const LIMIT_MS = 5 * 60 * 1000;
 const MODULE_SUFFIX = '.swiftmodule';
@@ -168,6 +186,78 @@ function seconds(milliseconds: number): string {
     return `${(milliseconds / 1000).toFixed(1)} s`;
 }
 
+/**
+ * The model's targets as they are served, and those of them modules are made for: each target of the build graph
+ * (`folderOf` gives the products folder its translation builds it for) and each package target whose lines were taken
+ * from the destination's products folder. These get the folder of VSXcode's modules first in their search paths,
+ * there or not. What a package builds for the host under another destination is served as it is: nothing that is
+ * type-checked for the destination imports it. A project target's dependencies name no package target here: what a
+ * target depends on among those is read off its sources.
+ */
+export function withStandIns(
+    targets: readonly ModelTarget[],
+    options: {
+        /** The names of the package targets among them. */
+        packageNames: ReadonlySet<string>;
+        folderOf(name: string): string | undefined;
+        destinationFolder: string;
+        /** The build graph's targets that are served with Xcode's own arguments. */
+        fromXcode: ReadonlySet<string>;
+        folderFor(productsFolder: string): string;
+    }
+): { targets: ModelTarget[]; standIns: StandInTarget[] } {
+    const standIns: StandInTarget[] = [];
+    const served = targets.map((target) => {
+        const isPackage = options.packageNames.has(target.name);
+        const productsFolder = isPackage ? (target.productsFolder === options.destinationFolder ? target.productsFolder : undefined) : options.folderOf(target.name);
+        if (productsFolder === undefined) {
+            return target;
+        }
+        const compilerArguments = ['-I', options.folderFor(productsFolder), ...target.compilerArguments];
+        standIns.push({
+            name: target.name,
+            moduleName: target.moduleName,
+            sources: target.sources,
+            dependencies: isPackage ? [] : target.dependencies.filter((name) => !options.packageNames.has(name)),
+            compilerArguments,
+            productsFolder,
+            fromXcode: isPackage || options.fromXcode.has(target.name),
+            ...(isPackage ? { package: true } : {})
+        });
+        return { ...target, compilerArguments };
+    });
+    return { targets: served, standIns };
+}
+
+/**
+ * What a build's end takes from the blocks it printed: the targets it tried. For a target modules are made for, the
+ * module name and the folder are that target's. A package target this build is the first to compile is not among
+ * them yet, since its lines are filed only after the build's end: its module name and its products folder are read
+ * off its block, the values it will be filed under, and it counts only when that folder is the destination's.
+ */
+export function triedTargets(blocks: readonly DriverBlock[], projectName: string, held: readonly StandInTarget[], destinationFolder: string): TriedTarget[] {
+    const byName = new Map(held.map((target) => [target.name, target]));
+    const tried = new Map<string, TriedTarget>();
+    for (const block of blocks) {
+        const name = block.project === projectName ? block.target : `${block.project}/${block.target}`;
+        if (tried.has(name)) {
+            continue;
+        }
+        const known = byName.get(name);
+        if (known) {
+            tried.set(name, { name, moduleName: known.moduleName, productsFolder: known.productsFolder });
+            continue;
+        }
+        const lean = leanArguments(block.commandLine);
+        if (lean.products?.folder !== destinationFolder) {
+            continue;
+        }
+        const at = lean.arguments.indexOf('-module-name');
+        tried.set(name, { name, moduleName: at === -1 || at + 1 >= lean.arguments.length ? block.target : lean.arguments[at + 1], productsFolder: destinationFolder });
+    }
+    return [...tried.values()];
+}
+
 export function createStandIns(options: StandInOptions): StandIns {
     const limitMs = options.limitMs ?? LIMIT_MS;
     /** Per products folder: the targets the last build in which a compiler ran tried and left without a module. */
@@ -207,12 +297,29 @@ export function createStandIns(options: StandInOptions): StandIns {
         options.log(`[stand-in] removed the module made for ${moduleName} (${productsFolder}): ${why}`);
     };
 
+    /** What each source file imports, remembered by the file's time and size. */
+    const importsByFile = new Map<string, { mtimeMs: number; size: number; modules: readonly string[] }>();
+    const importsOf = (file: string): readonly string[] => {
+        try {
+            const { mtimeMs, size } = fs.statSync(file);
+            const held = importsByFile.get(file);
+            if (held && held.mtimeMs === mtimeMs && held.size === size) {
+                return held.modules;
+            }
+            const modules = [...new Set([...fs.readFileSync(file, 'utf8').matchAll(IMPORT_LINE)].map((match) => match[1]))];
+            importsByFile.set(file, { mtimeMs, size, modules });
+            return modules;
+        } catch {
+            return [];
+        }
+    };
+
     /**
-     * What a module is made from: the arguments, each source's time and size, and the bytes of its direct project
-     * dependencies' modules (VSXcode's where there, else the products folder's). Taken before the emit, so a source
+     * What a module is made from: the arguments, each source's time and size, and the bytes of the modules of the
+     * targets it depends on (VSXcode's where there, else the products folder's). Taken before the emit, so a source
      * saved during it makes the next look make the module again.
      */
-    const madeFrom = (target: StandInTarget, byName: ReadonlyMap<string, StandInTarget>, listings: Map<string, string[]>): string => {
+    const madeFrom = (target: StandInTarget, dependencies: readonly string[], byName: ReadonlyMap<string, StandInTarget>, listings: Map<string, string[]>): string => {
         const hash = crypto.createHash('sha1').update(JSON.stringify(target.compilerArguments));
         for (const source of target.sources) {
             try {
@@ -222,7 +329,7 @@ export function createStandIns(options: StandInOptions): StandIns {
                 hash.update('\nsource gone');
             }
         }
-        for (const name of [...target.dependencies].sort()) {
+        for (const name of [...dependencies].sort()) {
             const dependency = byName.get(name);
             if (!dependency || dependency.sources.length === 0) {
                 continue;
@@ -353,7 +460,57 @@ export function createStandIns(options: StandInOptions): StandIns {
             return false;
         }
         const byName = new Map(targets().map((target) => [target.name, target]));
-        // The targets the asked ones depend on, directly or through others, each once: a circle ends where it began.
+        // A package target by the folder it is built to and its module: an import is followed within the importer's own folder.
+        const packages = new Map<string, StandInTarget>();
+        for (const target of byName.values()) {
+            if (target.package) {
+                packages.set(`${target.productsFolder}\t${target.moduleName}`, target);
+            }
+        }
+        /** What a target depends on: the build graph's targets, and the package targets its sources import. */
+        const depends = new Map<string, readonly string[]>();
+        const dependenciesOf = (target: StandInTarget): readonly string[] => {
+            let names = depends.get(target.name);
+            if (!names) {
+                const imported = new Set<string>();
+                if (packages.size > 0) {
+                    for (const source of target.sources) {
+                        for (const moduleName of importsOf(source)) {
+                            const found = packages.get(`${target.productsFolder}\t${moduleName}`);
+                            if (found && found.name !== target.name) {
+                                imported.add(found.name);
+                            }
+                        }
+                    }
+                }
+                names = [...target.dependencies, ...[...imported].sort()];
+                depends.set(target.name, names);
+            }
+            return names;
+        };
+        const listings = new Map<string, string[]>();
+        const needs = (target: StandInTarget): boolean => {
+            // A framework that mixes Swift and Objective-C: its importers fail on its Objective-C module either way.
+            if (target.sources.length === 0 || target.compilerArguments.includes(OBJECTIVE_C_SIDE)) {
+                return false;
+            }
+            if (missing.get(target.productsFolder)?.has(target.name) !== true && !compilesNothing) {
+                return false;
+            }
+            // Only where the products folder holds none, as it is now: a build that was stopped, or one that still
+            // runs, has said nothing at an end, and may have delivered the target's own since.
+            if (deliveredFiles(productsOf(target), target.moduleName, listings).length > 0) {
+                if (fs.existsSync(moduleOf(target))) {
+                    remove(target.productsFolder, target.moduleName, made(target.productsFolder).get(target.moduleName) ?? [], "the products folder holds Xcode's");
+                }
+                return false;
+            }
+            return true;
+        };
+        // The targets the asked ones depend on, directly or through others, that need a module, each once and after
+        // what it depends on: a circle ends where it began. The build graph's dependencies are followed in any case.
+        // What a target imports is read only where it is asked for or needs a module: behind a module Xcode delivered,
+        // nothing it imports is missing.
         const order: StandInTarget[] = [];
         const met = new Set<string>();
         const walk = (name: string): void => {
@@ -365,39 +522,26 @@ export function createStandIns(options: StandInOptions): StandIns {
             if (!target) {
                 return;
             }
-            for (const dependency of target.dependencies) {
+            const needed = needs(target);
+            for (const dependency of needed ? dependenciesOf(target) : target.dependencies) {
                 walk(dependency);
             }
-            order.push(target);
+            if (needed) {
+                order.push(target);
+            }
         };
         for (const name of asked) {
-            for (const dependency of byName.get(name)?.dependencies ?? []) {
+            const target = byName.get(name);
+            for (const dependency of target ? dependenciesOf(target) : []) {
                 walk(dependency);
             }
         }
-        const listings = new Map<string, string[]>();
         let left = false;
         for (const target of order) {
             if (stopped) {
                 break;
             }
-            // A framework that mixes Swift and Objective-C: its importers fail on its Objective-C module either way.
-            if (target.sources.length === 0 || target.compilerArguments.includes(OBJECTIVE_C_SIDE)) {
-                continue;
-            }
-            const tried = missing.get(target.productsFolder)?.has(target.name) === true;
-            if (!tried && !compilesNothing) {
-                continue;
-            }
-            // Only where the products folder holds none, as it is now: a build that was stopped, or one that still
-            // runs, has said nothing at an end, and may have delivered the target's own since.
-            if (deliveredFiles(productsOf(target), target.moduleName, listings).length > 0) {
-                if (fs.existsSync(moduleOf(target))) {
-                    remove(target.productsFolder, target.moduleName, made(target.productsFolder).get(target.moduleName) ?? [], "the products folder holds Xcode's");
-                }
-                continue;
-            }
-            const from = madeFrom(target, byName, listings);
+            const from = madeFrom(target, dependenciesOf(target), byName, listings);
             if (isCurrent(target, from) || inVain.get(keyOf(target)) === from) {
                 continue;
             }
@@ -405,7 +549,9 @@ export function createStandIns(options: StandInOptions): StandIns {
                 left = true;
                 continue;
             }
-            await make(target, from, tried ? 'the build tried the target and delivered no module' : 'builds compile nothing, and the products folder holds no module of it');
+            await make(target, from, missing.get(target.productsFolder)?.has(target.name) === true
+                ? 'the build tried the target and delivered no module'
+                : 'builds compile nothing, and the products folder holds no module of it');
         }
         leftUnmade = left;
         return left;
@@ -450,7 +596,7 @@ export function createStandIns(options: StandInOptions): StandIns {
         buildStarting(): void {
             emitting?.controller.abort();
         },
-        buildEnded(build: { compiled: boolean; exitCode: number | null; tried: ReadonlySet<string> }, targets: readonly StandInTarget[]): void {
+        buildEnded(build: { compiled: boolean; exitCode: number | null; tried: readonly TriedTarget[] }, targets: readonly StandInTarget[]): void {
             if (stopped) {
                 return;
             }
@@ -459,10 +605,9 @@ export function createStandIns(options: StandInOptions): StandIns {
                 compilesNothing = true;
                 return;
             }
-            // One that ended well with nothing to compile tried nothing, and left no target without a module.
             compilesNothing = false;
             const listings = new Map<string, string[]>();
-            const folders = new Set(targets.map((target) => target.productsFolder));
+            const folders = new Set([...targets.map((target) => target.productsFolder), ...build.tried.map((target) => target.productsFolder)]);
             // What a build for another destination left missing in a folder of its own is said anew by the first build
             // there, as at the start; kept, it would only hold every request off the answer from memory.
             for (const productsFolder of [...missing.keys()]) {
@@ -471,12 +616,13 @@ export function createStandIns(options: StandInOptions): StandIns {
                 }
             }
             for (const productsFolder of folders) {
-                const inFolder = targets.filter((target) => target.productsFolder === productsFolder);
-                const now = new Set(inFolder
-                    .filter((target) => build.tried.has(target.name) && deliveredFiles(productsOf(target), target.moduleName, listings).length === 0)
-                    .map((target) => target.name));
-                missing.set(productsFolder, now);
-                const kept = new Set(inFolder.filter((target) => now.has(target.name)).map((target) => target.moduleName));
+                // Only a build that failed leaves a target without a module. One that ended well compiled all it tried:
+                // a target it left no module of where VSXcode looks is of a kind that delivers none there, as a
+                // package's executable target and a macro's own are.
+                const now = build.exitCode === 0 ? [] : build.tried.filter((target) => target.productsFolder === productsFolder
+                    && deliveredFiles(path.join(options.productsRoot, productsFolder), target.moduleName, listings).length === 0);
+                missing.set(productsFolder, new Set(now.map((target) => target.name)));
+                const kept = new Set(now.map((target) => target.moduleName));
                 for (const [moduleName, files] of made(productsFolder)) {
                     if (!kept.has(moduleName)) {
                         remove(productsFolder, moduleName, files, "the build delivered the target's own, or did not try the target");

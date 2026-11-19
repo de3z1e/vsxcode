@@ -283,6 +283,8 @@ export function fileBlock(
 export type ModelTarget = BuildGraphTarget & {
     /** A package target whose files lie outside the workspace folder: SourceKit-LSP keeps it out of the project's own lists. */
     dependency?: boolean;
+    /** A package target: the products folder its lines were taken from, the destination's or the Mac's. */
+    productsFolder?: string;
 };
 
 export interface ApplyOptions {
@@ -343,7 +345,7 @@ export function packageTargets(record: ArgumentsRecord, options: ApplyOptions): 
     } catch {
         // Named as given.
     }
-    const chosen = new Map<string, RecordedTarget>();
+    const chosen = new Map<string, { entry: RecordedTarget; folder: string }>();
     for (const folder of [options.destinationFolder, HOST_FOLDER]) {
         const inFolder = new Map<string, { architecture: string; entry: RecordedTarget }>();
         for (const [key, entry] of Object.entries(record.folders[folder] ?? {})) {
@@ -359,12 +361,12 @@ export function packageTargets(record: ArgumentsRecord, options: ApplyOptions): 
         }
         for (const [name, { entry }] of inFolder) {
             if (!chosen.has(name)) {
-                chosen.set(name, entry);
+                chosen.set(name, { entry, folder });
             }
         }
     }
     const targets: ModelTarget[] = [];
-    for (const [name, entry] of [...chosen].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))) {
+    for (const [name, { entry, folder }] of [...chosen].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))) {
         const sources = entry.files.map((file) => respelled(file, options.workspaceFolder, realWorkspace)).filter((file): file is string => file !== undefined);
         if (sources.length === 0) {
             continue;
@@ -384,6 +386,7 @@ export function packageTargets(record: ArgumentsRecord, options: ApplyOptions): 
             platform: /-macos/.test(triple) ? 'macOS' : 'iOS',
             deploymentTarget: '',
             synchronizedFolders: [],
+            productsFolder: folder,
             ...(sources.every((file) => file === options.workspaceFolder || file.startsWith(options.workspaceFolder + path.sep)) ? {} : { dependency: true })
         });
     }
