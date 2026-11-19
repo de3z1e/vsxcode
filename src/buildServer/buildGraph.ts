@@ -47,7 +47,10 @@ export interface BuildGraphTarget {
     isTest: boolean;
     /** Absolute paths of the Swift files the compiler gets, sorted, so the list doesn't follow the project file's object ids. */
     sources: string[];
-    /** Names of the project's targets this one depends on. */
+    /**
+     * Names of the project's targets this one depends on: the ones it names, then the ones whose product it uses in a
+     * Frameworks or copy-files phase, which Xcode builds before it without being told.
+     */
     dependencies: string[];
     /** Product names of the Swift packages this one depends on. */
     packageProducts: string[];
@@ -432,6 +435,75 @@ function holdsPackageProduct(index: ProjectIndex, target: ProjectObject): boolea
         stringList(index.object(phaseId)?.files).some((buildFileId) => index.object(buildFileId)?.productRef !== undefined));
 }
 
+/** Names in code-point order, which no project format's own order of objects decides. */
+function byCodePoint(left: string, right: string): number {
+    const first = Array.from(left);
+    const second = Array.from(right);
+    for (let at = 0; at < first.length && at < second.length; at += 1) {
+        const difference = (first[at].codePointAt(0) ?? 0) - (second[at].codePointAt(0) ?? 0);
+        if (difference !== 0) {
+            return difference;
+        }
+    }
+    return first.length - second.length;
+}
+
+/**
+ * Appends the targets whose product a Frameworks or copy-files phase holds, which Xcode builds first unasked; an edge
+ * closing a circle is logged and left out, targets taken by name so both project formats keep the same edges.
+ */
+function addUsedTargets(
+    index: ProjectIndex,
+    natives: ReadonlyArray<{ id: string; object: ProjectObject }>,
+    targets: BuildGraphTarget[],
+    logger: ((message: string) => void) | undefined
+): void {
+    const byProduct = new Map<string, string>();
+    natives.forEach(({ object }, at) => {
+        const product = stringValue(object.productReference);
+        if (product !== undefined) {
+            byProduct.set(product, targets[at].name);
+        }
+    });
+    const byName = new Map(targets.map((target) => [target.name, target]));
+    const reaches = (from: string, to: string): boolean => {
+        const seen = new Set<string>();
+        const open = [from];
+        while (open.length > 0) {
+            const name = open.pop() as string;
+            if (name === to) {
+                return true;
+            }
+            if (!seen.has(name)) {
+                seen.add(name);
+                open.push(...(byName.get(name)?.dependencies ?? []));
+            }
+        }
+        return false;
+    };
+    const inNameOrder = natives.map(({ object }, at) => ({ object, target: targets[at] }))
+        .sort((left, right) => byCodePoint(left.target.name, right.target.name));
+    for (const { object, target } of inNameOrder) {
+        for (const phaseId of stringList(object.buildPhases)) {
+            const phase = index.object(phaseId);
+            if (phase?.isa !== 'PBXFrameworksBuildPhase' && phase?.isa !== 'PBXCopyFilesBuildPhase') {
+                continue;
+            }
+            for (const buildFileId of stringList(phase.files)) {
+                const used = byProduct.get(stringValue(index.object(buildFileId)?.fileRef) ?? '');
+                if (used === undefined || used === target.name || target.dependencies.includes(used)) {
+                    continue;
+                }
+                if (reaches(used, target.name)) {
+                    logger?.(`[buildGraph] ${target.name} uses the product of ${used}, which depends on ${target.name}: that dependency is left out`);
+                    continue;
+                }
+                target.dependencies.push(used);
+            }
+        }
+    }
+}
+
 /** The target that hosts a test bundle: `TestTargetID` in the project's target attributes. */
 function hostOf(index: ProjectIndex, targetId: string): ProjectObject | undefined {
     const attributes = index.project?.attributes as { TargetAttributes?: Record<string, { TestTargetID?: unknown } | undefined> } | undefined;
@@ -467,7 +539,8 @@ export function buildGraph(input: BuildGraphInput): BuildGraphTarget[] | Project
         return folders;
     };
 
-    return index.objectsOfIsa('PBXNativeTarget').map(({ id, object }) => {
+    const natives = index.objectsOfIsa('PBXNativeTarget');
+    const targets = natives.map(({ id, object }): BuildGraphTarget => {
         const name = stringValue(object.name) ?? '';
         const productType = stringValue(object.productType) ?? '';
         const listId = stringValue(object.buildConfigurationList);
@@ -573,4 +646,6 @@ export function buildGraph(input: BuildGraphInput): BuildGraphTarget[] | Project
             synchronizedFolders: files.synchronizedFolders
         };
     });
+    addUsedTargets(index, natives, targets, input.logger);
+    return targets;
 }

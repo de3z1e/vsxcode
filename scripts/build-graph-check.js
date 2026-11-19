@@ -442,6 +442,130 @@ function checkFormats(environment) {
                 JSON.stringify(fromJSON.find((entry) => entry.name === name)) !== JSON.stringify(fromPbxproj.find((entry) => entry.name === name))).join(', '));
 }
 
+// ── Targets a target uses without naming them ───────────────────────────────────────
+
+/** The targets whose Swift driver block a build log holds, in the order Xcode printed them. */
+function compiledInOrder(log) {
+    const order = [];
+    for (const line of log.split('\n')) {
+        const block = /^SwiftDriver .+ normal \S+ com\.apple\.xcode\.tools\.swift\.compiler \(in target '(.+)' from project '.+'\)$/.exec(line);
+        if (block && !order.includes(block[1])) { order.push(block[1]); }
+    }
+    return order;
+}
+
+/**
+ * Xcode builds, before a target and without being told, the targets whose product the target links or copies. The
+ * graph gives those as dependencies too. Held to Xcode on the fixture with no target naming Both, Solo or Kit: with
+ * the uses Xcode builds all of them in the graph's order, without them it cannot resolve the app's import.
+ */
+function checkUsedTargets(environment) {
+    console.log('targets a target uses without naming them');
+    const { buildGraph } = compiled('buildServer/buildGraph.js');
+    const fixture = graphFixture();
+    const base = layOut(environment.root, 'Graph-uses', fixture);
+    const converted = spawnSync('/usr/bin/xcrun', ['xcodebuild', '-convert-project', 'pbxproj', '-project', path.join(base, fixture.bundle)], { cwd: base, encoding: 'utf8' });
+    const pbxproj = path.join(base, fixture.bundle, 'project.pbxproj');
+    if (converted.status !== 0 || !fs.existsSync(pbxproj)) {
+        report(false, 'Xcode converts the fixture for the variants', `exit ${converted.status}`);
+        return;
+    }
+    const convertedText = fs.readFileSync(pbxproj, 'utf8');
+    /**
+     * The converted project with changes, as the text of an XML property list. `change` gets `unname(from, name)`,
+     * which takes a named dependency out, and `use(user, how, used)`, which puts the product of `used` (or, with
+     * `reference`, any reference) into the user's Frameworks phase (`link`) or a copy-files phase of its own (`copy`).
+     */
+    let variants = 0;
+    const variant = (change) => {
+        const project = JSON.parse(spawnSync('plutil', ['-convert', 'json', '-o', '-', pbxproj], { encoding: 'utf8', maxBuffer: 1 << 28 }).stdout);
+        const objects = project.objects;
+        const target = (name) => Object.values(objects).find((object) => object.isa === 'PBXNativeTarget' && object.name === name);
+        const idOf = (object) => Object.keys(objects).find((id) => objects[id] === object);
+        let made = 0;
+        change({
+            unname: (from, name) => { target(from).dependencies = (target(from).dependencies || []).filter((id) => objects[id].target !== idOf(target(name))); },
+            use: (user, how, used, reference) => {
+                made += 1;
+                const buildFile = `AC00000000000000000000F${made}`;
+                objects[buildFile] = { isa: 'PBXBuildFile', fileRef: reference || target(used).productReference };
+                if (how === 'link') {
+                    const phase = target(user).buildPhases.map((id) => objects[id]).find((entry) => entry.isa === 'PBXFrameworksBuildPhase');
+                    phase.files = [...(phase.files || []), buildFile];
+                } else {
+                    const phase = `AC00000000000000000000E${made}`;
+                    objects[phase] = { isa: 'PBXCopyFilesBuildPhase', buildActionMask: '2147483647', dstPath: '', dstSubfolderSpec: '10', files: [buildFile], name: 'Embed Frameworks', runOnlyForDeploymentPostprocessing: '0' };
+                    target(user).buildPhases = [...target(user).buildPhases, phase];
+                }
+            }
+        });
+        variants += 1;
+        const file = path.join(environment.root, `Graph-uses-variant-${variants}.json`);
+        fs.writeFileSync(file, JSON.stringify(project));
+        return spawnSync('plutil', ['-convert', 'xml1', '-o', '-', file], { encoding: 'utf8', maxBuffer: 1 << 28 }).stdout;
+    };
+    const graphOf = (contents, projectDir, lines = []) => {
+        const graph = buildGraph({
+            contents, projectDir, configurationName: 'Debug', destination: 'simulator', developerDir: environment.developerDir,
+            productsRoot: path.join(environment.root, 'Products'), moduleCachePath: path.join(environment.root, 'ModuleCache'),
+            toolchainSwiftVersion: environment.swiftVersion, hostArchitecture: environment.architecture, logger: (line) => lines.push(line)
+        });
+        return typeof graph === 'string' ? {} : Object.fromEntries(graph.map((entry) => [entry.name, entry.dependencies]));
+    };
+    const list = (names) => JSON.stringify(names || 'no such target');
+    const unnamed = ({ unname }) => { unname('App', 'Kit'); unname('App', 'Solo'); unname('App', 'Both'); unname('Both', 'Kit'); };
+    const simulator = `-destination "id=${environment.simulator.udid}"`;
+    const built = (name, text) => {
+        const work = layOut(environment.root, name, { ...fixture, file: 'project.pbxproj', text });
+        const result = buildForTesting(work, fixture, 'App', simulator, path.join(environment.root, `${name}-dd`));
+        return { ...result, order: compiledInOrder(result.log), graph: graphOf(text, work) };
+    };
+
+    // Built: the app links Solo's product and Both's, Both copies Kit's, and nobody names any of the three.
+    const used = built('Graph-used', variant((change) => { unnamed(change); change.use('App', 'link', 'Solo'); change.use('App', 'link', 'Both'); change.use('Both', 'copy', 'Kit'); }));
+    const before = (first, second) => used.order.includes(first) && used.order.includes(second) && used.order.indexOf(first) < used.order.indexOf(second);
+    report(used.status === 0 && ['Solo', 'Both', 'Kit', 'MacOnly', 'App', 'AppTests'].every((name) => used.order.includes(name)),
+        'Xcode builds the targets whose product the app links and a framework copies, though no target names them', `exit ${used.status}; ${used.order.join(', ')}`);
+    report(before('Solo', 'App') && before('Both', 'App') && before('Kit', 'Both'), "each of them before the target that uses it", used.order.join(', '));
+    report(list(used.graph.App) === list(['Solo', 'Both']) && list(used.graph.Both) === list(['MacOnly', 'Kit']),
+        'the graph gives the app the two it links, in its phase\'s order, and the framework the one it names and then the one it copies',
+        `App: ${list(used.graph.App)}; Both: ${list(used.graph.Both)}`);
+    // Built: the same without the uses. That Xcode then cannot build the app is what says the uses made it build the three.
+    const unused = built('Graph-unused', variant(unnamed));
+    report(unused.status !== 0 && !['Solo', 'Both', 'Kit'].some((name) => unused.order.includes(name)) && /Unable to resolve module dependency: 'Kit'/.test(unused.log),
+        "without the uses Xcode builds none of the three and cannot resolve the app's import", `exit ${unused.status}; ${unused.order.join(', ')}`);
+    report(list(unused.graph.App) === list([]) && list(unused.graph.Both) === list(['MacOnly']), 'and the graph gives the app none', `App: ${list(unused.graph.App)}; Both: ${list(unused.graph.Both)}`);
+
+    // Without a build, on the converted fixture, where the app names Kit, Solo and Both, and Both names Kit and the Mac-only target.
+    const twice = graphOf(variant(({ unname, use }) => { unname('App', 'Solo'); use('App', 'link', 'Solo'); use('App', 'copy', 'Solo'); }), base);
+    report(list(twice.App) === list(['Kit', 'Both', 'Solo']), 'a product linked and copied is one dependency, after the named ones', list(twice.App));
+    const own = graphOf(variant(({ use }) => { use('Kit', 'link', 'Kit'); use('Kit', 'link', undefined, 'AC0000000000000000000FFF'); }), base);
+    report(list(own.Kit) === list([]), 'a target that links its own product, or a reference no target makes, gets none', list(own.Kit));
+    const named = graphOf(variant(({ use }) => { use('App', 'link', 'Kit'); }), base);
+    report(list(named.App) === list(graphOf(convertedText, base).App) && list(named.App) === list(['Kit', 'Solo', 'Both']),
+        'a target that is named and used is given once, where it was named', list(named.App));
+    const circleLog = [];
+    const circle = graphOf(variant(({ use }) => { use('Both', 'link', 'Solo'); use('Solo', 'link', 'Both'); }), base, circleLog);
+    report(list(circle.Both) === list(['Kit', 'MacOnly', 'Solo']) && list(circle.Solo) === list([])
+        && circleLog.filter((line) => /Solo uses the product of Both, which depends on Solo/.test(line)).length === 1,
+        'two targets that link each other\'s product: the first by name gets its edge, the other\'s is left out and logged',
+        `Both: ${list(circle.Both)}; Solo: ${list(circle.Solo)}; ${circleLog.join(' | ').slice(0, 160)}`);
+    const backLog = [];
+    const back = graphOf(variant(({ use }) => { use('MacOnly', 'link', 'Both'); }), base, backLog);
+    report(list(back.MacOnly) === list([]) && list(back.Both) === list(['Kit', 'MacOnly']) && backLog.some((line) => /MacOnly uses the product of Both, which depends on MacOnly/.test(line)),
+        'a use of a target that names the user is left out, and the named dependency stays', `MacOnly: ${list(back.MacOnly)}; Both: ${list(back.Both)}`);
+
+    // The JSON format: a product's membership of the app's Frameworks phase.
+    const product = '{ "path": "<PRODUCTS>/Solo Kit-2.framework", "id": "AA00000000000000000000A4", "type": "wrapper.framework", "index": false },';
+    const namesSolo = '        "Kit",\n        "Solo",\n        "Both",';
+    const jsonText = fixture.text.split(product).length === 2 && fixture.text.split(namesSolo).length === 2
+        ? fixture.text.replace(namesSolo, '        "Kit",\n        "Both",').replace(product, product.replace('"index": false }', '"index": false, "target-membership": [ "App/frameworks" ] }'))
+        : undefined;
+    const fromJSON = jsonText === undefined ? {} : graphOf(jsonText, base);
+    report(jsonText !== undefined && list(fromJSON.App) === list(['Kit', 'Both', 'Solo']), 'in the JSON format a product in the app\'s Frameworks phase gives the same dependency',
+        jsonText === undefined ? 'the fixture\'s text is not as the case expects' : list(fromJSON.App));
+}
+
 // ── Folder types ─────────────────────────────────────────────────────────────────────
 
 /** Folder names Xcode enters although they look special, and the four it skips by name. */
@@ -679,6 +803,7 @@ async function main() {
         }
 
         checkFormats(environment);
+        checkUsedTargets(environment);
         checkFolderTypes(environment);
         checkModuleNames(environment);
     } catch (error) {
