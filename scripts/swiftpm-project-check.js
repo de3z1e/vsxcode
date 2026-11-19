@@ -35,6 +35,10 @@
  * `$(SRCROOT)`, under the SDK and under a setting defined nowhere, `swift package dump-package` must accept what
  * package mode generates.
  *
+ * A local package the project lists as a plain folder is declared by its path and its products are tied to it, a
+ * local package is named by its folder whatever path its reference spells, and a product no listed folder offers is
+ * left out: `swift package describe` must accept what package mode generates for each.
+ *
  * Package mode also undoes what the in-memory mode may have written for it: where workspace state says VSXcode turned
  * the Swift extension's language server off (`swift.sourcekit-lsp.disable` in the workspace settings) and the entry
  * is still on, the pass writes the destination's arguments, then removes the entry, and restarts nothing; an entry
@@ -1026,6 +1030,110 @@ const SCENARIOS = [
                 .map((line) => line.split(workspace.root).join('<workspace>').trim().slice(0, 160));
             expect.that(dump.status === 0, `SwiftPM refuses the manifest: ${JSON.stringify(reason)}`);
             return { workspace, problems: expect.problems, logs: [open] };
+        }
+    },
+    {
+        name: 'package mode: a local package the project lists as a folder is declared, and every local package is named by its folder',
+        run() {
+            const expect = expectations('folder packages');
+            const folderReference = (id, name) => `\t\t${id} /* ${name} */ = {isa = PBXFileReference; lastKnownFileType = wrapper; name = ${name}; path = Packages/${name}; sourceTree = "<group>"; };\n`;
+            // The ordinary project with folder references under Packages, product dependencies (each naming the given
+            // package reference, or none) and, where asked for, a local package reference.
+            const derive = ({ folders, dependencies, localReference }) => {
+                let text = SYNC_APP_PBXPROJ;
+                text = replaceOnce(text, '/* End PBXFileReference section */', `${folders.map(([id, name]) => folderReference(id, name)).join('')}/* End PBXFileReference section */`);
+                text = replaceOnce(text, '\t\t\t\tE70000000000000000000003 /* Products */,\n\t\t\t);\n\t\t\tsourceTree = "<group>";',
+                    `${folders.map(([id, name]) => `\t\t\t\t${id} /* ${name} */,\n`).join('')}\t\t\t\tE70000000000000000000003 /* Products */,\n\t\t\t);\n\t\t\tsourceTree = "<group>";`);
+                text = replaceOnce(text, '\t\t\tpackageProductDependencies = (\n\t\t\t);',
+                    `\t\t\tpackageProductDependencies = (\n${dependencies.map(([id, name]) => `\t\t\t\t${id} /* ${name} */,\n`).join('')}\t\t\t);`);
+                const sections = [];
+                if (localReference) {
+                    sections.push(`/* Begin XCLocalSwiftPackageReference section */\n\t\t${localReference.id} /* XCLocalSwiftPackageReference "${localReference.path}" */ = {\n`
+                        + `\t\t\tisa = XCLocalSwiftPackageReference;\n\t\t\trelativePath = ${localReference.path};\n\t\t};\n/* End XCLocalSwiftPackageReference section */\n\n`);
+                }
+                sections.push(`/* Begin XCSwiftPackageProductDependency section */\n${dependencies.map(([id, name, reference]) =>
+                    `\t\t${id} /* ${name} */ = {\n\t\t\tisa = XCSwiftPackageProductDependency;\n${reference ? `\t\t\tpackage = ${reference};\n` : ''}\t\t\tproductName = ${name};\n\t\t};\n`).join('')}`
+                    + '/* End XCSwiftPackageProductDependency section */\n\n');
+                return replaceOnce(text, '/* Begin XCConfigurationList section */', `${sections.join('')}/* Begin XCConfigurationList section */`);
+            };
+            const made = [];
+            // A workspace with that project and, under Packages, one package per entry: its folder, and the library it offers.
+            const prepared = (project, packages) => {
+                const workspace = makeWorkspace('ordinary-fresh');
+                made.push(workspace);
+                fs.writeFileSync(path.join(workspace.root, 'SyncApp.xcodeproj', 'project.pbxproj'), project);
+                for (const [folder, library] of packages) {
+                    const dir = path.join(workspace.root, 'Packages', folder);
+                    fs.mkdirSync(path.join(dir, 'Sources', folder), { recursive: true });
+                    fs.writeFileSync(path.join(dir, 'Package.swift'), '// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(\n'
+                        + `    name: "${folder}",\n    products: [.library(name: "${library}", targets: ["${folder}"])],\n    targets: [.target(name: "${folder}")]\n)\n`);
+                    fs.writeFileSync(path.join(dir, 'Sources', folder, `${folder}.swift`), `public let from${folder} = 1\n`);
+                }
+                return workspace;
+            };
+            const generate = (workspace) => {
+                const [open] = runPackage(workspace, [{ kind: 'activate' }]);
+                checkNoCrash(open, expect);
+                let manifest = '';
+                try { manifest = fs.readFileSync(path.join(workspace.root, 'Package.swift'), 'utf8'); } catch { /* reported by the caller */ }
+                // SwiftPM's own verdict on the manifest and the packages it names, asked in the temp workspace.
+                const describe = spawnSync('swift', ['package', 'describe'], { cwd: workspace.root, encoding: 'utf8', timeout: 300000, maxBuffer: 64 * 1024 * 1024 });
+                const reason = `${describe.stdout || ''}\n${describe.stderr || ''}`.split('\n').filter((line) => /error: /.test(line)).slice(0, 1)
+                    .map((line) => line.split(workspace.root).join('<workspace>').trim().slice(0, 170));
+                return { open, manifest, accepted: describe.status === 0, reason };
+            };
+            const count = (text, part) => text.split(part).length - 1;
+
+            // Folders alone: one a target links, one nothing links, two that offer the same product, and a product none offers.
+            const listed = generate(prepared(derive({
+                folders: [['F00000000000000000000A01', 'Kit'], ['F00000000000000000000A02', 'Unused'], ['F00000000000000000000A03', 'TwinA'], ['F00000000000000000000A04', 'TwinB']],
+                dependencies: [['F00000000000000000000B01', 'Kit'], ['F00000000000000000000B02', 'Missing'], ['F00000000000000000000B03', 'Twin']]
+            }), [['Kit', 'Kit'], ['Unused', 'Unused'], ['TwinA', 'Twin'], ['TwinB', 'Twin']]));
+            for (const entry of ['.package(path: "Packages/Kit")', '.product(name: "Kit", package: "Kit")', '.package(path: "Packages/TwinA")', '.product(name: "Twin", package: "TwinA")']) {
+                expect.that(count(listed.manifest, entry) === 1, `the manifest holds ${entry} ${count(listed.manifest, entry)} time(s), not once`);
+            }
+            expect.that(!listed.manifest.includes('Unused') && !listed.manifest.includes('TwinB'), 'a folder no product is taken from was declared');
+            expect.that(!listed.manifest.includes('Missing'), 'a product no listed folder offers was written');
+            expect.that(logLines(listed.open, 'the product "Missing" is offered by no package the project lists; left out').length === 1, 'the log does not name the product left out, once');
+            expect.that(logLines(listed.open, 'the product "Twin" is offered by several folders the project lists; taken from Packages/TwinA, not from Packages/TwinB').length === 1,
+                'the log does not say which folder a product two folders offer is taken from');
+            expect.that(listed.accepted, `SwiftPM refuses the manifest with folder packages: ${JSON.stringify(listed.reason)}`);
+
+            // A package the project both references and lists: declared once, and named by its folder, not by the reference's path.
+            const both = generate(prepared(derive({
+                folders: [['F00000000000000000000A01', 'Kit']],
+                dependencies: [['F00000000000000000000B01', 'Kit', 'F00000000000000000000C01']],
+                localReference: { id: 'F00000000000000000000C01', path: 'Packages/Kit' }
+            }), [['Kit', 'Kit']]));
+            expect.that(count(both.manifest, '.package(path: "Packages/Kit")') === 1 && count(both.manifest, '.package(') === 1, 'a package referenced and listed is not declared exactly once');
+            expect.that(count(both.manifest, '.product(name: "Kit", package: "Kit")') === 1 && !both.manifest.includes('package: "Packages/Kit"'),
+                "a local package reference's product does not name the package by its folder");
+            expect.that(both.accepted, `SwiftPM refuses the manifest with a local package reference at a nested path: ${JSON.stringify(both.reason)}`);
+
+            // A reference alone, and a product that names no package: the package is known by the product's name, so the entry is as it was.
+            const known = generate(prepared(derive({
+                folders: [],
+                dependencies: [['F00000000000000000000B01', 'Kit']],
+                localReference: { id: 'F00000000000000000000C01', path: 'Packages/Kit' }
+            }), [['Kit', 'Kit']]));
+            expect.that(count(known.manifest, '.package(path: "Packages/Kit")') === 1 && count(known.manifest, '.product(name: "Kit", package: "Kit")') === 1,
+                'a product named like a declared package lost its entry');
+            expect.that(known.accepted, `SwiftPM refuses the manifest whose product is named like its package: ${JSON.stringify(known.reason)}`);
+
+            // The same with the product's name in another letter case, which SwiftPM takes for the package's all the same: the entry stays, as written.
+            const otherCase = generate(prepared(derive({
+                folders: [],
+                dependencies: [['F00000000000000000000B01', 'kit']],
+                localReference: { id: 'F00000000000000000000C01', path: 'Packages/Kit' }
+            }), [['Kit', 'Kit']]));
+            expect.that(count(otherCase.manifest, '.product(name: "kit", package: "kit")') === 1 && logLines(otherCase.open, 'is offered by no package the project lists').length === 0,
+                'a product named like a declared package but for its letter case lost its entry');
+
+            for (const workspace of made.slice(1)) {
+                fs.rmSync(workspace.root, { recursive: true, force: true });
+                fs.rmSync(workspace.statePath, { force: true });
+            }
+            return { workspace: made[0], problems: expect.problems, logs: [listed.open, both.open, known.open, otherCase.open] };
         }
     },
 

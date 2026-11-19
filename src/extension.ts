@@ -11,13 +11,14 @@ import type {
     TargetDefinition,
     TargetOutput,
     ProductDefinition,
-    SwiftPackageProductDependency
+    SwiftPackageProductDependency,
+    SwiftPackageReference
 } from './types/interfaces';
 import { DEFAULT_SWIFT_VERSION } from './types/constants';
 import { detectSwiftToolsVersion, detectMacOSVersion, isXcodeFirstLaunchNeeded, isXcodeFirstLaunchComplete } from './utils/version';
 import { determineTargetPath } from './utils/path';
 import { parseNativeTargets, isTestTarget, mapProductType, parseTargetDependencies, parseBuildPhaseIds } from './parsers/targets';
-import { parseSwiftPackageReferences, parseSwiftPackageProductDependencies } from './parsers/packages';
+import { findLocalPackageFolders, parseSwiftPackageReferences, parseSwiftPackageProductDependencies } from './parsers/packages';
 import { getBuildSettingsForTarget, getProjectBuildSettings, resolveConfigurationListId, platformsSupported } from './parsers/buildSettings';
 import { parseDefaultLocalization, parseDeploymentTargets, parseExcludedFiles, parseSwiftVersion, usesSwiftPMObjectIds } from './parsers/project';
 import { createSwiftPMProjects } from './utils/swiftPMProject';
@@ -449,6 +450,63 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
 
     const packageName = path.basename(selectedProject, '.xcodeproj');
 
+    // A local package the project lists as a plain folder: the dependencies on its products name no package.
+    const packageFolders = findLocalPackageFolders(pbxContents, rootPath);
+    // SwiftPM knows a local package by its folder's name, and takes two spellings of a folder for one whatever their letter case.
+    const folderKey = (folder: string): string => path.resolve(rootPath, folder).toLowerCase();
+    const packageIdentity = (reference: SwiftPackageReference): string =>
+        reference.type === 'local' ? path.basename(path.resolve(rootPath, reference.path || reference.name)) : reference.name;
+    const references = Array.from(packageReferences.values());
+    // SwiftPM compares a package's name without regard to letter case.
+    const referenceIdentities = new Set(references.map((reference) => packageIdentity(reference).toLowerCase()));
+    // The entry each local package's folder is declared by: a reference's, else the one a listed folder gets below.
+    const declaredFolders = new Map<string, SwiftPackageReference>();
+    for (const reference of references) {
+        if (reference.type === 'local') {
+            declaredFolders.set(folderKey(reference.path || reference.name), reference);
+        }
+    }
+    const folderPackages: SwiftPackageReference[] = [];
+    const reportedProducts = new Set<string>();
+    const reportProduct = (product: string, message: string): void => {
+        if (!reportedProducts.has(product)) {
+            reportedProducts.add(product);
+            logger(message);
+        }
+    };
+    /** The entry that ties a product a target links to the package that offers it; undefined when no package the manifest can declare does. */
+    const productEntry = (dependency: SwiftPackageProductDependency): string | undefined => {
+        const product = dependency.productName;
+        const reference = dependency.packageRef ? packageReferences.get(dependency.packageRef) : undefined;
+        if (reference) {
+            return `.product(name: "${product}", package: "${packageIdentity(reference)}")`;
+        }
+        // A declared package known by the product's name: SwiftPM already accepts this entry, so it stays byte for byte.
+        if (referenceIdentities.has(product.toLowerCase())) {
+            return `.product(name: "${product}", package: "${product}")`;
+        }
+        const offering = packageFolders.filter((candidate) => candidate.products.includes(product));
+        if (offering.length === 0) {
+            // Any entry would name a package the manifest never declares, for which SwiftPM refuses it.
+            reportProduct(product, `[packages] the product "${product}" is offered by no package the project lists; left out of Package.swift`);
+            return undefined;
+        }
+        const { folder } = offering[0];
+        if (offering.length > 1) {
+            const others = offering.slice(1).map((candidate) => path.relative(rootPath, candidate.folder)).join(', ');
+            reportProduct(product, `[packages] the product "${product}" is offered by several folders the project lists; taken from ${path.relative(rootPath, folder)}, not from ${others}`);
+        }
+        let declared = declaredFolders.get(folderKey(folder));
+        if (!declared) {
+            const relative = path.relative(rootPath, folder);
+            declared = { id: folder, name: relative, type: 'local', path: relative };
+            declaredFolders.set(folderKey(folder), declared);
+            folderPackages.push(declared);
+        }
+        // Named by the entry that is declared, whose spelling of the folder is the one SwiftPM reads.
+        return `.product(name: "${product}", package: "${packageIdentity(declared)}")`;
+    };
+
     const targetDefinitions: TargetDefinition[] = nativeTargets.map((target) => {
         const testTarget = isTestTarget(target.productType);
         const targetPackageDependencies =
@@ -458,17 +516,8 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
                       .filter(
                           (dependency): dependency is SwiftPackageProductDependency => Boolean(dependency)
                       )
-                      .map((dependency) => {
-                          const packageRef = dependency.packageRef
-                              ? packageReferences.get(dependency.packageRef)
-                              : undefined;
-                          const packageNameValue = (
-                              (packageRef && packageRef.name) ||
-                              dependency.packageName ||
-                              dependency.productName
-                          ) as string;
-                          return `.product(name: "${dependency.productName}", package: "${packageNameValue}")`;
-                      })
+                      .map(productEntry)
+                      .filter((entry): entry is string => entry !== undefined)
                 : [];
 
         const nativeTargetDeps = targetDependencies.get(target.name) || [];
@@ -509,7 +558,7 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
     }
 
     const products = Array.from(productMap.values());
-    const packageDependenciesList = Array.from(packageReferences.values())
+    const packageDependenciesList = [...references, ...folderPackages]
         .sort((left, right) => left.name.localeCompare(right.name))
         .map((reference) => formatPackageDependencyEntry(reference))
         .filter((entry): entry is string => Boolean(entry));

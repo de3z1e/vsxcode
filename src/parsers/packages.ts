@@ -1,5 +1,7 @@
+import * as fs from 'fs';
+import * as path from 'path';
 import type { SwiftPackageReference, SwiftPackageProductDependency, PackageRequirement } from '../types/interfaces';
-import { readProject, stringValue } from './projectIndex';
+import { readProject, resolvedPath, stringValue } from './projectIndex';
 import type { ProjectObject } from './projectIndex';
 
 /** A local package's folder as the reference spells it: `relativePath`, or the older `path`. */
@@ -63,4 +65,46 @@ export function parseSwiftPackageProductDependencies(pbxContents: string): Map<s
         });
     }
     return dependencies;
+}
+
+/** A folder the project lists that holds a `Package.swift`: a local package it references as a plain folder. */
+export interface LocalPackageFolder {
+    /** The folder, as an absolute path. */
+    folder: string;
+    /** The library products its manifest offers. */
+    products: string[];
+}
+
+/**
+ * A manifest's library products, read from its text: asking SwiftPM (`swift package dump-package`) leaves a `.build`
+ * folder in the package's folder. A manifest that builds its product names in code yields none.
+ */
+export function manifestLibraryProducts(manifest: string): string[] {
+    return [...new Set([...manifest.matchAll(/\.library\(\s*name:\s*"([^"]+)"/g)].map((match) => match[1]))];
+}
+
+/**
+ * The folders the project lists as file references that hold a `Package.swift`, by path. Xcode shows a local package
+ * dragged into a project that way, and the dependencies on its products name no package. Every file reference is
+ * asked, whatever its type, since a JSON project's lowering gives none; the project's own folder is not one of them.
+ */
+export function findLocalPackageFolders(pbxContents: string, projectDir: string): LocalPackageFolder[] {
+    const index = readProject(pbxContents);
+    if (typeof index === 'string') { return []; }
+    const own = path.resolve(projectDir);
+    const folders = new Map<string, LocalPackageFolder>();
+    for (const { id } of index.objectsOfIsa('PBXFileReference')) {
+        const resolved = resolvedPath(index, id, projectDir);
+        if (resolved === undefined) { continue; }
+        const folder = path.resolve(resolved);
+        if (folder === own || folders.has(folder)) { continue; }
+        let manifest: string;
+        try {
+            manifest = fs.readFileSync(path.join(folder, 'Package.swift'), 'utf8');
+        } catch {
+            continue;
+        }
+        folders.set(folder, { folder, products: manifestLibraryProducts(manifest) });
+    }
+    return [...folders.values()].sort((left, right) => (left.folder < right.folder ? -1 : left.folder > right.folder ? 1 : 0));
 }
