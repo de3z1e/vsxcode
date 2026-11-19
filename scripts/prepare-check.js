@@ -54,6 +54,7 @@ Module._resolveFilename = function (request, ...rest) {
 require.cache.vscode = { id: 'vscode', filename: 'vscode', loaded: true, exports: new Proxy({ EventEmitter }, { get: (target, key) => (key in target ? target[key] : {}) }) };
 
 const { createPrepare, runBackgroundBuild, unregisterApps } = require(path.join(OUT, 'buildServer/prepare.js'));
+const { createStandIns, responseFileArgument } = require(path.join(OUT, 'buildServer/standInModules.js'));
 const { createDriverReader } = require(path.join(OUT, 'buildServer/xcodeArguments.js'));
 const { UserActivity } = require(path.join(OUT, 'utils/userActivity.js'));
 const { TaskTerminal } = require(path.join(OUT, 'providers/taskProvider.js'));
@@ -67,6 +68,7 @@ function report(ok, label, detail) {
 }
 
 const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 /** Lets every promise that can settle now settle. */
 async function ticks() {
     for (let turn = 0; turn < 5; turn += 1) { await new Promise((resolve) => setImmediate(resolve)); }
@@ -109,8 +111,9 @@ function coordinator({ stamped = false, stamps = new Set(), lateReportMs = 0, re
             state.readers.push(read);
             return {
                 write: (bytes) => read.reader.write(bytes),
-                ended: () => {
+                ended: (outcome) => {
                     read.ended += 1;
+                    read.outcome = outcome;
                     if (reads === 'failing at the end') { throw new Error('the reader failed'); }
                     return { errors: read.reader.errors, driverLines: read.reader.blocks.length };
                 }
@@ -864,6 +867,20 @@ async function checkRunner() {
         report(before > 0 && result.stopped === true && processesNamed(marker) === 0 && took >= atLeast && took < 5000, label,
             `${before} process(es) before, ${processesNamed(marker)} after, ${took} ms`);
     }
+    {
+        // The signal a stop sends first: SIGTERM, or the one its caller names. The shell says which one it got.
+        for (const [stopWith, expected] of [[undefined, 'TERM'], ['SIGINT', 'INT']]) {
+            const said = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-prepare-signal-')), 'signal');
+            const controller = new AbortController();
+            const running = runBackgroundBuild(`trap 'printf INT > ${said}; exit 0' INT; trap 'printf TERM > ${said}; exit 0' TERM; sleep 29.97924; true`, cwd, controller.signal, undefined, undefined, stopWith);
+            await sleep(300);
+            controller.abort();
+            const result = await running;
+            const got = fs.existsSync(said) ? fs.readFileSync(said, 'utf8') : 'nothing';
+            report(result.stopped === true && got === expected && processesNamed('sleep 29.97924') === 0, `a stop sends ${expected === 'TERM' ? 'SIGTERM unless its caller names another signal' : 'the signal its caller names'}, and the group is gone when it resolves`, `the shell got ${got}`);
+            fs.rmSync(path.dirname(said), { recursive: true, force: true });
+        }
+    }
     const chunks = [];
     const printing = await runBackgroundBuild("printf 'one\\n'; sleep 0.2; printf 'two\\n' >&2; sleep 0.2; printf 'three\\n'", cwd, new AbortController().signal, (bytes) => chunks.push(bytes));
     report(printing.exitCode === 0 && chunks.length > 0 && chunks.every((chunk) => Buffer.isBuffer(chunk)) && Buffer.concat(chunks).toString() === 'one\ntwo\nthree\n',
@@ -1054,8 +1071,446 @@ async function checkEditorBuild() {
     report(none.done, 'where a build left no record, taking its apps out of the registry does nothing');
 }
 
+// ── A module Xcode's build did not deliver ──────────────────────────────────────────────
+
+/** What the coordinator tells a build's reader of its end, and when it says the output is current. */
+async function checkWhatABuildSays() {
+    console.log("what a build's reader is told, and when the output is current");
+    {
+        const { state, prepare } = coordinator({ reads: true });
+        report(prepare.current === false, 'before a first build has ended the output is not current');
+        const request = watch(prepare.prepare());
+        await ticks();
+        report(prepare.current === false, 'nor while a build runs');
+        state.builds[0].print(DRIVER('App'));
+        state.builds[0].end(65);
+        await ticks();
+        const told = state.readers[0].outcome;
+        report(request.done && told !== undefined && told.stopped === false && told.exitCode === 65 && told.compiled === true,
+            'a build that compiled and failed: its reader is told the exit code and that a compiler ran', JSON.stringify(told));
+        report(prepare.current === true, 'once it has ended with nothing changed, the output is current and no build runs');
+        prepare.changed();
+        report(prepare.current === false, 'and not after a change');
+    }
+    {
+        const { state, prepare } = coordinator({ reads: true });
+        watch(prepare.prepare());
+        await ticks();
+        state.builds[0].print(PACKAGES_UNRESOLVED);
+        state.builds[0].end(74);
+        await ticks();
+        state.builds[1].print(PACKAGES_UNRESOLVED);
+        state.builds[1].end(74);
+        await ticks();
+        const told = state.readers[0].outcome;
+        report(told !== undefined && told.stopped === false && told.exitCode === 74 && told.compiled === false && state.readers[0].ended === 1,
+            'a build in which no compiler ran: told so once, after its second try', JSON.stringify(told));
+    }
+    {
+        const { state, prepare } = coordinator({ reads: true });
+        watch(prepare.prepare());
+        await ticks();
+        const ready = watch(prepare.userStarting());
+        await ticks();
+        state.builds[0].gone();
+        await ticks();
+        const told = state.readers[0].outcome;
+        report(ready.done && told !== undefined && told.stopped === true, 'a stopped build: told that it was stopped', JSON.stringify(told));
+    }
+}
+
+/**
+ * The modules VSXcode makes where Xcode's build delivered none (src/buildServer/standInModules.ts), with an emit the
+ * check stands in for and folders in a temp folder. `auto` says how an emit ends by itself; with `null` the check
+ * ends each one by hand.
+ */
+function standInsFixture({ limitMs, auto = 'module' } = {}) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-prepare-modules-')));
+    const FOLDER = 'Debug-iphonesimulator';
+    const modulesRoot = path.join(root, 'dd', 'VSXcode', 'Modules');
+    const productsRoot = path.join(root, 'dd', 'Build', 'Products');
+    const state = { may: true, served: Promise.resolve(), servedAsked: 0, log: [], emits: [], auto, made: 0 };
+    const standIns = createStandIns({
+        modulesRoot, productsRoot, swiftc: '/no/compiler', cwd: root, limitMs,
+        mayMake: () => state.may,
+        served: () => { state.servedAsked += 1; return state.served; },
+        log: (message) => state.log.push(message),
+        emit: (responseFile, modulePath, signal) => new Promise((resolve) => {
+            const emit = {
+                target: path.basename(modulePath, '.swiftmodule'), stagingFolder: path.dirname(modulePath), response: fs.readFileSync(responseFile, 'utf8'), stopAsked: false, ended: false,
+                give(what) {
+                    emit.ended = true;
+                    if (what === 'module') {
+                        state.made += 1;
+                        fs.writeFileSync(modulePath, `module ${state.made}`);
+                        fs.writeFileSync(modulePath.replace(/\.swiftmodule$/, '.swiftdoc'), 'doc');
+                        // As the driver leaves its temp folder in the one the emit runs with.
+                        fs.mkdirSync(path.join(path.dirname(modulePath), 'tmp', 'TemporaryDirectory.abc'), { recursive: true });
+                        resolve({ exitCode: 0, stopped: false });
+                    } else {
+                        resolve({ exitCode: 1, stopped: false, error: 'Kit.swift:1:1: error: it does not compile' });
+                    }
+                },
+                gone() { emit.ended = true; resolve({ exitCode: null, stopped: true }); }
+            };
+            signal.addEventListener('abort', () => { emit.stopAsked = true; if (!state.holdStopped) { emit.gone(); } });
+            state.emits.push(emit);
+            if (state.auto) { emit.give(state.auto); }
+        })
+    });
+    const write = (file, contents) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, contents); };
+    /** A project target with one source, as it is served. */
+    const target = (name, dependencies = [], extra = {}) => {
+        const source = path.join(root, 'work', name, `${name}.swift`);
+        write(source, `// ${name}\n`);
+        return { name, moduleName: name, sources: [source], dependencies, compilerArguments: ['-I', path.join(modulesRoot, FOLDER), '-module-name', name, source], productsFolder: FOLDER, fromXcode: false, ...extra };
+    };
+    const products = path.join(productsRoot, FOLDER);
+    /** Xcode's module of a target in the products folder: plain, inside a framework named otherwise, or behind the Mac's link. */
+    const deliver = (name, how = 'plain', bytes = 'xcode') => {
+        if (how === 'plain') {
+            write(path.join(products, `${name}.swiftmodule`, 'arm64-apple-ios-simulator.swiftmodule'), bytes);
+        } else if (how === 'framework') {
+            write(path.join(products, `${name} Product.framework`, 'Modules', `${name}.swiftmodule`, 'arm64-apple-ios-simulator.swiftmodule'), bytes);
+        } else if (how === 'linked') {
+            write(path.join(products, `${name}.framework`, 'Versions', 'A', 'Modules', `${name}.swiftmodule`, 'arm64-apple-macos.swiftmodule'), bytes);
+            fs.symlinkSync('A', path.join(products, `${name}.framework`, 'Versions', 'Current'));
+            fs.symlinkSync(path.join('Versions', 'Current', 'Modules'), path.join(products, `${name}.framework`, 'Modules'));
+        } else {
+            fs.mkdirSync(path.join(products, `${name}.swiftmodule`), { recursive: true });
+        }
+    };
+    const moduleOf = (name, folder = FOLDER) => path.join(modulesRoot, folder, `${name}.swiftmodule`);
+    const made = (folder = FOLDER) => (fs.existsSync(path.join(modulesRoot, folder)) ? fs.readdirSync(path.join(modulesRoot, folder)).filter((entry) => entry.endsWith('.swiftmodule')).map((entry) => entry.replace('.swiftmodule', '')).sort() : []);
+    const staging = () => (fs.existsSync(modulesRoot) ? fs.readdirSync(modulesRoot).filter((entry) => entry.startsWith('staging-')) : []);
+    // A source as a save leaves it: another size, and the time of the save.
+    const saved = (file) => fs.appendFileSync(file, '// saved\n');
+    const madeFromOf = (name, folder = FOLDER) => path.join(modulesRoot, folder, `${name}.madefrom`);
+    const emitted = () => state.emits.map((emit) => emit.target);
+    return { root, FOLDER, modulesRoot, products, state, standIns, target, deliver, moduleOf, madeFromOf, made, staging, saved, emitted, write, remove: () => fs.rmSync(root, { recursive: true, force: true }) };
+}
+
+async function checkStandIns() {
+    console.log("a module Xcode's build did not deliver");
+    const fixtures = [];
+    const fixture = (options) => { const made = standInsFixture(options); fixtures.push(made); return made; };
+    // How a build ended: one in which a compiler ran, one that failed before any did, one that ended well with nothing to compile.
+    const compiled = (tried, exitCode = 65) => ({ compiled: true, exitCode, tried: new Set(tried) });
+    const nothingCompiled = { compiled: false, exitCode: 74, tried: new Set() };
+    const nothingToCompile = { compiled: false, exitCode: 0, tried: new Set() };
+    try {
+        {
+            // What a build tried and left without a module is made, dependencies first.
+            const f = fixture();
+            const kit = f.target('Kit');
+            const main = f.target('Main', ['Kit', 'Support', 'APackage/APackage']);
+            const support = f.target('Support');
+            const tests = f.target('Tests', ['Main', 'Support']);
+            const all = [kit, main, support, tests];
+            f.deliver('Support');
+            f.deliver('Kit', 'empty');
+            f.standIns.buildEnded(compiled(['Kit', 'Main', 'Support', 'Tests']), all);
+            const left = await f.standIns.prepare(['Tests'], () => all);
+            report(left === false && same(f.emitted(), ['Kit', 'Main']) && same(f.made(), ['Kit', 'Main']),
+                "after a build that tried them and left no module, a look has the modules of the asked target's dependencies made, a dependency's dependency first",
+                `${f.emitted().join(', ')}; ${f.state.log.filter((line) => /making/.test(line)).length} emit(s) logged`);
+            const inFolder = fs.readdirSync(path.dirname(f.moduleOf('Kit'))).sort();
+            report(same(inFolder, ['Kit.madefrom', 'Kit.swiftdoc', 'Kit.swiftmodule', 'Main.madefrom', 'Main.swiftdoc', 'Main.swiftmodule']) && f.staging().length === 0,
+                'the module lies in the folder of its products folder with what the compiler wrote beside it and what it was made from, nothing else of the staging folder does, and no staging folder is left', inFolder.join(', '));
+            report(!f.emitted().includes('Support') && !f.emitted().includes('Tests'),
+                'none is made for a target the products folder holds a module of, nor for the asked target itself; a module\'s folder without a module file counts as none; a dependency that is no project target is passed by');
+            const lines = f.state.emits[0].response.split('\n');
+            report(same(lines.slice(0, 2), ['-emit-module', '-emit-module-path']) && lines[2] === responseFileArgument(path.join(f.state.emits[0].stagingFolder, 'Kit.swiftmodule'))
+                && same(lines.slice(3, 7), ['-Xfrontend', '-experimental-skip-all-function-bodies', '-Xfrontend', '-experimental-allow-module-with-compiler-errors'])
+                && same(lines.slice(7, -2), kit.compilerArguments.map(responseFileArgument)) && same(lines.slice(-2), ['-whole-module-optimization', ''])
+                && path.basename(f.state.emits[0].stagingFolder).startsWith(`staging-${process.pid}-`),
+                "the emit gets a response file in a staging folder named with the process: the module's path, the two flags, the target's arguments and, last, the flag for one job over the whole module, one to a line", `${lines.slice(0, 7).join(' ')} … ${lines.slice(-2, -1)}`);
+            // Nothing changed: nothing is made again.
+            await f.standIns.prepare(['Tests'], () => all);
+            report(f.state.emits.length === 2, 'a module that is there and was made from what its target has and is served now is not made again', `${f.state.emits.length} emit(s)`);
+            // A source of the lower one saved: it is made again, and what was made against it too.
+            f.saved(kit.sources[0]);
+            await f.standIns.prepare(['Tests'], () => all);
+            report(same(f.emitted().slice(2), ['Kit', 'Main']), 'after a saved source the module is made again, and the module of the target that depends on it in the same look', f.emitted().slice(2).join(', '));
+            // Other arguments for the upper one alone.
+            const mainWithFlag = { ...main, compilerArguments: [...main.compilerArguments, '-DMORE'] };
+            await f.standIns.prepare(['Tests'], () => [kit, mainWithFlag, support, tests]);
+            report(same(f.emitted().slice(4), ['Main']), 'one made with other arguments than the target has now is made again', f.emitted().slice(4).join(', '));
+            // The products folder's module of a dependency: other bytes, then the same bytes written anew.
+            f.deliver('Support', 'plain', 'xcode, changed');
+            await f.standIns.prepare(['Tests'], () => [kit, mainWithFlag, support, tests]);
+            const afterBytes = f.emitted().slice(5);
+            f.deliver('Support', 'plain', 'xcode, changed');
+            await f.standIns.prepare(['Tests'], () => [kit, mainWithFlag, support, tests]);
+            report(same(afterBytes, ['Main']) && f.state.emits.length === 6,
+                "when the products folder's module of a target it depends on holds other bytes it is made again, and not when that module is only written anew", `${afterBytes.join(', ')}; ${f.state.emits.length} emit(s) in all`);
+            // A build that delivers Kit, tries Main again and does not try Tests' other dependency.
+            f.deliver('Kit');
+            f.standIns.buildEnded(compiled(['Kit', 'Main']), all);
+            report(same(f.made(), ['Main']) && f.state.log.some((line) => /removed the module made for Kit .*the build delivered the target's own/.test(line)),
+                "a later build removes the module of a target the products folder now holds one of, and keeps that of a target it tried that is still missing", f.made().join(', '));
+            f.standIns.buildEnded(compiled(['Kit'], 0), all);
+            report(same(f.made(), []), 'and removes the module of a target it did not try', f.made().join(', ') || 'none left');
+            const servedAsked = f.state.servedAsked;
+            const quiet = await f.standIns.prepare(['Tests'], () => { throw new Error('the targets are not asked for'); });
+            report(quiet === false && f.state.servedAsked === servedAsked && f.state.emits.length === 6,
+                "after a build that left no target without a module, a look resolves without waiting for the build's lines and without asking for the targets");
+        }
+        {
+            // Where modules count as there, and which targets get none.
+            const f = fixture();
+            const framework = f.target('Framed');
+            const linked = f.target('Linked');
+            const untried = f.target('Untried');
+            const empty = { ...f.target('Empty'), sources: [] };
+            const mixed = f.target('Mixed');
+            mixed.compilerArguments.push('-import-underlying-module');
+            const first = f.target('First', ['Second']);
+            const second = f.target('Second', ['First']);
+            const user = f.target('User', ['Framed', 'Linked', 'Untried', 'Empty', 'Mixed', 'First']);
+            const all = [framework, linked, untried, empty, mixed, first, second, user];
+            f.deliver('Framed', 'framework');
+            f.deliver('Linked', 'linked');
+            f.standIns.buildEnded(compiled(['Framed', 'Linked', 'Empty', 'Mixed', 'First', 'Second', 'User']), all);
+            await f.standIns.prepare(['User'], () => all);
+            report(same(f.emitted(), ['Second', 'First']),
+                'two targets that depend on each other are each looked at once; none is made for a module inside a framework named otherwise, behind the link a Mac\'s framework has, for a target the build did not try, one without Swift sources, or one whose arguments import its own Objective-C module',
+                f.emitted().join(', '));
+        }
+        {
+            // An emit that gives no module, and one that is stopped.
+            const f = fixture({ auto: 'none' });
+            const kit = f.target('Kit');
+            const main = f.target('Main', ['Kit']);
+            const all = [kit, main];
+            f.standIns.buildEnded(compiled(['Kit', 'Main']), all);
+            await f.standIns.prepare(['Main'], () => all);
+            await f.standIns.prepare(['Main'], () => all);
+            report(f.state.emits.length === 1 && same(f.made(), []) && f.staging().length === 0 && f.state.log.some((line) => /no module for Kit: the compiler ended with exit 1.*it does not compile/.test(line)),
+                'an emit that gives no module is logged with its first error, leaves no staging folder, and is not run again by a look with nothing changed', `${f.state.emits.length} emit(s)`);
+            f.saved(kit.sources[0]);
+            f.state.auto = 'module';
+            await f.standIns.prepare(['Main'], () => all);
+            report(f.state.emits.length === 2 && same(f.made(), ['Kit']), 'after a saved source it is run again', f.made().join(', '));
+            // The module that is there stays when a later emit gives none.
+            f.saved(kit.sources[0]);
+            f.state.auto = 'none';
+            const before = fs.readFileSync(f.moduleOf('Kit'), 'utf8');
+            await f.standIns.prepare(['Main'], () => all);
+            report(fs.readFileSync(f.moduleOf('Kit'), 'utf8') === before && f.state.emits.length === 3, 'an emit that gives no module leaves the one that was there');
+        }
+        {
+            // Never beside a build.
+            const f = fixture({ auto: null });
+            const kit = f.target('Kit');
+            const main = f.target('Main', ['Kit']);
+            const all = [kit, main];
+            f.standIns.buildEnded(compiled(['Kit', 'Main']), all);
+            f.state.may = false;
+            const left = await f.standIns.prepare(['Main'], () => all);
+            report(left === true && f.state.emits.length === 0 && f.standIns.userEnded() === false,
+                'where nothing may be made a look makes nothing, resolves and says that it left something; that alone asks for no new look while nothing may be made');
+            f.state.may = true;
+            report(f.standIns.userEnded() === true, "after the user's end, with something left and the output current, SourceKit-LSP is to be asked again");
+            // An emit under way when a build starts.
+            f.state.holdStopped = true;
+            const look = watch(f.standIns.prepare(['Main'], () => all));
+            await ticks();
+            const yielded = watch(f.standIns.yield());
+            await ticks();
+            report(f.state.emits.length === 1 && f.state.emits[0].stopAsked && !yielded.done && !look.done, 'a yield stops the emit under way and waits while its process is still there');
+            f.state.may = false;
+            fs.writeFileSync(path.join(f.state.emits[0].stagingFolder, 'Kit.swiftmodule'), 'half made');
+            f.state.emits[0].gone();
+            await ticks();
+            report(yielded.done && look.done && same(f.made(), []) && f.staging().length === 0 && f.state.log.some((line) => /the module for Kit was not finished/.test(line)),
+                'once it is gone the yield resolves; its module is not moved into place and its staging folder is removed', f.made().join(', ') || 'nothing in the folder');
+            f.state.holdStopped = false;
+            f.state.may = true;
+            f.state.auto = 'module';
+            await f.standIns.prepare(['Main'], () => all);
+            report(same(f.made(), ['Kit']) && f.state.emits.length === 2, 'the next look makes what was left: an emit stopped for a build is run again', f.made().join(', '));
+            report(f.standIns.userEnded() === false, "and with nothing left, the user's end asks for nothing");
+            // A build's start stops an emit too, without waiting.
+            f.saved(kit.sources[0]);
+            f.state.auto = null;
+            const second = watch(f.standIns.prepare(['Main'], () => all));
+            await ticks();
+            f.standIns.buildStarting();
+            await ticks();
+            report(f.state.emits.length === 3 && f.state.emits[2].stopAsked && second.done, "an editor build's start stops the emit under way");
+        }
+        {
+            // One emit at a time, the wait for the build's lines, and the stop.
+            const f = fixture({ auto: null });
+            const kit = f.target('Kit');
+            const other = f.target('Other');
+            const main = f.target('Main', ['Kit']);
+            const more = f.target('More', ['Other']);
+            const all = [kit, other, main, more];
+            f.standIns.buildEnded(compiled(['Kit', 'Other', 'Main', 'More']), all);
+            let serve;
+            f.state.served = new Promise((resolve) => { serve = resolve; });
+            const first = watch(f.standIns.prepare(['Main'], () => all));
+            const second = watch(f.standIns.prepare(['More'], () => all));
+            await ticks();
+            report(f.state.emits.length === 0 && !first.done, "with a target missing, a look waits until the build's lines are served");
+            serve();
+            await ticks();
+            report(f.state.emits.length === 1 && f.state.emits[0].target === 'Kit' && !second.done, 'then makes; the second look waits for the first: one emit at a time');
+            f.state.emits[0].give('module');
+            await ticks();
+            report(first.done && f.state.emits.length === 2 && f.state.emits[1].target === 'Other', 'and follows it');
+            const stopping = watch(f.standIns.stop());
+            await ticks();
+            report(stopping.done && second.done && f.state.emits[1].stopAsked && same(f.made(), ['Kit']), 'a stop ends the emit under way and resolves once it is gone');
+            f.state.auto = 'module';
+            await f.standIns.prepare(['More'], () => all);
+            report(f.state.emits.length === 2, 'and nothing is made afterwards');
+        }
+        {
+            // Builds that compile nothing.
+            const f = fixture();
+            const kit = f.target('Kit');
+            const support = f.target('Support');
+            const main = f.target('Main', ['Kit', 'Support']);
+            const all = [kit, support, main];
+            f.deliver('Support');
+            f.standIns.buildEnded(nothingCompiled, all);
+            await f.standIns.prepare(['Main'], () => all);
+            report(same(f.emitted(), ['Kit']) && same(f.made(), ['Kit']), 'after a build that failed before any compiler ran, a target with no module in the products folder gets one though no build tried it, and one that has a module gets none', f.emitted().join(', '));
+            f.standIns.buildEnded(nothingCompiled, all);
+            report(same(f.made(), ['Kit']), 'such a build removes nothing');
+            f.saved(kit.sources[0]);
+            await f.standIns.prepare(['Main'], () => all);
+            report(f.state.emits.length === 2, 'and the module is made again after a saved source');
+            f.standIns.buildEnded(compiled(['Support'], 0), all);
+            report(same(f.made(), []), 'the first build that compiles something removes the module of a target it did not try');
+            // A build that ends well with nothing to compile is no build that could not start.
+            f.standIns.buildEnded(nothingCompiled, all);
+            await f.standIns.prepare(['Main'], () => all);
+            const untried = f.made();
+            f.standIns.buildEnded(nothingToCompile, all);
+            const servedAsked = f.state.servedAsked;
+            const quiet = await f.standIns.prepare(['Main'], () => { throw new Error('the targets are not asked for'); });
+            report(same(untried, ['Kit']) && same(f.made(), []) && quiet === false && f.state.servedAsked === servedAsked && f.state.emits.length === 3,
+                "a build that ends well with nothing to compile tried nothing and left nothing missing: what was made while builds compiled nothing is removed, and a look resolves without waiting for the build's lines and without asking for the targets",
+                `${untried.join(', ')} before, ${f.made().join(', ') || 'none'} after; ${f.state.emits.length} emit(s)`);
+        }
+        {
+            // The same in a window that made nothing: the build a reopened folder gets.
+            const f = fixture();
+            const kit = f.target('Kit');
+            const main = f.target('Main', ['Kit']);
+            const all = [kit, main];
+            f.standIns.buildEnded(nothingToCompile, all);
+            const quiet = await f.standIns.prepare(['Main'], () => { throw new Error('the targets are not asked for'); });
+            report(quiet === false && f.state.servedAsked === 0 && f.state.emits.length === 0 && !f.state.log.some((line) => /a look failed/.test(line)),
+                'after a build with nothing to compile a look resolves from what the window holds, also for a target the products folder holds no module of', `${f.state.servedAsked} wait(s), ${f.state.emits.length} emit(s)`);
+        }
+        {
+            // What a build for an earlier destination left missing, in a folder of its own.
+            const f = fixture();
+            const kit = f.target('Kit');
+            const main = f.target('Main', ['Kit']);
+            f.standIns.buildEnded(compiled(['Kit', 'Main']), [kit, main]);
+            await f.standIns.prepare(['Main'], () => [kit, main]);
+            const forTheMac = [f.target('Kit', [], { productsFolder: 'Debug' }), f.target('Main', ['Kit'], { productsFolder: 'Debug' })];
+            f.standIns.buildEnded(nothingToCompile, forTheMac);
+            const servedAsked = f.state.servedAsked;
+            const quiet = await f.standIns.prepare(['Main'], () => { throw new Error('the targets are not asked for'); });
+            report(quiet === false && f.state.servedAsked === servedAsked && same(f.made(), ['Kit']) && !f.state.log.some((line) => /a look failed/.test(line)),
+                "after a build for another destination that left nothing missing, a look resolves from memory although an earlier destination's build left a target missing, whose module stays in its own folder", f.made().join(', '));
+            // Back at the first destination: its first build says anew what is missing.
+            f.standIns.buildEnded(compiled(['Kit', 'Main']), [kit, main]);
+            f.saved(kit.sources[0]);
+            await f.standIns.prepare(['Main'], () => [kit, main]);
+            report(same(f.emitted(), ['Kit', 'Kit']), 'and the first build for the earlier destination says anew what is missing there', f.emitted().join(', '));
+        }
+        {
+            // A source saved while its module is being made.
+            const f = fixture({ auto: null });
+            const kit = f.target('Kit');
+            const main = f.target('Main', ['Kit']);
+            const all = [kit, main];
+            f.standIns.buildEnded(compiled(['Kit', 'Main']), all);
+            const look = watch(f.standIns.prepare(['Main'], () => all));
+            await ticks();
+            const underWay = f.state.emits.length === 1 && !look.done;
+            f.saved(kit.sources[0]);
+            f.state.emits[0].give('module');
+            await ticks();
+            report(underWay && look.done && same(f.made(), ['Kit']), 'a module whose source was saved while it was being made is put in place', f.made().join(', '));
+            f.state.auto = 'module';
+            await f.standIns.prepare(['Main'], () => all);
+            await f.standIns.prepare(['Main'], () => all);
+            report(f.state.emits.length === 2, 'and the next look makes it again, once: what it was made from was read before the emit, and the module being newer than the source says nothing', `${f.state.emits.length} emit(s)`);
+            fs.rmSync(f.madeFromOf('Kit'));
+            await f.standIns.prepare(['Main'], () => all);
+            report(f.state.emits.length === 3 && fs.existsSync(f.madeFromOf('Kit')), 'a module that does not say what it was made from is made again', `${f.state.emits.length} emit(s)`);
+        }
+        {
+            // Xcode's own module, delivered by a build that said nothing at its end.
+            const f = fixture();
+            const kit = f.target('Kit');
+            const main = f.target('Main', ['Kit']);
+            const tests = f.target('Tests', ['Main']);
+            const all = [kit, main, tests];
+            f.standIns.buildEnded(compiled(['Kit', 'Main', 'Tests']), all);
+            await f.standIns.prepare(['Tests'], () => all);
+            const before = f.made();
+            // As a build leaves it that compiled the target and was stopped after that.
+            f.deliver('Kit');
+            await f.standIns.prepare(['Tests'], () => all);
+            report(same(before, ['Kit', 'Main']) && same(f.made(), ['Main']) && same(f.emitted().slice(2), ['Main']) && f.state.log.some((line) => /removed the module made for Kit .*the products folder holds Xcode's/.test(line)),
+                "a module of VSXcode's that a look finds beside one Xcode has delivered since is removed there, and what was made against it is made again against Xcode's", `${f.made().join(', ')}; made again: ${f.emitted().slice(2).join(', ')}`);
+            f.deliver('Main');
+            f.state.may = false;
+            const left = await f.standIns.prepare(['Tests'], () => all);
+            report(same(f.made(), []) && left === false && f.state.emits.length === 3, 'also while nothing may be made, and nothing is left to make then', f.made().join(', ') || 'none left');
+        }
+        {
+            // The limit.
+            const f = fixture({ auto: null, limitMs: 40 });
+            const kit = f.target('Kit');
+            const main = f.target('Main', ['Kit']);
+            const all = [kit, main];
+            f.standIns.buildEnded(compiled(['Kit', 'Main']), all);
+            await f.standIns.prepare(['Main'], () => all);
+            await f.standIns.prepare(['Main'], () => all);
+            report(f.state.emits.length === 1 && f.state.emits[0].stopAsked && f.state.log.some((line) => /no module for Kit: the emit was stopped after/.test(line)) && f.staging().length === 0,
+                'an emit that does not end within its limit is stopped and logged, and not run again by a look with nothing changed', `${f.state.emits.length} emit(s)`);
+        }
+        {
+            // What an earlier window left.
+            const f = fixture();
+            const kit = f.target('Kit');
+            const main = f.target('Main', ['Kit']);
+            const all = [kit, main];
+            for (const name of ['Kit', 'Main', 'Gone']) {
+                f.write(f.moduleOf(name), 'an earlier window\'s');
+                f.write(f.moduleOf(name).replace('.swiftmodule', '.madefrom'), 'x');
+            }
+            f.write(f.moduleOf('Kit', 'Debug'), 'for the Mac');
+            f.deliver('Kit');
+            const dead = spawnSync('/usr/bin/true').pid;
+            fs.mkdirSync(path.join(f.modulesRoot, `staging-${dead}-abcdef`), { recursive: true });
+            fs.mkdirSync(path.join(f.modulesRoot, `staging-${process.pid}-abcdef`), { recursive: true });
+            f.standIns.started(all);
+            report(same(f.made(), ['Main']) && !fs.existsSync(f.moduleOf('Kit').replace('.swiftmodule', '.madefrom')),
+                "at the start a module found for a target the products folder holds one of, and one that is no target's, are removed with what lies beside them; one for a target still missing stays", f.made().join(', '));
+            report(same(f.made('Debug'), ['Kit']), 'the folder of another products folder is left as it is');
+            report(same(f.staging(), [`staging-${process.pid}-abcdef`]), 'a staging folder of a process that is gone is removed, one of a live process stays', f.staging().join(', '));
+        }
+    } finally {
+        for (const made of fixtures) { made.remove(); }
+    }
+}
+
 (async () => {
     await checkCoordinator();
+    await checkWhatABuildSays();
+    await checkStandIns();
     await checkRunner();
     await checkActivity();
     await checkTerminal();

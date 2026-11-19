@@ -43,7 +43,7 @@ export function buildCommandLine(config: BuildTaskConfig): string {
 }
 
 /** One argument of a zsh command line, whatever it holds: a workspace's name can carry spaces, quotes, `$` and glob characters. */
-function shellQuoted(text: string): string {
+export function shellQuoted(text: string): string {
     return `'${text.replace(/'/g, `'\\''`)}'`;
 }
 

@@ -14,7 +14,8 @@
  * the named files is newer than another),
  * count the processes whose command line holds a text (`processes`), make the stand-in ask the build server to
  * prepare as SourceKit-LSP does before it type-checks a file (`prepare`), let a time pass (`wait`) and run the
- * extension's `deactivate`; `untilLog` on a step waits for a log line before the step is taken for done;
+ * extension's `deactivate`; `untilLog` on a step waits for a log line before the step is taken for done, and
+ * `quietMs` is how long nothing must have happened for it to be done (two seconds unless given);
  * `languageClient.debugSession` starts with a debug session active,
  * `activeDocument` puts a Swift file of the workspace in front, and `watchGone` records when a path disappears.
  *
@@ -489,9 +490,9 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
         require.cache['vscode-languageclient/node'] = { id: 'vscode-languageclient/node', filename: 'vscode-languageclient/node', loaded: true, exports: standIn };
     }
 
-    const waitForQuiet = async () => {
+    const waitForQuiet = async (quietMs = QUIET_MS) => {
         const started = Date.now();
-        while (Date.now() - lastActivity < QUIET_MS && Date.now() - started < MAX_WAIT_MS) {
+        while (Date.now() - lastActivity < quietMs && Date.now() - started < MAX_WAIT_MS) {
             await new Promise((resolve) => setTimeout(resolve, 200));
         }
     };
@@ -643,7 +644,7 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                 record('threw', { error: String((error && error.stack) || error) });
             }
             lastActivity = Date.now();
-            await waitForQuiet();
+            await waitForQuiet(step.quietMs);
             if (stoppedAtLimit) { return; }
             results.push(resultOf(step, firstEvent));
             underWay = undefined;

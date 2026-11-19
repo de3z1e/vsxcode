@@ -303,6 +303,11 @@ export interface ApplyOptions {
 /** The Mac's products folder, where Xcode builds what runs on the host: a macro's target and the libraries it uses. */
 const HOST_FOLDER = 'Debug';
 
+/** The products folder VSXcode's own translation builds a target for (`Debug-iphonesimulator`, `Debug`, …). */
+export function productsFolderOf(target: BuildGraphTarget, productsRoot: string): string | undefined {
+    return translatedPlace(target, productsRoot)?.folder;
+}
+
 /** The products folder and the architecture VSXcode's own translation builds a target for. */
 function translatedPlace(target: BuildGraphTarget, productsRoot: string): { folder: string; architecture: string } | undefined {
     const list = target.compilerArguments;
@@ -391,7 +396,8 @@ export function packageTargets(record: ArgumentsRecord, options: ApplyOptions): 
  * (the fingerprint), else with VSXcode's translation; then the package targets. A target that gets Xcode's arguments
  * also gets the sources Xcode generates for it, after its own. A graph target that names a package product depends
  * on every package target, so a changed package file marks it out of date in SourceKit-LSP.
- * `fromXcode` counts the targets whose arguments are Xcode's: the graph's that got them, and the packages'.
+ * `fromXcode` counts the targets whose arguments are Xcode's: the graph's that got them, and the packages';
+ * `recorded` names the graph's.
  * Looks at the disk for the generated sources alone, each time: one that is gone is left out by the next call.
  */
 export function applyRecord(
@@ -399,9 +405,10 @@ export function applyRecord(
     record: ArgumentsRecord,
     packages: readonly ModelTarget[],
     options: ApplyOptions
-): { targets: ModelTarget[]; fromXcode: number } {
+): { targets: ModelTarget[]; fromXcode: number; recorded: Set<string> } {
     const packageNames = packages.map((target) => target.name);
     let fromXcode = packages.length;
+    const recorded = new Set<string>();
     let intermediatesAt: string | null | undefined;
     const intermediates = (): string | undefined => {
         if (intermediatesAt === undefined) {
@@ -419,10 +426,11 @@ export function applyRecord(
             return withPackages;
         }
         fromXcode += 1;
+        recorded.add(target.name);
         const sources = [...target.sources, ...generatedSources(entry, target.sources, intermediates)];
         return { ...withPackages, sources, compilerArguments: [...entry.arguments, '-module-cache-path', options.moduleCachePath, ...sources] };
     });
-    return { targets: [...applied, ...packages], fromXcode };
+    return { targets: [...applied, ...packages], fromXcode, recorded };
 }
 
 function realPath(file: string): string | undefined {

@@ -13,9 +13,11 @@ import type { DestinationType } from '../types/interfaces';
 import { buildGraph } from '../buildServer/buildGraph';
 import type { BuildGraphTarget } from '../buildServer/buildGraph';
 import { createPrepare } from '../buildServer/prepare';
-import type { BackgroundBuild, BuildOutput } from '../buildServer/prepare';
+import type { BackgroundBuild, BuildOutcome, BuildOutput } from '../buildServer/prepare';
+import { createStandIns } from '../buildServer/standInModules';
+import type { StandInTarget } from '../buildServer/standInModules';
 import type { EditorBuildAction } from '../generators/buildTasks';
-import { applyRecord, createArgumentsStore, createDriverReader, emptyRecord, packageTargets, translationFingerprint } from '../buildServer/xcodeArguments';
+import { applyRecord, createArgumentsStore, createDriverReader, emptyRecord, packageTargets, productsFolderOf, translationFingerprint } from '../buildServer/xcodeArguments';
 import type { ArgumentsRecord, ModelTarget } from '../buildServer/xcodeArguments';
 import { startBuildServer } from '../buildServer/server';
 import type { BuildServer, BuildServerModel } from '../buildServer/server';
@@ -401,6 +403,22 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     /** The workspace project's name as Xcode's lines give it. */
     const projectNameOf = (projectFilePath: string): string => path.basename(path.dirname(projectFilePath), '.xcodeproj');
 
+    /** The project targets as they are served, each with the products folder it is built for. */
+    let standInTargets: StandInTarget[] = [];
+    /** Resolves once the last build's lines are filed and, where they changed the record, served. */
+    let filed: Promise<void> = Promise.resolve();
+    const standIns = createStandIns({
+        modulesRoot: path.join(derivedData, 'VSXcode', 'Modules'),
+        productsRoot: editorProductsRoot(root),
+        // Never beside a build: the coordinator's next build says anew what is delivered.
+        mayMake: () => preparing.current && !options.userActivity.active,
+        served: () => filed,
+        swiftc: path.join(path.dirname(toolchain.sourcekitLSP), 'swiftc'),
+        cwd: root,
+        environment: () => ({ ...process.env, DEVELOPER_DIR: options.developerDir }),
+        log
+    });
+
     /**
      * The server's model for the stored selection: the graph, with the Core Data classes `coreDataClasses` gives, and
      * with Xcode's arguments in place of the translated ones where a build recorded them and they still hold.
@@ -453,10 +471,27 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         }
         const applied = applyRecord(graph, record, packagesHeld.targets, applying);
         fromXcode = applied.fromXcode;
-        return { model: { projectDir: root, targets: applied.targets }, destination: selection.destination, pending: classes.pending };
+        // The folder of VSXcode's own modules first, for the project's targets; a package's imports none of them.
+        const folders = new Map(graph.map((target) => [target.name, productsFolderOf(target, applying.productsRoot)]));
+        const served: StandInTarget[] = [];
+        const targets = applied.targets.map((target) => {
+            const productsFolder = folders.get(target.name);
+            if (productsFolder === undefined) {
+                return target;
+            }
+            const compilerArguments = ['-I', standIns.folderFor(productsFolder), ...target.compilerArguments];
+            served.push({
+                name: target.name, moduleName: target.moduleName, sources: target.sources, dependencies: target.dependencies,
+                compilerArguments, productsFolder, fromXcode: applied.recorded.has(target.name)
+            });
+            return { ...target, compilerArguments };
+        });
+        standInTargets = served;
+        return { model: { projectDir: root, targets }, destination: selection.destination, pending: classes.pending };
     };
 
     const first = await computeModel(false);
+    standIns.started(standInTargets);
     const servedFromXcode = fromXcode;
     await writeWorkspaceMarker(indexRoot, root);
     // The Core Data tree is in use from here on too, also when no model changed and momc, which writes its marker, never runs.
@@ -487,7 +522,12 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     // Until then a refresh that is asked for is owed: the listener is there before SourceKit-LSP starts, so a build of
     // the user's can end, and its lines be filed, while it starts.
     let owedRefresh: string | undefined;
-    let refreshFor: (reason: string) => void = (reason) => { owedRefresh = reason; };
+    let refreshFor: (reason: string) => Promise<void> = (reason) => {
+        owedRefresh = reason;
+        return Promise.resolve();
+    };
+    // Set with the look-again messages: what a look left unmade while a build of the user's ran is asked for again.
+    let prepareAgain: (line: string) => void = () => undefined;
     /**
      * Reads one build's output for the Swift driver's lines. When the build has ended they are filed with what VSXcode
      * translated for each target when the build began, and a record they changed is served with the next refresh.
@@ -496,16 +536,29 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         const reader = createDriverReader();
         const fingerprints = new Map(translated.map((target) => [target.name, translationFingerprint(target)]));
         const selection = options.selection();
+        const targetsAtStart = standInTargets;
+        // A module of VSXcode's is never made beside a build: one being made is stopped.
+        standIns.buildStarting();
         return {
             write: (bytes) => reader.write(bytes),
-            ended: () => {
+            ended: (outcome: BuildOutcome) => {
                 if (!stopped && selection && reader.blocks.length > 0) {
-                    void recorded.file(reader.blocks, fingerprints, projectNameOf(selection.projectFilePath)).then((changed) => {
+                    // Kept: a look at what the build left waits for its lines to be filed and served.
+                    filed = recorded.file(reader.blocks, fingerprints, projectNameOf(selection.projectFilePath)).then((changed) => {
                         if (changed && !stopped) {
                             recordings += 1;
-                            refreshFor('[xcode-arguments]');
+                            return refreshFor('[xcode-arguments]');
                         }
-                    });
+                        return undefined;
+                    }).then(undefined, () => undefined);
+                }
+                if (!stopped && selection && !outcome.stopped) {
+                    const projectName = projectNameOf(selection.projectFilePath);
+                    // In this step: what it removes is gone before open files are asked to look again.
+                    standIns.buildEnded(
+                        { compiled: outcome.compiled, exitCode: outcome.exitCode, tried: new Set(reader.blocks.filter((block) => block.project === projectName).map((block) => block.target)) },
+                        targetsAtStart
+                    );
                 }
                 return { errors: reader.errors, driverLines: reader.blocks.length };
             }
@@ -528,7 +581,12 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         version: options.extensionVersion,
         indexStorePath: path.join(indexRoot, 'index-store'),
         indexDatabasePath: path.join(indexRoot, 'index-db'),
-        prepare: () => preparing.prepare(),
+        prepare: async (names) => {
+            await preparing.prepare();
+            if (!stopped) {
+                await standIns.prepare(names, () => standInTargets);
+            }
+        },
         logger: log
     });
 
@@ -537,8 +595,13 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     let serving = false;
     // Before SourceKit-LSP starts and can ask to prepare: from here a build of the user's finds a background build to stop.
     const stopListening = options.userActivity.listen({
-        starting: () => preparing.userStarting(),
-        ended: () => preparing.userEnded()
+        starting: () => Promise.all([preparing.userStarting(), standIns.yield()]).then(() => undefined),
+        ended: () => {
+            preparing.userEnded();
+            if (standIns.userEnded()) {
+                prepareAgain("[language] a module Xcode's build did not deliver was left unmade while a build of yours ran: SourceKit-LSP is asked to prepare again");
+            }
+        }
     });
     try {
         // Loaded here, so a window in package mode never loads the library.
@@ -656,6 +719,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         };
         // After a build no request waited for.
         lookAgain = (): void => askToPrepare('[language] open files asked to look at the build output again');
+        prepareAgain = askToPrepare;
 
         // SourceKit-LSP watches Swift files alone, so no prepare request follows a catalog change: ask for one, which brings the owed build.
         let catalogTimer: ReturnType<typeof setTimeout> | undefined;
@@ -774,7 +838,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             }, Math.max(0, Math.min(DISK_QUIET_MS, diskSince + DISK_CAP_MS - now)));
         };
 
-        refreshFor = (reason: string): void => { void refresh(reason); };
+        refreshFor = (reason: string): Promise<void> => refresh(reason);
         if (owedRefresh !== undefined) {
             void refresh(owedRefresh);
         }
@@ -803,6 +867,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                 // until then, so a build of the user's that starts meanwhile still waits for that process.
                 // From here nothing is filed or written, and a write under way is awaited: the caller may delete its DerivedData.
                 const written = recorded.stop();
+                const emits = standIns.stop();
                 const built = preparing.dispose().then(stopListening);
                 // A refresh under way finishes first, momc included: nothing then writes while the caller deletes.
                 await refreshing;
@@ -815,7 +880,8 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                         : undefined,
                     server.dispose(),
                     built,
-                    written
+                    written,
+                    emits
                 ]);
                 // A stop that timed out mid-index leaves the process alive; the caller may delete its index next.
                 await exited(serverProcess);
@@ -826,7 +892,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         // `serving` is unset, so the connection that closes with the process restarts nothing.
         client?.serverProcess?.kill();
         // The listener goes last: a build of the user's that starts meanwhile still waits for a build being stopped.
-        await Promise.all([server.dispose(), preparing.dispose().then(stopListening), recorded.stop()]);
+        await Promise.all([server.dispose(), preparing.dispose().then(stopListening), recorded.stop(), standIns.stop()]);
         throw error;
     }
 }

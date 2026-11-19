@@ -32,8 +32,16 @@ const REGISTERED_LATE_MS = 3000;
  * prints goes to `onOutput` as it arrives, and is dropped without one. Aborting the signal stops it as a task is
  * stopped: SIGTERM to the group, SIGKILL half a second later. Resolves only once the process is gone, so whoever
  * stopped it may start a build of their own. `environment` is what the build runs in, the host's own without it.
+ * `stopWith` is the signal a stop sends first, for a program that ends what it started only when it is interrupted.
  */
-export function runBackgroundBuild(commandLine: string, cwd: string, signal: AbortSignal, onOutput?: (bytes: Buffer) => void, environment?: NodeJS.ProcessEnv): Promise<BackgroundBuildResult> {
+export function runBackgroundBuild(
+    commandLine: string,
+    cwd: string,
+    signal: AbortSignal,
+    onOutput?: (bytes: Buffer) => void,
+    environment?: NodeJS.ProcessEnv,
+    stopWith: NodeJS.Signals = 'SIGTERM'
+): Promise<BackgroundBuildResult> {
     return new Promise((resolve) => {
         if (signal.aborted) {
             resolve({ exitCode: null, stopped: true });
@@ -61,7 +69,7 @@ export function runBackgroundBuild(commandLine: string, cwd: string, signal: Abo
         };
         const stop = (): void => {
             stopped = true;
-            signalGroup('SIGTERM');
+            signalGroup(stopWith);
             killTimer = setTimeout(() => signalGroup('SIGKILL'), KILL_AFTER_MS);
         };
         const finish = (exitCode: number | null): void => {
@@ -82,11 +90,21 @@ export function runBackgroundBuild(commandLine: string, cwd: string, signal: Abo
     });
 }
 
+/** How a build ended: whether it was stopped, its exit code, and whether a compiler ran in it. */
+export interface BuildOutcome {
+    stopped: boolean;
+    exitCode: number | null;
+    compiled: boolean;
+}
+
 /** What reads one build's output. */
 export interface BuildOutput {
     write(bytes: Buffer): void;
-    /** The build has ended: the first lines of its output that named an error, and how many driver lines it printed. */
-    ended(): { errors: readonly string[]; driverLines: number };
+    /**
+     * The build has ended, and how. Gives the first lines of its output that named an error, and how many driver
+     * lines it printed. What it does in this step is done before open files are asked to look again.
+     */
+    ended(outcome: BuildOutcome): { errors: readonly string[]; driverLines: number };
 }
 
 /** The build to run for the editor now. */
@@ -146,6 +164,11 @@ export interface Prepare {
     prepare(): Promise<void>;
     /** How many prepare requests there have been. */
     readonly requests: number;
+    /**
+     * Whether the build output is current and no build of the editor's runs: nothing the next build would change is
+     * in sight. Not so before a window's first build has ended.
+     */
+    readonly current: boolean;
     /**
      * Something a build reads changed. `watched` says the editor's file watcher reported it: such a report comes
      * about 150 ms after the write, and a write can be the build's own. A change that is not watched (another translation,
@@ -417,7 +440,7 @@ export function createPrepare(options: PrepareOptions): Prepare {
             const took = seconds(Date.now() - startedAt);
             let read: ReturnType<BuildOutput['ended']> | undefined;
             try {
-                read = reader?.ended();
+                read = reader?.ended({ stopped: result.stopped, exitCode: result.exitCode, compiled });
             } catch {
                 read = undefined;
             }
@@ -549,6 +572,9 @@ export function createPrepare(options: PrepareOptions): Prepare {
         },
         get requests(): number {
             return requests;
+        },
+        get current(): boolean {
+            return isCurrent() && !running;
         },
         changed(watched = false): void {
             const wasCurrent = isCurrent();

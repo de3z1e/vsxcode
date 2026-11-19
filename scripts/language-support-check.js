@@ -1053,6 +1053,176 @@ function generatedSources() {
     report(written(results, ownWrites).length === 0, "and nothing but the check's own color and xcodebuild's own folder is written in the workspace", written(results, ownWrites).join(', '));
 }
 
+// ── A module Xcode's build did not deliver ──
+
+function modulesXcodeDidNotDeliver() {
+    console.log("a module Xcode's build did not deliver");
+    const MAIN = 'VSXcodeCheckMain';
+    const KIT = 'VSXcodeCheckKit';
+    const TESTS = 'VSXcodeCheckTests';
+    const SUPPORT = 'VSXcodeCheckTestSupport';
+    const USES = 'Main/UsesKit.swift';
+    const KIT_FILE = 'Kit/Kit.swift';
+    const WORDS = 'TestSupport/Words.swift';
+    const STARTED = 'background build started';
+    const ENDED = 'background build ended';
+    const LOOKED = 'open files asked to look at the build output again';
+    const making = (name) => `\\[stand-in\\] making a module for ${name} `;
+    const madeLine = (name) => `\\[stand-in\\] made a module for ${name} in`;
+    const change = (relative, contents) => ({ kind: 'fire', write: { relative, contents }, glob: '**/*', event: 'change', relative });
+    const ask = (untilLog) => ({ kind: 'prepare', untilLog, timeoutMs: 240000 });
+    const targetsOf = (results) => results.flatMap((result) => events(result || {}, 'view')).map((event) => event.targets).pop() || [];
+    const argumentsOf = (results, name) => (targetsOf(results).find((entry) => entry.name === name) || {}).arguments;
+    const logOf = (results) => results.flatMap((result) => (result && result.log) || []);
+    const sequenceOf = (results) => results.flatMap((result) => (result && result.sequence) || []);
+    const at = (sequence, pattern, from = 0) => sequence.findIndex((entry, index) => index >= from && pattern.test(entry));
+    const count = (lines, pattern) => lines.filter((line) => pattern.test(line)).length;
+    const typecheck = (root, list) => (Array.isArray(list)
+        ? spawnSync('xcrun', ['swiftc', '-typecheck', ...list], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 300000 })
+        : { status: null, stderr: 'error: the stand-in saw no arguments for the target' });
+    const errorsOf = (root, checked) => [...new Set((checked.stderr || '').split('\n').filter((line) => /error: /.test(line)).map((line) => line.replace(/^.*error: /, '').split(root).join('<workspace>')))];
+    const said = (root, checked) => `exit ${checked.status}${checked.status === 0 ? '' : `: ${errorsOf(root, checked).slice(0, 2).join(' | ').slice(0, 200)}`}`;
+    const modulesIn = (root) => {
+        const folder = path.join(editorDerivedDataPath(root), 'VSXcode', 'Modules', 'Debug-iphonesimulator');
+        return fs.existsSync(folder) ? fs.readdirSync(folder).filter((entry) => entry.endsWith('.swiftmodule')).map((entry) => entry.replace('.swiftmodule', '')).sort() : [];
+    };
+    const broken = (name) => `\n    func ${name}() -> NoSuchTypeInTheCheck {\n        fatalError()\n    }\n`;
+
+    // ── Nothing built, and a declaration that does not compile from the start ──
+    {
+        const { workspace, root, sources } = fixtureWorkspace();
+        const withWhisper = `${sources[KIT_FILE]}\npublic extension KitThing {\n    func whisper() -> String {\n        name.lowercased()\n    }\n`;
+        workspace.write(KIT_FILE, `${withWhisper}${broken('broken')}}\n`);
+        workspace.write(USES, replaceOnce(sources[USES], '.shout()', '.whisper()'));
+        const first = runSteps(workspace, [
+            /* 0 */ { kind: 'activate', untilLog: madeLine(MAIN), timeoutMs: 300000 },
+            // One more build, for a file of the test support: the two modules are still needed, and still good.
+            /* 1 */ change(WORDS, `${sources[WORDS]}// saved\n`),
+            /* 2 */ ask(LOOKED),
+            // A function added beside the error, in the target no build has delivered a module of.
+            /* 3 */ change(KIT_FILE, `${withWhisper}\n    func murmur() -> String {\n        name\n    }\n${broken('broken')}}\n`),
+            /* 4 */ ask(madeLine(MAIN)),
+            /* 5 */ { kind: 'deactivate' }
+        ], { timeoutMs: 600000, languageClient: { activeDocument: USES, prepareAtStart: 1, prepareOnNameFromNotice: 2, fullArguments: true } });
+        noCrash(first, "a module Xcode's build did not deliver, nothing built");
+        const sequence = sequenceOf([first[0]]);
+        const ended = at(sequence, /^log: .*background build ended: exit 65/);
+        const served = at(sequence, /^log: .*\[xcode-arguments\]: build graph refreshed/, ended);
+        const kitMaking = at(sequence, new RegExp(`^log: .*${making(KIT)}with Xcode's arguments`));
+        const kitMade = at(sequence, new RegExp(`^log: .*${madeLine(KIT)}`));
+        const mainMaking = at(sequence, new RegExp(`^log: .*${making(MAIN)}with Xcode's arguments`));
+        const mainMade = at(sequence, new RegExp(`^log: .*${madeLine(MAIN)}`));
+        const answered = at(sequence, /^language: prepare answered/);
+        report(ended !== -1 && ended < served && served < kitMaking && kitMaking < kitMade && kitMade < mainMaking && mainMaking < mainMade && mainMade < answered,
+            "with nothing built and a declaration that does not compile, the modules of the broken target and of the one that imports it are made after the build has ended and its lines are served, with Xcode's arguments, the imported one first, and the request is answered then",
+            `ended ${ended}, served ${served}, ${KIT} ${kitMaking} to ${kitMade}, ${MAIN} ${mainMaking} to ${mainMade}, answered ${answered} of ${sequence.length}`);
+        const log = logOf([first[0]]);
+        report(count(log, /\[stand-in\] making a module/) === 2 && count(log, /delivered no module/) === 2 && same(modulesIn(root), [KIT, MAIN]),
+            "one emit each, the log says why, and the modules lie in the editor's build folder; the tests' own and the test support's, which Xcode delivered, get none", modulesIn(root).join(', '));
+        const mainArguments = argumentsOf(first, MAIN);
+        const folder = path.join(editorDerivedDataPath(root), 'VSXcode', 'Modules', 'Debug-iphonesimulator');
+        const main = typecheck(root, mainArguments);
+        const tests = typecheck(root, argumentsOf(first, TESTS));
+        report(Array.isArray(mainArguments) && mainArguments[0] === '-I' && mainArguments[1] === folder && main.status === 0 && tests.status === 0,
+            "the main target's and the tests' arguments, as the build server answers them, begin with the folder of VSXcode's modules and type-check, the function beside the error included",
+            `main: ${said(root, main)}; tests: ${said(root, tests)}`);
+        const again = logOf([first[1], first[2]]);
+        report(count(again, /background build ended: exit 65/) === 1 && count(again, /\[stand-in\] (making|removed)/) === 0 && same(modulesIn(root), [KIT, MAIN]),
+            'after one more build that tries the three targets again, both modules are still there and neither is made again', again.filter((line) => /stand-in|background build ended/.test(line)).map((line) => line.replace(/^.*\] /, '')).join(' | ').slice(0, 200));
+        const added = logOf([first[3], first[4]]);
+        fs.writeFileSync(path.join(root, USES), replaceOnce(sources[USES], '.shout()', '.murmur()'));
+        const withAdded = typecheck(root, argumentsOf(first, MAIN));
+        fs.writeFileSync(path.join(root, USES), replaceOnce(sources[USES], '.shout()', '.whisper()'));
+        report(count(added, /background build ended: exit 65/) === 1 && count(added, new RegExp(making(KIT))) === 1 && count(added, new RegExp(making(MAIN))) === 1 && withAdded.status === 0,
+            'a function added beside the error is known once the build after it has ended: the module of the broken target is made again for its saved source, and the module of the target that imports it for the other module it then reads',
+            `with the new function: ${said(root, withAdded)}; ${added.filter((line) => /stand-in/.test(line)).length} line(s) about modules`);
+
+        // ── A second window: the error put right ──
+        workspace.write(KIT_FILE, `${withWhisper}}\n`);
+        const second = runSteps(workspace, [
+            /* 0 */ { kind: 'activate', untilLog: LOOKED, timeoutMs: 300000 },
+            /* 1 */ { kind: 'deactivate' }
+        ], { timeoutMs: 600000, languageClient: { activeDocument: USES, prepareAtStart: 1, fullArguments: true } });
+        noCrash(second, "a module Xcode's build did not deliver, the error put right");
+        const fixed = logOf(second);
+        const fixedMain = typecheck(root, argumentsOf(second, MAIN));
+        report(count(fixed, /background build ended: exit 0/) === 1 && count(fixed, /\[stand-in\] removed the module made for VSXcodeCheck(Kit|Main) /) === 2 && same(modulesIn(root), []) && fixedMain.status === 0,
+            "with the error put right, the build that succeeds removes both modules, and the main target's arguments type-check from Xcode's own", `${modulesIn(root).join(', ') || 'none left'}; ${said(root, fixedMain)}`);
+
+        // ── A third: broken again, with Xcode's last module in the products folder ──
+        workspace.write(KIT_FILE, `${withWhisper}\n    func mumble() -> String {\n        name\n    }\n${broken('brokenAgain')}}\n`);
+        const third = runSteps(workspace, [
+            /* 0 */ { kind: 'activate', untilLog: LOOKED, timeoutMs: 300000 },
+            /* 1 */ { kind: 'deactivate' }
+        ], { timeoutMs: 600000, languageClient: { activeDocument: USES, prepareAtStart: 1, prepareOnNameFromNotice: 1, fullArguments: true } });
+        noCrash(third, "a module Xcode's build did not deliver, broken again");
+        const kept = logOf(third);
+        const asItWas = typecheck(root, argumentsOf(third, MAIN));
+        fs.writeFileSync(path.join(root, USES), replaceOnce(sources[USES], '.shout()', '.mumble()'));
+        const withNew = typecheck(root, argumentsOf(third, MAIN));
+        report(count(kept, /background build ended: exit 65/) === 1 && count(kept, /\[stand-in\]/) === 0 && same(modulesIn(root), []) && asItWas.status === 0
+            && withNew.status !== 0 && errorsOf(root, withNew).every((line) => /has no member 'mumble'/.test(line)),
+            "broken again after a build that delivered its module: none of VSXcode's is made, the products folder's stays what is read, and a function added beside the error is not known until the error is put right",
+            `as it was: ${said(root, asItWas)}; with the new function: ${said(root, withNew)}`);
+    }
+
+    // ── Builds that compile nothing ──
+    {
+        const { workspace, root } = fixtureWorkspace();
+        fs.rmSync(path.join(root, 'VSXcodeCheckPackage', 'Package.swift'));
+        const results = runSteps(workspace, [
+            /* 0 */ { kind: 'activate', untilLog: madeLine(MAIN), timeoutMs: 300000 },
+            /* 1 */ { kind: 'deactivate' }
+        ], { timeoutMs: 600000, languageClient: { activeDocument: USES, prepareAtStart: 1, fullArguments: true } });
+        noCrash(results, "a module Xcode's build did not deliver, builds that compile nothing");
+        const log = logOf(results);
+        const names = [KIT, MAIN, SUPPORT];
+        report(count(log, /background build ended: exit 74/) === 1 && names.every((name) => count(log, new RegExp(`${making(name)}with the translated arguments: builds compile nothing`)) === 1 && count(log, new RegExp(madeLine(name))) === 1)
+            && count(log, /\[stand-in\] making/) === 3 && same(modulesIn(root), [KIT, MAIN, SUPPORT].sort()) && events(results[0], 'prepare answered').length === 1,
+            'where the packages cannot be resolved and nothing is built, the request that names every target is answered once the modules of the three targets others depend on are made, each once, from the translated arguments',
+            `${modulesIn(root).join(', ')}; ${log.filter((line) => /background build ended|no module/.test(line)).map((line) => line.replace(/^.*\] /, '')).join(' | ').slice(0, 160)}`);
+        const checked = Object.fromEntries([TESTS, KIT, SUPPORT, MAIN].map((name) => [name, typecheck(root, argumentsOf(results, name))]));
+        report([TESTS, KIT, SUPPORT].every((name) => checked[name].status === 0) && checked[MAIN].status !== 0 && errorsOf(root, checked[MAIN]).every((line) => /no such module 'VSXcodeCheckPackage'/.test(line)),
+            "the tests', the second target's and the test support's arguments type-check, and the main target's fail on the package's import alone",
+            [TESTS, KIT, SUPPORT, MAIN].map((name) => `${name.replace('VSXcodeCheck', '')}: ${said(root, checked[name])}`).join('; '));
+        report(written(results, ['VSXcodeCheck.xcodeproj/project.xcworkspace']).length === 0, "and nothing but xcodebuild's own folder is written in the workspace", written(results, ['VSXcodeCheck.xcodeproj/project.xcworkspace']).join(', '));
+    }
+
+    // ── A build that starts while a module is being made ──
+    {
+        const { workspace, root, sources } = fixtureWorkspace();
+        workspace.write(KIT_FILE, `${sources[KIT_FILE]}\npublic extension KitThing {${broken('broken')}}\n`);
+        // Globals whose types the compiler has to work out: their module takes seconds although bodies are skipped.
+        workspace.write('Kit/Many.swift', `${Array.from({ length: 3000 }, (_, index) => `public let generated${index} = [String(${index}): [${index}, ${index + 1}].map { $0 * 2 }.filter { $0 > 1 }]`).join('\n')}\n`);
+        // The save and the request follow the emit's start at once, so that the build starts while the compiler runs.
+        const results = runSteps(workspace, [
+            /* 0 */ { kind: 'activate', untilLog: making(KIT), timeoutMs: 420000, quietMs: 300 },
+            /* 1 */ { ...change(WORDS, `${sources[WORDS]}// saved\n`), quietMs: 300 },
+            /* 2 */ ask(madeLine(KIT)),
+            /* 3 */ { kind: 'deactivate' }
+        ], { timeoutMs: 900000, languageClient: { activeDocument: USES, prepareAtStart: 1, prepareOnNameFromNotice: 2, fullArguments: true } });
+        noCrash(results, "a module Xcode's build did not deliver, a build that starts meanwhile");
+        const sequence = sequenceOf(results);
+        const firstMaking = at(sequence, new RegExp(`^log: .*${making(KIT)}`));
+        const started = at(sequence, /^log: .*background build started/, firstMaking);
+        const stopped = at(sequence, /^log: .*the module for VSXcodeCheckKit was not finished after [\d.]+ s: a build started/, firstMaking);
+        const ended = at(sequence, /^log: .*background build ended/, started);
+        const secondMaking = at(sequence, new RegExp(`^log: .*${making(KIT)}`), ended);
+        const made = at(sequence, new RegExp(`^log: .*${madeLine(KIT)}`));
+        report(firstMaking !== -1 && started > firstMaking && stopped > firstMaking && stopped < ended && ended < secondMaking && secondMaking < made
+            && count(logOf(results), new RegExp(madeLine(KIT))) === 1,
+            "a build of the editor's that starts while a module is being made stops the emit; its module is not put in place, and the look after that build makes it, once",
+            `making ${firstMaking}, build started ${started}, emit stopped ${stopped}, build ended ${ended}, making ${secondMaking}, made ${made} of ${sequence.length}`);
+        // A compiler that outlived the stop would have written its module by now, into a staging folder made anew.
+        const stoppedAfter = Number((logOf(results).map((line) => /the module for VSXcodeCheckKit was not finished after ([\d.]+) s/.exec(line)).find(Boolean) || [])[1]);
+        const modulesRoot = path.join(editorDerivedDataPath(root), 'VSXcode', 'Modules');
+        const inModules = fs.existsSync(modulesRoot) ? fs.readdirSync(modulesRoot) : [];
+        report(modulesIn(root).includes(KIT) && !inModules.some((entry) => entry.startsWith('staging-')) && stoppedAfter < 3
+            && spawnSync('/usr/bin/pgrep', ['-f', path.join(modulesRoot, 'staging-')], { encoding: 'utf8' }).stdout.trim() === '',
+            "the stop ends the compiler itself: no staging folder is there afterwards, which one that ran on would have made anew for its module, and no process names one", `stopped ${stoppedAfter} s into the emit; ${inModules.join(', ')}`);
+    }
+}
+
 // ── The Mac and a device: the same build, unsigned ──
 
 function editorBuildsForMacAndDevice() {
@@ -1269,6 +1439,7 @@ function main() {
         editorBuilds();
         schemeNotBuiltForTesting();
         generatedSources();
+        modulesXcodeDidNotDeliver();
         editorBuildsForMacAndDevice();
         packageMode();
         unusedTrees();
