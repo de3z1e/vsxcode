@@ -23,6 +23,13 @@
  * from; "Don't Show Again" is remembered across activations; when the extension appears while the window is open the
  * settings are written, once, and not at all in a workspace kept as a SwiftPM package.
  *
+ * In package mode a Package.swift without VSXcode's marker line is kept: what would generate or configure unasked (the
+ * folder opening, a project-file or model change, a device pick, the wizard, the Swift extension appearing) leaves
+ * the manifest byte for byte and writes no settings; the log says so once per window and a notice once per
+ * workspace, whose button runs the Generate command; declined at the difference that command writes nothing, accepted
+ * it writes the settings after the question and before the manifest. A SwiftPM-generated project used fully is not
+ * kept: its own dialog named the manifest and backed it up.
+ *
  * Package mode also undoes what the in-memory mode may have written for it: where workspace state says VSXcode turned
  * the Swift extension's language server off (`swift.sourcekit-lsp.disable` in the workspace settings) and the entry
  * is still on, the pass writes the destination's arguments, then removes the entry, and restarts nothing; an entry
@@ -147,11 +154,13 @@ function makeWorkspace(kind) {
         write('Extras/Helper.swift', 'enum Helper {}\n');
         write('Package.swift', '// swift-tools-version:5.9\nimport PackageDescription\n\nlet package = Package(name: "SyncApp")\n');
         write('.vscode/.swift-format', '{\n    "version": 1,\n    "lineLength": 120\n}\n');
-    } else if (kind === 'ordinary') {
-        write('SyncApp.xcodeproj/project.pbxproj', fs.readFileSync(path.join(FIXTURES, 'pbxproj', 'synchronized.txt'), 'utf8'));
+    } else if (kind === 'ordinary' || kind === 'ordinary-fresh') {
+        // The ordinary project beside a Package.swift of the user's own (ordinary), which package mode keeps and
+        // in-memory mode leaves alone, and with no Package.swift at all (ordinary-fresh), which package mode generates.
+        write('SyncApp.xcodeproj/project.pbxproj', SYNC_APP_PBXPROJ);
         write('SyncApp/ContentView.swift', 'struct ContentView {}\n');
         write('Extras/Helper.swift', 'enum Helper {}\n');
-        write('Package.swift', '// swift-tools-version:5.9\nimport PackageDescription\n\nlet package = Package(name: "SyncApp")\n');
+        if (kind === 'ordinary') { write('Package.swift', OWN_MANIFEST); }
         // With a config file the profile is set to local, a state update the check can see; the default, global, is a no-op.
         write('.vscode/.swift-format', '{\n    "version": 1,\n    "lineLength": 120\n}\n');
     } else if (kind === 'fresh' || kind === 'unselectable' || kind === 'managed') {
@@ -194,7 +203,7 @@ const SCENARIOS = [
     {
         name: 'ordinary project: no dialog, everything as before',
         run() {
-            const workspace = makeWorkspace('ordinary');
+            const workspace = makeWorkspace('ordinary-fresh');
             const [open] = runPackage(workspace, [{ kind: 'activate' }]);
             const expect = expectations('open');
             checkNoCrash(open, expect);
@@ -203,7 +212,7 @@ const SCENARIOS = [
             expect.that(of(open, 'setting').some((event) => event.key === 'terminal.integrated.commandsToSkipShell'), 'terminal skip list not updated');
             expect.that(of(open, 'state').some((event) => event.key === 'buildTaskConfig'), 'build tasks not configured');
             expect.that(of(open, 'state').some((event) => event.key === 'swiftFormatProfileMode'), 'swift-format profile not set');
-            expect.that(open.changed.includes('Package.swift'), 'Package.swift not regenerated');
+            expect.that(open.changed.includes('Package.swift'), 'Package.swift not generated');
             return { workspace, problems: expect.problems, logs: [open] };
         }
     },
@@ -534,7 +543,7 @@ const SCENARIOS = [
     {
         name: 'package mode without the Swift extension: one notice, none of its settings written, Package.swift generated',
         run() {
-            const workspace = makeWorkspace('ordinary');
+            const workspace = makeWorkspace('ordinary-fresh');
             // A block an earlier version wrote into the Swift extension's server arguments, which VSXcode moves out when it can.
             const developerDir = spawnSync('/usr/bin/xcode-select', ['-p'], { encoding: 'utf8' }).stdout.trim();
             const { sourceKitLSPArguments } = require(path.join(__dirname, '..', 'out', 'utils', 'sourceKitLSP.js'));
@@ -558,7 +567,7 @@ const SCENARIOS = [
             expect.that(logLines(open, 'the Swift extension is not installed or not enabled').length === 1, 'the log does not say once why nothing is configured');
 
             // With the extension there, the same workspace gets the block and the old one moved, and no notice.
-            const withIt = makeWorkspace('ordinary');
+            const withIt = makeWorkspace('ordinary-fresh');
             fs.copyFileSync(path.join(workspace.root, '.vscode', 'settings.json'), path.join(withIt.root, '.vscode', 'settings.json'));
             const [there] = runPackage(withIt, [{ kind: 'activate' }]);
             checkNoCrash(there, expect);
@@ -573,7 +582,7 @@ const SCENARIOS = [
     {
         name: "the notice's buttons: the extension's page is opened, and Don't Show Again holds in a later window",
         run() {
-            const workspace = makeWorkspace('ordinary');
+            const workspace = makeWorkspace('ordinary-fresh');
             const globalStatePath = `${workspace.statePath}.global.json`;
             const expect = expectations('buttons');
             const options = { missingExtensions: [SWIFT_EXTENSION], globalStatePath };
@@ -595,7 +604,7 @@ const SCENARIOS = [
     {
         name: 'the Swift extension appears while the window is open: its settings are written once',
         run() {
-            const workspace = makeWorkspace('ordinary');
+            const workspace = makeWorkspace('ordinary-fresh');
             const expect = expectations('appears');
             const [open, appeared, again] = runPackage(workspace, [
                 { kind: 'activate' },
@@ -676,7 +685,7 @@ const SCENARIOS = [
             const expect = expectations('server back');
             const made = [];
             const prepared = (settings, state) => {
-                const workspace = makeWorkspace('ordinary');
+                const workspace = makeWorkspace('ordinary-fresh');
                 if (settings) { fs.writeFileSync(path.join(workspace.root, '.vscode', 'settings.json'), JSON.stringify(settings, null, 4)); }
                 if (state) { fs.writeFileSync(workspace.statePath, JSON.stringify(state)); }
                 made.push(workspace);
@@ -764,7 +773,7 @@ const SCENARIOS = [
     {
         name: 'project file events: checkouts and atomic saves change nothing, two definition files are reported once, a switch refreshes once',
         run() {
-            const workspace = makeWorkspace('ordinary');
+            const workspace = makeWorkspace('ordinary-fresh');
             // The JSON file names another deployment version, so the regeneration after the switch shows in Package.swift.
             const json = replaceOnce(SYNC_APP_JSON, '"IPHONEOS_DEPLOYMENT_TARGET": "18.0"', '"IPHONEOS_DEPLOYMENT_TARGET": "16.0"');
             const [open, checkout, save, second, again, removed] = runPackage(workspace, [
@@ -808,6 +817,158 @@ const SCENARIOS = [
                 'Package.swift not regenerated from project.xcproj after the switch');
             expect.that(of(removed, 'error').length === 0, `the switch showed ${of(removed, 'error').map((event) => event.message)}`);
             return { workspace, problems: expect.problems, logs: [open, checkout, save, second, again, removed] };
+        }
+    },
+    {
+        name: 'package mode: a Package.swift VSXcode did not write is kept until a Generate command replaces it',
+        run() {
+            const expect = expectations('kept manifest');
+            const simulator = availableSimulatorName();
+            const developerDir = spawnSync('/usr/bin/xcode-select', ['-p'], { encoding: 'utf8' }).stdout.trim();
+            const { sourceKitLSPArguments } = require(path.join(OUT, 'utils', 'sourceKitLSP.js'));
+            const { MANAGED_MANIFEST_MARKER } = require(path.join(OUT, 'generators', 'packageSwift.js'));
+            // A block of VSXcode's for an iOS version no step names, as a window with VSXcode's manifest would have left
+            // it: with it every settings pass that runs shows, since it has a block to rewrite or, for the Mac, to remove.
+            const staleBlock = { 'swift.buildArguments': sourceKitLSPArguments('simulator', developerDir, '14.0') };
+            const PROJECT = 'SyncApp.xcodeproj/project.pbxproj';
+            // The fixture's project builds for iOS alone. Here it builds for the Mac too, so that the device picker lists My Mac.
+            const forMacToo = (text) => text.split('SDKROOT = iphoneos;').join('SDKROOT = iphoneos;\n\t\t\t\tSUPPORTED_PLATFORMS = "iphoneos iphonesimulator macosx";');
+            const edited = (version) => forMacToo(SYNC_APP_PBXPROJ).split('IPHONEOS_DEPLOYMENT_TARGET = 18.0;').join(`IPHONEOS_DEPLOYMENT_TARGET = ${version};`);
+            const made = [];
+            const prepared = (kind) => {
+                const workspace = makeWorkspace(kind);
+                fs.writeFileSync(path.join(workspace.root, '.vscode', 'settings.json'), JSON.stringify(staleBlock, null, 4));
+                if (kind === 'ordinary') { fs.writeFileSync(path.join(workspace.root, PROJECT), edited('18.0')); }
+                made.push(workspace);
+                return workspace;
+            };
+            const manifestOf = (workspace) => fs.readFileSync(path.join(workspace.root, 'Package.swift'), 'utf8');
+            const isVSXcodes = (workspace) => manifestOf(workspace).split('\n').includes(MANAGED_MANIFEST_MARKER);
+            const stored = (workspace) => { try { return JSON.parse(fs.readFileSync(workspace.statePath, 'utf8')); } catch { return {}; } };
+            const projectChange = (version) => ({ kind: 'fire', glob: '**/*.pbxproj', event: 'change', relative: PROJECT, write: { relative: PROJECT, contents: edited(version) } });
+            // A model's contents change, which regenerates by itself; here after a project edit that no event told of.
+            const modelChange = (version) => ({
+                kind: 'fire', glob: '**/*.xcdatamodeld/**', event: 'change', relative: 'SyncApp/Model.xcdatamodeld/Model.xcdatamodel/contents',
+                write: { relative: PROJECT, contents: edited(version) }
+            });
+            const pick = (label) => ({ kind: 'command', id: 'vsxcode.sidebar.selectSimulator', inputs: label ? [label] : [] });
+            const KEPT = 'is not marked as generated by VSXcode';
+            const keptNotices = (result) => of(result, 'info').filter((event) => event.message.includes(KEPT));
+            const restarts = (result) => of(result, 'command').filter((event) => event.id === 'swift.restartLSPServer');
+            const blockWrites = (result) => of(result, 'setting').filter((event) => event.key === 'swift.buildArguments');
+            expect.that(simulator !== undefined, 'no available iOS simulator: the picks and the wizard were not made');
+            expect.that(edited('16.0') !== edited('18.0') && edited('18.0') !== SYNC_APP_PBXPROJ, "the fixture's project names no iOS 18.0 deployment target or no SDK to edit");
+
+            // Kept: what would generate or configure unasked leaves the manifest and the settings as they are.
+            const kept = prepared('ordinary');
+            const steps = [
+                ['the opening', { kind: 'activate' }],
+                ['a project-file change', projectChange('16.0')],
+                ['a model-contents change', modelChange('15.0')],
+                ['a simulator pick', pick(simulator)],
+                ['a pick of My Mac', pick('My Mac')],
+                ['the build-task wizard', { kind: 'command', id: 'vsxcode.generateBuildTasks', inputs: simulator ? [simulator] : [] }]
+            ];
+            const results = runPackage(kept, steps.map(([, step]) => step));
+            results.forEach((result, index) => {
+                const label = steps[index][0];
+                checkNoCrash(result, expect);
+                expect.that(!result.changed.includes('Package.swift'), `${label} changed Package.swift`);
+                expect.that(swiftSettings(result).length === 0, `${label} wrote ${swiftSettings(result)}`);
+                expect.that(restarts(result).length === 0, `${label} restarted the Swift extension's language server`);
+            });
+            expect.that(results.length === steps.length && manifestOf(kept) === OWN_MANIFEST, "the manifest is no longer byte for byte the user's own");
+            const [open, , , picked, pickedMac, configured] = results;
+            const said = results.flatMap((result) => logLines(result, KEPT));
+            expect.that(said.length === 1 && logLines(open, KEPT).length === 1, `the log says ${said.length} time(s) that the manifest is kept, not once, at the opening`);
+            expect.that(keptNotices(open).length === 1 && JSON.stringify(keptNotices(open)[0].items) === JSON.stringify([GENERATE]),
+                `the opening showed ${keptNotices(open).length} notice(s) about the kept manifest, with ${JSON.stringify(keptNotices(open).map((event) => event.items))}`);
+            expect.that(results.slice(1).every((result) => keptNotices(result).length === 0), 'the notice was shown again in the same window');
+            expect.that(of(open, 'state').some((event) => event.key === 'keptManifestNoticeShown') && stored(kept).keptManifestNoticeShown === true, 'that the notice was shown is not stored');
+            expect.that(of(open, 'state').some((event) => event.key === 'buildTaskConfig') && SYNC_WATCHERS.every((glob) => syncWatchers(open).includes(glob)),
+                'build tasks were not configured or the file sync did not start');
+            for (const [label, result] of [['the simulator pick', picked], ['the pick of My Mac', pickedMac], ['the wizard', configured]]) {
+                expect.that(result !== undefined && of(result, 'state').some((event) => event.key === 'buildTaskConfig'), `${label} stored nothing, so it had nothing to configure`);
+            }
+
+            // Once per workspace: a later window logs it and shows nothing.
+            const [reopen] = runPackage(kept, [{ kind: 'activate' }]);
+            checkNoCrash(reopen, expect);
+            expect.that(keptNotices(reopen).length === 0 && logLines(reopen, KEPT).length === 1 && manifestOf(kept) === OWN_MANIFEST,
+                `a later window showed ${keptNotices(reopen).length} notice(s) and logged the line ${logLines(reopen, KEPT).length} time(s)`);
+
+            // The Swift extension appearing regenerates in package mode: here it writes nothing, and its own notice stays away.
+            const without = prepared('ordinary');
+            const [alone, appeared] = runPackage(without, [{ kind: 'activate' }, { kind: 'extensions', appear: [SWIFT_EXTENSION] }], { missingExtensions: [SWIFT_EXTENSION] });
+            for (const result of [alone, appeared]) { checkNoCrash(result, expect); }
+            expect.that(logLines(appeared, 'the Swift extension is there now').length === 1, 'the extension appearing did not ask for a regeneration, so the case shows nothing');
+            expect.that(swiftSettings(appeared).length === 0 && !appeared.changed.includes('Package.swift') && manifestOf(without) === OWN_MANIFEST,
+                `the Swift extension appearing wrote ${swiftSettings(appeared)} or the manifest`);
+            expect.that(swiftNotices(alone).length === 0 && swiftNotices(appeared).length === 0, 'the notice about a missing Swift extension was shown over a kept manifest');
+
+            // The notice's button runs the Generate command, which shows the difference and asks; declined, nothing is
+            // written. The command runs beside the activation, so a second step gives it time and takes its question too.
+            const asked = prepared('ordinary');
+            const viaButton = runPackage(asked, [
+                { kind: 'activate', notices: [{ answer: GENERATE, when: KEPT }], inputs: ['Cancel'] },
+                { kind: 'wait', ms: 3000, inputs: ['Cancel'] }
+            ]);
+            for (const result of viaButton) { checkNoCrash(result, expect); }
+            const ran = viaButton.flatMap((result) => of(result, 'command')).filter((event) => event.id === 'vsxcode.createFromXcodeproj');
+            const questions = viaButton.flatMap((result) => of(result, 'quickPick'));
+            expect.that(ran.length === 1, `the notice's button ran the Generate command ${ran.length} time(s)`);
+            expect.that(questions.length === 1 && JSON.stringify(questions[0].labels) === JSON.stringify(['Overwrite', 'Cancel']), `the overwrite was asked ${questions.length} time(s)`);
+            expect.that(viaButton.every((result) => swiftSettings(result).length === 0 && restarts(result).length === 0 && !result.changed.includes('Package.swift'))
+                && manifestOf(asked) === OWN_MANIFEST, 'the command declined at the difference wrote the settings or the manifest');
+
+            // Accepted: the settings once, after the question and before the manifest is VSXcode's. From then on the
+            // events that changed nothing above do their work, which is what shows that they reach a generation at all.
+            const [, accepted, changed, model, pickedAfter, macAfter] = runPackage(asked, [
+                { kind: 'activate' },
+                { kind: 'command', id: 'vsxcode.createFromXcodeproj', inputs: ['Overwrite'] },
+                projectChange('16.0'),
+                modelChange('15.0'),
+                pick(simulator),
+                pick('My Mac')
+            ]);
+            for (const result of [accepted, changed, model, pickedAfter, macAfter]) { checkNoCrash(result, expect); }
+            const written = blockWrites(accepted);
+            const order = accepted.events.filter((event) => event.type === 'quickPick' || (event.type === 'setting' && event.key === 'swift.buildArguments')).map((event) => event.type);
+            expect.that(of(accepted, 'quickPick').length === 1 && JSON.stringify(order) === JSON.stringify(['quickPick', 'setting']),
+                `the question and the settings came in the order ${JSON.stringify(order)}`);
+            expect.that(written.length === 1 && written[0].manifest === true && written[0].managed === false && written[0].removed !== true,
+                `the settings were written ${written.length} time(s): ${JSON.stringify(written.map((event) => ({ manifest: event.manifest, managed: event.managed, removed: event.removed })))}`);
+            expect.that(restarts(accepted).length === 1, `the language server was restarted ${restarts(accepted).length} time(s) by the one settings pass`);
+            expect.that(accepted.changed.includes('Package.swift') && isVSXcodes(asked), 'the accepted command did not write the manifest with the marker');
+            expect.that(changed.changed.includes('Package.swift') && manifestOf(asked).includes('.iOS(.v15)') && isVSXcodes(asked),
+                'after the command the manifest does not follow the project');
+            expect.that(changed.hashes['Package.swift'] !== model.hashes['Package.swift'] && model.changed.includes('Package.swift'),
+                'after the command a model-contents change did not regenerate the manifest');
+            expect.that(blockWrites(pickedAfter).some((event) => event.removed !== true), `after the command a simulator pick wrote ${JSON.stringify(blockWrites(pickedAfter).map((event) => event.removed === true))}`);
+            expect.that(blockWrites(macAfter).some((event) => event.removed === true), 'after the command a pick of My Mac did not remove the block');
+
+            // A SwiftPM-generated project used fully is not kept: its dialog named the manifest and backed it up.
+            const generated = prepared('swiftpm');
+            const handWritten = manifestOf(generated);
+            const [fully, , macPick, projectEdit] = runPackage(generated, [
+                { kind: 'activate', answers: [FULLY] },
+                { kind: 'fire', write: { relative: 'Package.swift', contents: handWritten } },
+                pick('My Mac'),
+                { kind: 'fire', glob: '**/*.pbxproj', event: 'change', relative: 'SampleKit.xcodeproj/project.pbxproj' }
+            ]);
+            for (const result of [fully, macPick, projectEdit]) { checkNoCrash(result, expect); }
+            expect.that(fully.changed.includes('Package.swift'), "the package's manifest was not replaced after \"fully\"");
+            expect.that(of(macPick, 'state').some((event) => event.key === 'buildTaskConfig') && blockWrites(macPick).some((event) => event.removed === true),
+                `over a SwiftPM-generated project's own manifest a pick of My Mac wrote ${JSON.stringify(blockWrites(macPick).map((event) => event.removed === true))}`);
+            expect.that(projectEdit.changed.includes('Package.swift') && isVSXcodes(generated), "a project-file change did not replace the package's manifest put back by hand");
+            expect.that([fully, macPick, projectEdit].every((result) => logLines(result, KEPT).length === 0 && keptNotices(result).length === 0),
+                'a SwiftPM-generated project used fully was told that its manifest is kept');
+
+            for (const workspace of made.slice(1)) {
+                fs.rmSync(workspace.root, { recursive: true, force: true });
+                fs.rmSync(workspace.statePath, { force: true });
+            }
+            return { workspace: made[0], problems: expect.problems, logs: [...results, reopen, alone, appeared, ...viaButton, accepted, changed, model, pickedAfter, macAfter, fully, macPick, projectEdit] };
         }
     },
 
@@ -941,6 +1102,11 @@ const SCENARIOS = [
             expect.that(warnings(fine).length === 0 && language(again, 'stop').length === 1 && warnings(again).length === 1 && warnings(again)[0].message.includes('could not start again: '),
                 `a restart that failed warned ${warnings(again).length} time(s): ${JSON.stringify(warnings(again).map((event) => event.message))}`);
             expect.that(manifest() === original, 'the manifest changed');
+            // What package mode says of a manifest it keeps is not said here, where nothing is generated unasked anyway.
+            const keptLine = 'is not marked as generated by VSXcode';
+            expect.that([open, changed, failed, afterChange, picked, configured, restarted].every((result) =>
+                logLines(result, keptLine).length === 0 && of(result, 'info').every((event) => !event.message.includes(keptLine))),
+                'an in-memory window spoke of a kept manifest');
             return { workspace, problems: expect.problems, logs: [open, changed, failed, afterChange, picked, configured, restarted, answered, fine, again] };
         }
     },
@@ -1036,6 +1202,21 @@ const SCENARIOS = [
                 'a declined overwrite stopped the language support, wrote settings or changed the manifest');
             expect.that(logLines(after, '[file-watcher]: build graph refreshed').length === 1, 'after a declined overwrite the language support no longer refreshes');
 
+            // Accepted over such a manifest: the mode ends once, and the settings are written once, before the manifest is VSXcode's.
+            const replaced = makeWorkspace('ordinary-json');
+            const [, overwritten] = runSteps(replaced, [
+                { kind: 'activate' },
+                { kind: 'command', id: 'vsxcode.createFromXcodeproj', inputs: ['Overwrite'] }
+            ]);
+            checkNoCrash(overwritten, expect);
+            const overBlock = of(overwritten, 'setting').filter((event) => event.key === 'swift.buildArguments');
+            expect.that(language(overwritten, 'stop').length === 1 && logLines(overwritten, '[language] in-memory mode ends').length === 1,
+                `over a manifest of the user's own the command ended the mode ${logLines(overwritten, '[language] in-memory mode ends').length} time(s)`);
+            expect.that(overBlock.length === 1 && overBlock[0].manifest === true && overBlock[0].managed === false,
+                `over a manifest of the user's own the settings were written ${overBlock.length} time(s): ${JSON.stringify(overBlock.map((event) => ({ manifest: event.manifest, managed: event.managed })))}`);
+            expect.that(overwritten.changed.includes('Package.swift') && fs.readFileSync(path.join(replaced.root, 'Package.swift'), 'utf8').split('\n').includes(MANAGED_MANIFEST_MARKER),
+                "over a manifest of the user's own the accepted command did not write the manifest with the marker");
+
             // A start still under way when the command ends the mode, which then fails: nobody is told of it, the
             // window being in package mode by then. The first activation stores the selection, so the second starts
             // at once; the stand-in holds that start for 8 s and then fails it, and the command runs meanwhile.
@@ -1050,7 +1231,7 @@ const SCENARIOS = [
             expect.that(language(switched, 'start failed').length === 1 && warnings(slow).length + warnings(switched).length === 0,
                 `a start that failed after the command had ended the mode brought ${warnings(slow).length + warnings(switched).length} warning(s)`);
             expect.that(switched.changed.includes('Package.swift') && logLines(switched, '[language] in-memory mode ends').length === 1, 'the command did not end the mode and write the manifest');
-            return { workspace, problems: expect.problems, logs: [open, generated, changed, reopen, declined, after, slow, switched] };
+            return { workspace, problems: expect.problems, logs: [open, generated, changed, reopen, declined, after, overwritten, slow, switched] };
         }
     },
     {

@@ -61,7 +61,7 @@ VSXcode gives the editor its language support in one of two ways, decided when a
 - **From memory** — the default with Xcode 27 or later (Swift 6.4). VSXcode starts Xcode's SourceKit-LSP itself and acts as its build server, so nothing is generated in the folder and no other extension is needed.
 - **Package mode** — VSXcode generates a `Package.swift` and a block of SourceKit-LSP arguments in the workspace settings, and the [Swift extension](https://marketplace.visualstudio.com/items?itemName=swiftlang.swift-vscode) runs SourceKit-LSP on that package, which it builds into `.build`. This is how earlier versions worked. It applies where the workspace root already holds a `Package.swift` that VSXcode generated, and with Xcode 26 or earlier.
 
-**Generate Package.swift** is the way into package mode: in a workspace served from memory it stops VSXcode's own language server, writes the settings and then the manifest, and the Swift extension takes over from there. A `Package.swift` of your own in the workspace root is left alone unless you run that command and confirm the diff.
+**Generate Package.swift** is the way into package mode: in a workspace served from memory it stops VSXcode's own language server, writes the settings and then the manifest, and the Swift extension takes over from there. A `Package.swift` of your own in the workspace root is left alone unless you run that command and confirm the diff. That holds in package mode too (Xcode 26 or earlier): VSXcode then generates nothing for the Xcode project there — no `Package.swift`, no SourceKit-LSP arguments, no Core Data classes — says so once, and **Generate Package.swift** shows the difference and asks before replacing your file.
 
 When the workspace is served from memory:
 
@@ -73,7 +73,7 @@ When the workspace is served from memory:
 
 ### Package.swift Generation
 
-In package mode, and whenever you run a Generate command:
+In package mode, unless the workspace root holds a `Package.swift` that VSXcode did not write (see [Language Support](#language-support)), and whenever you run a Generate command:
 
 - Detects the first `.xcodeproj` in the workspace (or lets you pick when multiple exist) and reads its project file, `project.pbxproj` or `project.xcproj`.
 - Extracts Swift tools version, platform deployment targets, targets, and product metadata.

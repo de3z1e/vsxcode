@@ -141,6 +141,27 @@ const SWIFT_EXTENSION_NOTICE_KEY = 'swiftExtensionNoticeDismissed';
 let noteSwiftExtensionMissing: () => void = () => undefined;
 /** Removes the entry with which VSXcode turned the Swift extension's server off in in-memory mode; set at activation, where the workspace state is. */
 let restoreSwiftServer: (logger: (message: string) => void) => Promise<boolean> = async () => false;
+/** Workspace state: the notice about a kept manifest was shown in this workspace. */
+const KEPT_MANIFEST_NOTICE_KEY = 'keptManifestNoticeShown';
+/** Says that the root's manifest is kept: once per window in the log, once per workspace in a notice; set at activation, where the workspace state is. */
+let noteManifestKept: () => void = () => undefined;
+
+/**
+ * A root `Package.swift` without VSXcode's marker, which only a Generate command replaces; not a SwiftPM-generated
+ * project's, whose own dialog backs it up. An unread project counts as ordinary, so nothing is written over it.
+ */
+function keepsRootManifest(rootPath: string, projectContents: string | undefined): boolean {
+    return rootManifest(rootPath) === 'own' && !(projectContents !== undefined && usesSwiftPMObjectIds(projectContents));
+}
+
+/** In package mode, true (and noted) over a kept manifest: the block breaks the Swift extension's builds of another package. */
+function settingsWaitForManifest(rootPath: string, projectContents: string | undefined): boolean {
+    if (languageMode !== 'package' || !keepsRootManifest(rootPath, projectContents)) {
+        return false;
+    }
+    noteManifestKept();
+    return true;
+}
 
 /** SourceKit-LSP reads its arguments only at launch; not awaited, since stopping the old server can take seconds. */
 function restartSourceKitLSP(logger: (message: string) => void): void {
@@ -328,13 +349,23 @@ function warnIfXcodeCantOpenJSON(bundlePath: string | undefined, toolchain: Xcod
  */
 async function reconfigureSourceKitLSP(projectRoot: string, config: BuildTaskConfig, logger: (message: string) => void): Promise<void> {
     const dest = getDestinationType(config);
-    let platforms: DeploymentTarget[] = [];
-    if (dest !== 'mac') {
-        // Only the iOS branch needs the deployment version for the triple.
+    // The iOS branch needs the deployment version for the triple. A root manifest without VSXcode's marker needs the
+    // project for any destination: whether it is SwiftPM-generated decides whether that manifest is kept.
+    const unmarked = languageMode === 'package' && rootManifest(projectRoot) === 'own';
+    let contents: string | undefined;
+    if (dest !== 'mac' || unmarked) {
         try {
-            const pbx = await fsp.readFile(definitionFileOf(path.join(projectRoot, config.projectFile)).path, 'utf8');
-            platforms = parseDeploymentTargets(pbx);
+            contents = await fsp.readFile(definitionFileOf(path.join(projectRoot, config.projectFile)).path, 'utf8');
         } catch { /* ignore — configureSourceKitLSP clears when no iOS platform */ }
+    }
+    if (unmarked && settingsWaitForManifest(projectRoot, contents)) {
+        return;
+    }
+    let platforms: DeploymentTarget[] = [];
+    if (dest !== 'mac' && contents !== undefined) {
+        try {
+            platforms = parseDeploymentTargets(contents);
+        } catch { /* ignore, as above */ }
     }
     await configureSourceKitLSP(dest, platforms, logger);
 }
@@ -403,6 +434,13 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
         }
         // The files it would change were just backed up, so the overwrite prompt below would only repeat the question.
         overwriteApproved = decision.outcome === 'full';
+    }
+
+    // A generation nobody asked for leaves a kept manifest, its settings and its generated classes as they are.
+    const keepsManifest = keepsRootManifest(rootPath, pbxContents);
+    if (silent && keepsManifest) {
+        noteManifestKept();
+        return;
     }
 
     const swiftVersion =
@@ -640,8 +678,11 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
         preamble
     });
 
-    // Point SourceKit-LSP at the SDK matching the selected run destination.
-    await configureSourceKitLSP(destinationType, platforms, logger);
+    // Point SourceKit-LSP at the SDK matching the selected run destination. Over a kept manifest only once its
+    // replacement is approved, below: the block is for the generated package, and a declined command changes nothing.
+    if (!keepsManifest) {
+        await configureSourceKitLSP(destinationType, platforms, logger);
+    }
 
     const packagePath = path.join(rootPath, 'Package.swift');
 
@@ -687,9 +728,10 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
         }
     }
 
-    if (options.packageModeFrom && (await options.packageModeFrom())) {
+    const leftInMemoryMode = options.packageModeFrom ? await options.packageModeFrom() : false;
+    if (leftInMemoryMode || keepsManifest) {
         // Before the manifest, not after: the Swift extension starts its server when the manifest appears, and settings
-        // written after that restart a server that is still starting, which fails.
+        // written after that restart a server that is still starting, which fails. Once, whichever of the two asks for it.
         await configureSourceKitLSP(destinationType, platforms, logger);
     }
     await fsp.writeFile(packagePath, packageContents, 'utf8');
@@ -852,8 +894,9 @@ async function configureBuildTasks(rootPath: string, workspaceState: vscode.Meme
 
     await workspaceState.update('buildTaskConfig', buildTaskConfig);
     refreshLanguageSupport('[build-tasks]');
-    // Asked now, after the questions: in a workspace kept as a SwiftPM package the selection is stored and no settings are written.
-    if (managesWorkspace()) {
+    // Asked now, after the questions: in a workspace kept as a SwiftPM package the selection is stored and no settings
+    // are written, and none over a root manifest that is kept.
+    if (managesWorkspace() && !settingsWaitForManifest(rootPath, pbxContents)) {
         await configureSourceKitLSP(buildTaskConfig.destinationType ?? 'simulator', parseDeploymentTargets(pbxContents), logger);
     }
 
@@ -1308,6 +1351,23 @@ export function activate(context: vscode.ExtensionContext): void {
         });
     };
     restoreSwiftServer = (logger) => restoreSwiftExtensionServer(context.workspaceState, logger);
+    // Not awaited: the command its button runs queues behind the generation that showed it.
+    let manifestKeptSaid = false;
+    noteManifestKept = (): void => {
+        if (manifestKeptSaid) { return; }
+        manifestKeptSaid = true;
+        log('[package] the Package.swift in the workspace root is not marked as generated by VSXcode: it stays as it is, and nothing is generated and no SourceKit-LSP settings are written until Generate Package.swift is run');
+        if (context.workspaceState.get<boolean>(KEPT_MANIFEST_NOTICE_KEY)) { return; }
+        void context.workspaceState.update(KEPT_MANIFEST_NOTICE_KEY, true);
+        void vscode.window.showInformationMessage(
+            'The Package.swift in this folder is not marked as generated by VSXcode, so VSXcode leaves it alone and sets up no code completion for the Xcode project. Generate Package.swift shows the difference and asks before replacing it.',
+            'Generate Package.swift'
+        ).then((choice) => {
+            if (choice === 'Generate Package.swift') {
+                void vscode.commands.executeCommand('vsxcode.createFromXcodeproj');
+            }
+        });
+    };
     // In-memory mode: the watch for the Swift extension's second language server, begun once VSXcode's client runs, never awaited.
     let swiftExtensionWatch: vscode.Disposable | undefined;
     let swiftExtensionWatched = false;

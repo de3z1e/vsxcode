@@ -49,9 +49,9 @@
  * the workspace state during the step, once: an event that arrives between a stored value and what follows it.
  *
  * Settings: `getConfiguration(…).get` gives the value the fixture's `.vscode/settings.json` holds, else the fallback;
- * an `update` is recorded with its value, or as a removal, and with whether the workspace root held a `Package.swift`
- * at that moment (`manifest`), and is never written; `failingSettings` names the settings whose update is refused in
- * VS Code's words.
+ * an `update` is recorded with its value, or as a removal, with whether the workspace root held a `Package.swift`
+ * at that moment (`manifest`) and whether that file carried VSXcode's marker line (`managed`), and is never written;
+ * `failingSettings` names the settings whose update is refused in VS Code's words.
  */
 
 const fs = require('fs');
@@ -65,6 +65,8 @@ const joined = (parts) => (Array.isArray(parts) ? path.join(...parts) : parts);
 
 const REPO = path.resolve(__dirname, '..', '..');
 const OUT = path.join(REPO, 'out');
+// The line by which a generated manifest is known; the module imports nothing of `vscode`.
+const { MANAGED_MANIFEST_MARKER } = require(path.join(OUT, 'generators', 'packageSwift.js'));
 // The file-sync watchers; `**/*` is the Swift sync's folder watcher, and in package mode no other part of the extension creates one.
 const SYNC_WATCHERS = ['**/*.swift', '**/*', '**/*.xcdatamodeld', '**/*.xcdatamodeld/**'];
 const QUIET_MS = 2000;
@@ -227,6 +229,12 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
     const readSettings = () => {
         try { return JSON.parse(fs.readFileSync(path.join(root, '.vscode', 'settings.json'), 'utf8')); } catch { return {}; }
     };
+    /** Whether the workspace root holds a `Package.swift` (`manifest`), and whether it carries VSXcode's marker line (`managed`). */
+    const rootManifestNow = () => {
+        let contents;
+        try { contents = fs.readFileSync(path.join(root, 'Package.swift'), 'utf8'); } catch { return { manifest: false, managed: false }; }
+        return { manifest: true, managed: contents.split('\n').some((line) => line.trim() === MANAGED_MANIFEST_MARKER) };
+    };
     /** Writes or removes the file (or the folder, `removeTree`) an event names, if any, then delivers the event to the live watchers for its glob. */
     const fire = ({ write, remove, removeTree, glob, event, relative }) => {
         if (write) {
@@ -256,8 +264,9 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                     if (failing.has(setting)) {
                         throw new Error('Unable to write into workspace settings. Please open the workspace settings to correct errors/warnings in the file and try again.');
                     }
-                    // With whether the root held a Package.swift then: some settings have to be there before it appears.
-                    record('setting', { key: setting, ...(value === undefined ? { removed: true } : { value }), manifest: fs.existsSync(path.join(root, 'Package.swift')) });
+                    // With whether the root held a Package.swift then, and whose: some settings have to be there before
+                    // the generated one appears, also where it takes the place of a manifest VSXcode did not write.
+                    record('setting', { key: setting, ...(value === undefined ? { removed: true } : { value }), ...rootManifestNow() });
                 }
             }),
             createFileSystemWatcher: (glob) => {
