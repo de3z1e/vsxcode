@@ -976,6 +976,83 @@ function schemeNotBuiltForTesting() {
     report(fs.existsSync(editorBuildStampPath(root, FIXTURE_SCHEME, 'simulator')), 'and it leaves the stamp');
 }
 
+// ── The sources Xcode generates ──
+
+function generatedSources() {
+    console.log('the sources Xcode generates for a target');
+    const { workspace, root } = fixtureWorkspace();
+    const MAIN = 'VSXcodeCheckMain';
+    const folder = editorDerivedDataPath(root);
+    // The main target gets a color in an asset catalog, and a file that names the color by the symbol Xcode generates
+    // for it. The symbols are a Swift file of the build's own, which the project file doesn't name.
+    const colorset = (red) => `{\n  "colors" : [\n    {\n      "color" : {\n        "color-space" : "srgb",\n        "components" : {\n          "alpha" : "1.000",\n          "blue" : "0.300",\n          "green" : "0.200",\n          "red" : "${red}"\n        }\n      },\n      "idiom" : "universal"\n    }\n  ],\n  "info" : {\n    "author" : "xcode",\n    "version" : 1\n  }\n}\n`;
+    const THEME = 'Main/Theme.swift';
+    const theme = 'import SwiftUI\n\nstruct Theme {\n    let tint: ColorResource = .checkTint\n}\n';
+    const ADDED = 'Main/Assets.xcassets/NewTint.colorset/Contents.json';
+    workspace.write('Main/Assets.xcassets/Contents.json', '{\n  "info" : {\n    "author" : "xcode",\n    "version" : 1\n  }\n}\n');
+    workspace.write('Main/Assets.xcassets/CheckTint.colorset/Contents.json', colorset('0.100'));
+    workspace.write(THEME, theme);
+    const RECORDED = '\\[xcode-arguments\\]: build graph refreshed';
+    const LOOKED = 'open files asked to look at the build output again';
+    const results = runSteps(workspace, [
+        /* 0 */ { kind: 'activate', untilLog: RECORDED, timeoutMs: 300000 },
+        // A color added to the catalog, as the editor's watcher reports it. Nothing else is done: no file is saved,
+        // and the check asks for nothing.
+        /* 1 */ { kind: 'fire', write: { relative: ADDED, contents: colorset('0.900') }, glob: '**/*', event: 'create', relative: ADDED, untilLog: LOOKED, timeoutMs: 180000 },
+        /* 2 */ { kind: 'deactivate' }
+    ], {
+        timeoutMs: 600000,
+        // The stand-in asks to prepare at its start, and from its second notice on whenever the active document is
+        // named, as SourceKit-LSP does: the first notice is the one the recorded arguments bring.
+        languageClient: { activeDocument: THEME, prepareAtStart: 1, prepareOnNameFromNotice: 2, fullArguments: true }
+    });
+    noCrash(results, 'the sources Xcode generates');
+    const mainOf = (result) => events(result || {}, 'view').map((event) => event.targets.find((entry) => entry.name === MAIN)).filter(Boolean);
+    const typecheck = (list) => (Array.isArray(list)
+        ? spawnSync('xcrun', ['swiftc', '-typecheck', ...list], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 300000 })
+        : { status: null, stderr: 'the stand-in saw no arguments for the main target' });
+    const firstError = (checked) => (checked.status === 0 ? '' : `: ${(checked.stderr || '').split('\n').filter((line) => /error/.test(line)).slice(0, 2).join(' | ').split(root).join('<workspace>').slice(0, 200)}`);
+
+    // After the first build: Xcode's arguments, and with them the file Xcode generated.
+    const atStart = mainOf(results[0])[0] || {};
+    const recorded = mainOf(results[0]).pop() || {};
+    const generated = (recorded.arguments || []).filter((argument) => path.basename(argument) === 'GeneratedAssetSymbols.swift');
+    let intermediates;
+    try { intermediates = fs.realpathSync.native(path.join(folder, 'Build', 'Intermediates.noindex')); } catch { intermediates = undefined; }
+    report(atStart.fromXcode === false && !(atStart.sources || []).some((source) => source.startsWith('generated:')),
+        'with nothing built the main target has the translated arguments and its own files', (atStart.sources || []).join(', '));
+    report(recorded.fromXcode === true && (recorded.sources || []).filter((source) => source === 'generated:GeneratedAssetSymbols.swift').length === 1
+        && generated.length === 1 && intermediates !== undefined && generated[0].startsWith(intermediates + path.sep) && recorded.arguments[recorded.arguments.length - 1] === generated[0],
+        "once a build has compiled it, the target's sources and arguments end with the symbols Xcode generated for its asset catalog, in the editor's build folder",
+        `${(recorded.sources || []).join(', ')}; ${generated.map((file) => path.relative(folder, file)).join(', ')}`);
+    const first = typecheck(recorded.arguments);
+    report(first.status === 0, 'and the file that names the color by its symbol type-checks with the arguments the build server answers', `exit ${first.status}${firstError(first)}`);
+
+    // The color added: the watcher's report alone brings the build.
+    const log = results[1] ? results[1].log || [] : [];
+    const sequence = (results[1] || {}).sequence || [];
+    const at = (pattern) => sequence.findIndex((entry) => pattern.test(entry));
+    const told = at(/^log: .*a catalog changed that Xcode generates sources from: SourceKit-LSP is asked to prepare again/);
+    const asked = at(/^language: prepare asked/);
+    const started = at(/^log: .*background build started: the build output is older than the workspace/);
+    const ended = at(/^log: .*background build ended: exit 0/);
+    const looked = at(/^log: .*open files asked to look at the build output again/);
+    report(told !== -1 && told < asked && asked < started && started < ended && ended < looked,
+        "a color added to the catalog makes VSXcode ask SourceKit-LSP to prepare again, whose request brings the editor's build, after which open files look again",
+        `told at ${told}, asked at ${asked}, started at ${started}, ended at ${ended}, looked at ${looked} of ${sequence.length}`);
+    report(log.filter((line) => /background build started/.test(line)).length === 1 && log.filter((line) => /a catalog changed/.test(line)).length === 1
+        && !log.some((line) => /\[xcode-arguments\]/.test(line)),
+        'it is one build, and the arguments it printed are the ones kept: nothing is served anew', log.filter((line) => /background build|catalog|xcode-arguments/.test(line)).map((line) => line.replace(/^.*\[language\] /, '')).join(' | ').slice(0, 260));
+    // The window is closed; the file now names the new color too, and the same arguments are tried on it.
+    fs.writeFileSync(path.join(root, THEME), `${theme}\nstruct NewTheme {\n    let tint: ColorResource = .newTint\n}\n`);
+    const second = typecheck(recorded.arguments);
+    let names = false;
+    try { names = /newTint/.test(fs.readFileSync(generated[0], 'utf8')); } catch { names = false; }
+    report(second.status === 0 && names, 'that build wrote the symbols anew under the same name: the same arguments type-check a use of the new color', `exit ${second.status}${firstError(second)}`);
+    const ownWrites = [ADDED, 'VSXcodeCheck.xcodeproj/project.xcworkspace'];
+    report(written(results, ownWrites).length === 0, "and nothing but the check's own color and xcodebuild's own folder is written in the workspace", written(results, ownWrites).join(', '));
+}
+
 // ── The Mac and a device: the same build, unsigned ──
 
 function editorBuildsForMacAndDevice() {
@@ -1191,6 +1268,7 @@ function main() {
         cleanDerivedData();
         editorBuilds();
         schemeNotBuiltForTesting();
+        generatedSources();
         editorBuildsForMacAndDevice();
         packageMode();
         unusedTrees();

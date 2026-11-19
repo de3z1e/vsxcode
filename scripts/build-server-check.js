@@ -229,6 +229,34 @@ async function main() {
         const onDevice = await languageServer.diagnosticsOnLines(probeUri, [deviceLine], 60000);
         report(onDevice.matched, 'the probe file then shows the device branch\'s error and no other', onDevice.summary);
 
+        // A source Xcode generates in a build, as VSXcode serves it: a file outside the workspace, among the target's
+        // sources and arguments. A build replaces it by another file under the same name, of which the editor reports
+        // nothing. The probe document uses it in the editor only, so the workspace stays as it is.
+        const generated = path.join(storage, 'Generated', 'GeneratedThing.swift');
+        fs.mkdirSync(path.dirname(generated), { recursive: true });
+        fs.writeFileSync(generated, 'enum GeneratedThing {\n    static let first = 1\n}\n');
+        const withGenerated = { ...deviceModel, targets: deviceModel.targets.map((target) => ({ ...target, sources: [...target.sources, generated], compilerArguments: [...target.compilerArguments, generated] })) };
+        const probeText = fs.readFileSync(probe, 'utf8');
+        const usingLine = probeText.split('\n').length - 1;
+        server.update(withGenerated);
+        languageServer.notify('textDocument/didChange', { textDocument: { uri: probeUri, version: 2 }, contentChanges: [{ text: `${probeText}let usesGenerated: Int = GeneratedThing.first\n` }] });
+        const withIt = await languageServer.diagnosticsOnLines(probeUri, [deviceLine], 60000);
+        report(withIt.matched, 'a file outside the workspace that the arguments name is compiled with the target: a use of what it declares is no error', withIt.summary);
+        await until(() => Date.now() - languageServer.requests[languageServer.requests.length - 1].at > 2000, 30000);
+        const beforeReplaced = Date.now();
+        const preparedBeforeReplaced = prepared.length;
+        const firstFile = fs.statSync(generated).ino;
+        fs.writeFileSync(`${generated}.new`, 'enum GeneratedThing {\n    static let second = 2\n}\n');
+        fs.renameSync(`${generated}.new`, generated);
+        const replaced = await languageServer.diagnosticsOnLines(probeUri, [deviceLine, usingLine].sort((left, right) => left - right), 30000);
+        report(replaced.matched && fs.statSync(generated).ino !== firstFile && languageServer.refreshesSince(beforeReplaced).length === 0 && prepared.length === preparedBeforeReplaced,
+            'replaced by another file under its name, it is read anew at the next diagnostics request, with nothing sent and nothing asked', replaced.summary);
+        // Back as it was, for what follows.
+        languageServer.notify('textDocument/didChange', { textDocument: { uri: probeUri, version: 3 }, contentChanges: [{ text: probeText }] });
+        server.update(deviceModel);
+        const afterwards = await languageServer.diagnosticsOnLines(probeUri, [deviceLine], 60000);
+        report(afterwards.matched, 'without it the probe file shows the device branch\'s error alone again', afterwards.summary);
+
         const indexed = await until(() => fs.existsSync(indexStore) && fs.readdirSync(indexStore).length > 0, 30000, 250);
         report(indexed, 'the index is written where the server said');
         const workspaceAfter = filesUnder(workspace);

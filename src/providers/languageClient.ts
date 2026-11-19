@@ -48,6 +48,11 @@ const LOOK_AGAIN_MS = [250, 1000];
 const NOT_BUILD_INPUT_FOLDERS: ReadonlySet<string> = new Set(['.git', 'xcuserdata']);
 const NOT_BUILD_INPUT_FILES: ReadonlySet<string> = new Set(['.DS_Store']);
 
+/** Whether a changed path is in an asset catalog or is a string catalog, from which Xcode generates Swift sources. */
+function feedsGeneratedSources(parts: readonly string[]): boolean {
+    return parts[parts.length - 1].toLowerCase().endsWith('.xcstrings') || parts.some((part) => part.toLowerCase().endsWith('.xcassets'));
+}
+
 /** What the build graph is computed for. */
 export interface LanguageSelection {
     /** The selected project's definition file. */
@@ -441,7 +446,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             moduleCachePath,
             workspaceFolder: root
         };
-        // Which of a record's files exist is looked at when the record or the destination changes, not at every refresh.
+        // Which of a record's package files exist is looked at when the record or the destination changes, not at every refresh.
         const key = [derivedData, applying.destinationFolder, recordings].join('\n');
         if (packagesHeld?.key !== key) {
             packagesHeld = { key, targets: packageTargets(record, applying) };
@@ -625,16 +630,16 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             }
         });
 
-        // After a build no request waited for: a notice with unchanged answers marks every target's preparation out of
+        // Makes SourceKit-LSP prepare again: a notice with unchanged answers marks every target's preparation out of
         // date but reopens no document; the active document named again makes the server prepare its target, and the
         // open files of that target are reopened once the coordinator has answered.
         const lookAgainTimers = new Set<ReturnType<typeof setTimeout>>();
-        lookAgain = (): void => {
+        const askToPrepare = (line: string): void => {
             if (stopped) {
                 return;
             }
             const seen = preparing.requests;
-            log('[language] open files asked to look at the build output again');
+            log(line);
             server.changed();
             activeDocument.resend();
             // The notice and the document's name travel on different connections, so the name can arrive first and
@@ -648,6 +653,24 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                 }, delay);
                 lookAgainTimers.add(timer);
             }
+        };
+        // After a build no request waited for.
+        lookAgain = (): void => askToPrepare('[language] open files asked to look at the build output again');
+
+        // SourceKit-LSP watches Swift files alone, so no prepare request follows a catalog change: ask for one, which brings the owed build.
+        let catalogTimer: ReturnType<typeof setTimeout> | undefined;
+        let catalogSince: number | undefined;
+        const catalogChanged = (): void => {
+            const now = Date.now();
+            catalogSince ??= now;
+            if (catalogTimer) {
+                clearTimeout(catalogTimer);
+            }
+            catalogTimer = setTimeout(() => {
+                catalogTimer = undefined;
+                catalogSince = undefined;
+                askToPrepare('[language] a catalog changed that Xcode generates sources from: SourceKit-LSP is asked to prepare again');
+            }, Math.max(0, Math.min(DISK_QUIET_MS, catalogSince + DISK_CAP_MS - now)));
         };
 
         let refreshing: Promise<void> | undefined;
@@ -712,6 +735,9 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             if (!parts.some((part) => NOT_BUILD_INPUT_FOLDERS.has(part)) && !NOT_BUILD_INPUT_FILES.has(parts[parts.length - 1])) {
                 // Reported by the watcher, so possibly a build's own write, and late.
                 preparing.changed(true);
+                if (feedsGeneratedSources(parts)) {
+                    catalogChanged();
+                }
             }
             // A changed file changes no target's files: it only makes the build output older.
             if (kind === 'changed') {
@@ -765,6 +791,9 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                 stopped = true;
                 if (diskTimer) {
                     clearTimeout(diskTimer);
+                }
+                if (catalogTimer) {
+                    clearTimeout(catalogTimer);
                 }
                 for (const timer of lookAgainTimers) {
                     clearTimeout(timer);

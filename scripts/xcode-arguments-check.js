@@ -274,6 +274,43 @@ async function checkRecord(firstText, secondText) {
     report(Object.keys(intel.folders['Debug-iphonesimulator'] || {}).length === 1 && otherArchitecture.fromXcode === 0 && same(otherArchitecture.targets[0].compilerArguments, app.compilerArguments),
         'and one whose line was recorded for another architecture');
 
+    // The sources Xcode generates for a target: its file list names them, in the build folder's intermediates.
+    const derivedSources = (folder) => path.join(root, folder, 'Build', 'Intermediates.noindex', 'Graph.build', 'Debug-iphonesimulator', 'App.build', 'DerivedSources');
+    const symbols = path.join(derivedSources('dd'), 'GeneratedAssetSymbols.swift');
+    const strings = path.join(derivedSources('dd'), 'GeneratedStringSymbols_Localizable.swift');
+    const ownClass = path.join(derivedSources('dd'), 'CoreDataGenerated', 'Model', 'Item+CoreDataClass.swift');
+    const goneSymbols = path.join(derivedSources('dd'), 'GeneratedStringSymbols_Gone.swift');
+    const inAnotherFolder = path.join(derivedSources('another-dd'), 'GeneratedAssetSymbols.swift');
+    for (const file of [symbols, strings, ownClass, inAnotherFolder]) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, '// generated\n');
+    }
+    const appKey = Object.keys(record.folders['Debug-iphonesimulator']).find((key) => key.split('\t')[1] === 'App');
+    // As the file list spells them: xcodebuild's `/var` for `/private/var`.
+    const recordWith = (files) => {
+        const copy = JSON.parse(JSON.stringify(record));
+        copy.folders['Debug-iphonesimulator'][appKey].files = files.map(printed);
+        return copy;
+    };
+    const withGenerated = recordWith([app.sources[0], symbols, ownClass, goneSymbols, inAnotherFolder]);
+    const served = applyRecord(graph, withGenerated, packages, options).targets.find((target) => target.name === 'App');
+    report(same(served.sources, [...app.sources, symbols]) && same(served.compilerArguments.slice(-4), [...app.sources, symbols]) && served.compilerArguments.includes('-working-directory'),
+        'a target with Xcode\'s arguments also gets, after its own sources, a recorded file that exists in the build folder\'s intermediates, by its real path',
+        served.sources.slice(app.sources.length).map((file) => path.relative(root, file)).join(', ') || 'none added');
+    report(![ownClass, goneSymbols, inAnotherFolder].some((file) => served.compilerArguments.includes(file) || served.compilerArguments.includes(printed(file))),
+        'not a Core Data class Xcode generated, nor a file that is gone, nor one in another build folder\'s intermediates');
+    // A generated file the graph's sources hold already is not named twice.
+    const holding = { ...app, sources: [...app.sources, strings], compilerArguments: [...app.compilerArguments, strings] };
+    const heldOnce = applyRecord([holding], recordWith([app.sources[0], symbols, strings]), packages, options).targets[0];
+    report(translationFingerprint(holding) === translationFingerprint(app) && same(heldOnce.sources, [...app.sources, strings, symbols])
+        && heldOnce.compilerArguments.filter((argument) => argument === strings).length === 1,
+        'nor one that is among the target\'s sources already');
+    const movedWithGenerated = applyRecord([{ ...app, compilerArguments: [...app.compilerArguments, '-DMORE'] }], withGenerated, packages, options).targets[0];
+    const others = applyRecord(graph, withGenerated, packages, options).targets;
+    report(same(movedWithGenerated.sources, app.sources) && !movedWithGenerated.compilerArguments.includes(symbols)
+        && same(others.find((target) => target.name === 'MacOnly').sources, macOnly.sources) && same(others.find((target) => target.name === 'AppTests').sources, tests.sources),
+        'a target whose translation changed since gets none, and neither does a target whose own entry names none');
+
     const local = packages.find((target) => target.name === 'LocalKit/LocalKit');
     report(packages.length === 1 && local !== undefined && same(local.sources, [path.join(workspace, 'LocalKit/Sources/LocalKit/LocalKit.swift')])
         && local.dependency === undefined && same(local.compilerArguments.slice(-3), ['-module-cache-path', '/own/cache', local.sources[0]]),
@@ -445,6 +482,16 @@ async function checkLive(environment) {
         return { name: target.name, ok: result.status === 0, error: (result.stderr.match(/error: .*/) || [''])[0].slice(0, 100) };
     });
     report(checks.every((check) => check.ok), 'swiftc -typecheck passes for every target with the applied arguments', checks.map((check) => `${check.name}${check.ok ? '' : `: ${check.error}`}`).join(', '));
+    // The fixture's models have class-codegen entities: Xcode's file lists name the classes it generated, in the build
+    // folder's intermediates, and VSXcode serves its own instead. The fixture has no catalog, so nothing else is there.
+    const intermediates = fs.realpathSync.native(path.join(fixture.derivedData, 'Build', 'Intermediates.noindex'));
+    const underIntermediates = (file) => {
+        try { return fs.realpathSync.native(file).startsWith(intermediates + path.sep); } catch { return false; }
+    };
+    const recordedThere = Object.values(record.folders).flatMap((folder) => Object.values(folder)).flatMap((entry) => entry.files).filter(underIntermediates);
+    const servedThere = applied.flatMap((target) => [...target.sources, ...target.compilerArguments]).filter((argument) => argument.endsWith('.swift') && underIntermediates(argument));
+    report(recordedThere.length > 0 && recordedThere.every((file) => file.includes('/DerivedSources/CoreDataGenerated/')) && servedThere.length === 0,
+        'the Core Data classes Xcode generated, which its file lists name, are not served beside VSXcode\'s own', `${recordedThere.length} recorded, ${servedThere.length} served`);
     const before = JSON.stringify(store.record(fixture.derivedData));
     const second = fixture.build();
     const changed = await store.file(second.reader.blocks, fingerprints, 'Graph');

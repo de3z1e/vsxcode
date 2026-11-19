@@ -388,9 +388,11 @@ export function packageTargets(record: ArgumentsRecord, options: ApplyOptions): 
 /**
  * The model's targets: each target of the build graph with Xcode's arguments where the record holds them for the
  * target's own products folder and architecture and the project file still says what it said when they were recorded
- * (the fingerprint), else with VSXcode's translation; then the package targets. A graph target that names a package
- * product depends on every package target, so a changed package file marks it out of date in SourceKit-LSP.
+ * (the fingerprint), else with VSXcode's translation; then the package targets. A target that gets Xcode's arguments
+ * also gets the sources Xcode generates for it, after its own. A graph target that names a package product depends
+ * on every package target, so a changed package file marks it out of date in SourceKit-LSP.
  * `fromXcode` counts the targets whose arguments are Xcode's: the graph's that got them, and the packages'.
+ * Looks at the disk for the generated sources alone, each time: one that is gone is left out by the next call.
  */
 export function applyRecord(
     targets: readonly BuildGraphTarget[],
@@ -400,6 +402,13 @@ export function applyRecord(
 ): { targets: ModelTarget[]; fromXcode: number } {
     const packageNames = packages.map((target) => target.name);
     let fromXcode = packages.length;
+    let intermediatesAt: string | null | undefined;
+    const intermediates = (): string | undefined => {
+        if (intermediatesAt === undefined) {
+            intermediatesAt = realPath(path.join(path.dirname(options.productsRoot), 'Intermediates.noindex')) ?? null;
+        }
+        return intermediatesAt ?? undefined;
+    };
     const applied = targets.map((target): ModelTarget => {
         const place = translatedPlace(target, options.productsRoot);
         const entry = place && record.folders[place.folder]?.[entryKey(options.projectName, target.name, place.architecture)];
@@ -410,9 +419,43 @@ export function applyRecord(
             return withPackages;
         }
         fromXcode += 1;
-        return { ...withPackages, compilerArguments: [...entry.arguments, '-module-cache-path', options.moduleCachePath, ...target.sources] };
+        const sources = [...target.sources, ...generatedSources(entry, target.sources, intermediates)];
+        return { ...withPackages, sources, compilerArguments: [...entry.arguments, '-module-cache-path', options.moduleCachePath, ...sources] };
     });
     return { targets: [...applied, ...packages], fromXcode };
+}
+
+function realPath(file: string): string | undefined {
+    try {
+        return fs.realpathSync.native(file);
+    } catch {
+        return undefined;
+    }
+}
+
+/** What a path under a build folder's intermediates holds, as xcodebuild and the disk both spell it. */
+const INTERMEDIATES = `${path.sep}Build${path.sep}Intermediates.noindex${path.sep}`;
+/** Where Xcode puts the classes it generates from a Core Data model. */
+const CORE_DATA_GENERATED = `${path.sep}DerivedSources${path.sep}CoreDataGenerated${path.sep}`;
+
+/**
+ * The Swift sources Xcode generates for a target (catalog symbols), which only its file list names, by real path.
+ * Not Core Data's classes: the target's sources hold VSXcode's own, so both sets would declare each class twice.
+ */
+function generatedSources(entry: RecordedTarget, held: readonly string[], intermediates: () => string | undefined): string[] {
+    const found: string[] = [];
+    for (const file of entry.files) {
+        if (!file.includes(INTERMEDIATES) || file.includes(CORE_DATA_GENERATED)) {
+            continue;
+        }
+        const base = intermediates();
+        const real = base === undefined ? undefined : realPath(file);
+        if (base !== undefined && real !== undefined && real.startsWith(base + path.sep) && !real.includes(CORE_DATA_GENERATED)
+            && !held.includes(real) && !found.includes(real)) {
+            found.push(real);
+        }
+    }
+    return found;
 }
 
 /** Drops the package entries none of whose files exist any more; returns whether any went. */
