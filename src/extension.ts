@@ -27,7 +27,7 @@ import { parseResourcesForTarget, scanForUnhandledFiles } from './parsers/resour
 import { generateSwiftSettings, effectiveSwiftMajor } from './generators/swiftSettings';
 import { generateLinkerSettings } from './generators/linkerSettings';
 import { buildPackageSwift, formatPackageDependencyEntry } from './generators/packageSwift';
-import { listAvailableSimulators, listPhysicalDevices, devicectlInstall, checkDeviceReady, getMyMacDestination, listSimulatorAppProcesses, waitForNewSimulatorAppProcess, createDeviceServicesQuestion } from './utils/simulator';
+import { listAvailableSimulators, listPhysicalDevices, devicectlInstall, checkDeviceReady, getMyMacDestination, listSimulatorAppProcesses, waitForNewSimulatorAppProcess } from './utils/simulator';
 import { findDeviceSymbols, deviceSupportFolderName, prepareDeviceSupport, PrepareAbortedError } from './utils/deviceSupport';
 import type { SimulatorAppQuery, SimulatorAppProcess, PhysicalDevice } from './utils/simulator';
 import { getDestinationType, builtAppPath, derivedDataBasePath, editorDerivedDataPath, indexPathForWorkspace } from './utils/destination';
@@ -157,10 +157,8 @@ let languageMode: LanguageMode = 'package';
 let languageSupport: Promise<LanguageSupport | undefined> | undefined;
 /** Begins the start when none was begun and a selection is stored; a no-op until activation, finding nothing selected, arms it. */
 let beginLanguageSupportLater: () => void = () => undefined;
-/** What the user has under way in the scheme's build folder; the in-memory language support listens to it. */
+/** The builds and test runs the user has under way; the in-memory language support listens to it. */
 const userActivity = new UserActivity();
-/** Whether a device's development services are usable, asked once per device at a time, for the background builds. */
-const deviceServicesUsable = createDeviceServicesQuestion();
 
 /** Loaded when the in-memory mode is asked for: a window in package mode loads neither the client nor the build server. */
 function languageClientModule(): typeof import('./providers/languageClient') {

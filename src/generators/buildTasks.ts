@@ -1,19 +1,17 @@
-import * as path from 'path';
-
 import type { BuildTaskConfig } from '../types/interfaces';
 import { devBundleIdOverrideArgs } from '../utils/bundleId';
-import { builtAppPath, derivedDataShellPathForScheme, editorBuildDestination, getDestinationType, productDirForDestination, xcodebuildDestinationFlags } from '../utils/destination';
+import { derivedDataShellPathForScheme, editorBuildDestination, getDestinationType, productDirForDestination, xcodebuildDestinationFlags } from '../utils/destination';
 import { currentXcodeToolchain, revealSimulatorCommand } from '../utils/xcodeToolchain';
 import type { XcodeToolchain } from '../utils/xcodeToolchain';
 
-function xcodebuildArgs(config: BuildTaskConfig, provisioning: boolean = true): string[] {
+function xcodebuildArgs(config: BuildTaskConfig): string[] {
     const derivedData = derivedDataShellPathForScheme(config.schemeName);
     return [
         'set -eo pipefail; xcodebuild',
         `-project "${config.projectFile}"`,
         `-scheme "${config.schemeName}"`,
         '-configuration Debug',
-        ...xcodebuildDestinationFlags(config, provisioning),
+        ...xcodebuildDestinationFlags(config),
         `-derivedDataPath "${derivedData}"`,
         ...devBundleIdOverrideArgs(config),
     ];
@@ -32,7 +30,16 @@ function appBundleShellPath(config: BuildTaskConfig): string {
 }
 
 export function buildCommandLine(config: BuildTaskConfig): string {
-    return buildLine(config, true);
+    const parts = [
+        ...xcodebuildArgs(config),
+        'build 2>&1',
+    ];
+    // IconServices keys its icon cache on the .app wrapper's mod date, which incremental
+    // xcodebuild never bumps — Dock/Finder otherwise serve a stale icon after asset edits.
+    if (getDestinationType(config) === 'mac') {
+        parts.push(`&& touch -c "${appBundleShellPath(config)}"`);
+    }
+    return parts.join(' ');
 }
 
 /** One argument of a zsh command line, whatever it holds: a workspace's name can carry spaces, quotes, `$` and glob characters. */
@@ -67,83 +74,11 @@ export function editorBuildCommandLine(config: BuildTaskConfig, derivedData: str
     ].join(' ');
 }
 
-function buildLine(config: BuildTaskConfig, provisioning: boolean): string {
-    const parts = [
-        ...xcodebuildArgs(config, provisioning),
-        'build 2>&1',
-    ];
-    // IconServices keys its icon cache on the .app wrapper's mod date, which incremental
-    // xcodebuild never bumps — Dock/Finder otherwise serve a stale icon after asset edits.
-    if (getDestinationType(config) === 'mac') {
-        parts.push(`&& touch -c "${appBundleShellPath(config)}"`);
-    }
-    return parts.join(' ');
-}
-
 export function buildForTestingCommandLine(config: BuildTaskConfig): string {
     return [
         ...xcodebuildArgs(config),
         `build-for-testing -only-testing:"${config.targetName}" 2>&1`,
     ].join(' ');
-}
-
-/**
- * The build VSXcode runs in the background so the editor finds other targets' modules: the Build button's own command
- * line, so the user's next Build finds the work done and redoes nothing. For My Mac and a physical device it goes
- * without -allowProvisioningUpdates, which a build nobody asked for must not pass: it signs with what is installed,
- * and measured, that leaves nothing for the user's Build with the flag. A test target has no background build
- * there: only the Build action is measured for those destinations.
- */
-export function backgroundBuildCommandLine(config: BuildTaskConfig, testTarget: boolean): { commandLine: string; action: 'build' | 'build-for-testing' } | undefined {
-    if (getDestinationType(config) !== 'simulator') {
-        return testTarget ? undefined : { commandLine: buildLine(config, false), action: 'build' };
-    }
-    return testTarget
-        ? { commandLine: buildForTestingCommandLine(config), action: 'build-for-testing' }
-        : { commandLine: buildCommandLine(config), action: 'build' };
-}
-
-/** Where the selection's built app carries its signature once a build has signed it; nothing for a simulator. */
-export function builtAppSignaturePath(config: BuildTaskConfig): string | undefined {
-    const destination = getDestinationType(config);
-    if (destination === 'mac') {
-        return path.join(builtAppPath(config), 'Contents', '_CodeSignature', 'CodeResources');
-    }
-    return destination === 'device' ? path.join(builtAppPath(config), '_CodeSignature', 'CodeResources') : undefined;
-}
-
-export interface BackgroundBuildAnswer {
-    allowed: boolean;
-    /** Why not, in words for the log; they never read "background build", which the log keeps for builds that ran. */
-    why?: string;
-}
-
-export interface BackgroundBuildQuestions {
-    exists(file: string): boolean;
-    /** Whether a device's development services are usable, asked by the id devicectl takes. */
-    servicesUsable(deviceId: string): Promise<boolean>;
-}
-
-/**
- * Whether a build may run in the background for the selection now. For My Mac and a device, only once one of the
- * user's own builds has signed the app in the build folder (provisioning is then in place, and the user has been
- * through signing), which is looked at first and asks no device; and for a device only while its development
- * services are usable, since naming a phone without them waits a minute and fails.
- */
-export async function backgroundBuildAllowed(config: BuildTaskConfig, questions: BackgroundBuildQuestions): Promise<BackgroundBuildAnswer> {
-    const signature = builtAppSignaturePath(config);
-    if (signature === undefined) {
-        return { allowed: true };
-    }
-    const device = getDestinationType(config) === 'device';
-    const where = device ? 'the selected device' : 'My Mac';
-    if (!questions.exists(signature)) {
-        return { allowed: false, why: `nothing is built in the background for ${where} yet: no build of yours has signed ${config.productName}.app in the build folder` };
-    }
-    if (device && !(await questions.servicesUsable(devicectlId(config)))) {
-        return { allowed: false, why: `nothing is built in the background for ${where} now: its development services are not available (it is away, or was not unlocked since it came into reach)` };
-    }
-    return { allowed: true };
 }
 
 // Resolve CFBundleIdentifier from the just-built Info.plist at runtime;

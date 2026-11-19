@@ -129,10 +129,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   `/Applications/Xcode.app` and `/Applications/Xcode_26.app` (override with a colon-separated
   `VSXCODE_XCODE_APPS`), selecting each through `DEVELOPER_DIR`: the detected version, the simulator UI it
   picks (Device Hub from Xcode 27, Simulator.app before) and the reveal snippet's shape; devicectl device-list
-  parsing over placeholder documents in both JSON shapes; whether a device can be built for, read from placeholder
-  documents of `devicectl device info ddiServices` (usable; a result without the metadata; an error), with one
-  question per device at a time and its answer used for 5 s, and asked for real about an id that names no device,
-  which reads as no; and the supported-language-mode probe under both
+  parsing over placeholder documents in both JSON shapes; and the supported-language-mode probe under both
   compiler wordings, live and recorded; and `xcodebuild -prepareDeviceSupport` live under each Xcode (the
   capability is reported, an unknown device is rejected once its search times out, an abort kills xcodebuild).
   Requires a full Xcode. **Re-run after every Xcode upgrade** together with `test:flag-parity`.
@@ -247,7 +244,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   Then the runner (a stopped build is gone when it resolves, also one that ignores SIGTERM; it runs the build in
   the environment it is given), the object that counts what the user has under way (`src/utils/userActivity.ts`),
   the task terminal (with nothing listening it spawns in the step `open` is called in; closed while it waits for a
-  build of the editor's to go, it never spawns; a process that can't be started ends its activity), and the
+  build of the editor's to go, it never spawns; a process that can't be started ends its activity; what its process
+  prints reaches the terminal with its line ends turned), and the
   editor's build command (`editorBuildCommandLine`: one shape for a simulator, a generic iOS device and the Mac,
   unsigned, into the workspace's own folder, with no provisioning flag, no SDK and no bundle id override, each
   argument reaching xcodebuild as it is whatever characters it holds; the stamp's and the record's paths). And where
@@ -255,9 +253,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   names its first error lines and a stopped one's the driver lines it had printed; the coordinator reads the output
   itself for whether a compiler ran and whether xcodebuild refused the scheme, also across the pieces the output
   arrives in; a reader that can't be made, or that fails when the build has ended, keeps no build from running or
-  ending. Some sections still check what the design before this one needed and nothing calls any more: its command
-  and conditions (`backgroundBuildCommandLine`, `backgroundBuildAllowed`) and the hand-over of what a task prints.
-  Needs no Xcode.
+  ending. Needs no Xcode.
 - `npm run test:xcode-arguments` — Check that VSXcode reads the Swift driver's command lines out of a build's
   output, keeps them, and serves them in place of the arguments it translates (`src/buildServer/xcodeArguments.ts`).
   Without Xcode, over two excerpts recorded from real builds (`scripts/fixtures/xcode-arguments/`, the recording's
@@ -693,8 +689,7 @@ src/
 │   │                              (swift-format config UI, rule toggles, Homebrew install)
 │   └── testController.ts        — vscode.TestController for XCTest discovery, execution,
 │                                  result parsing, and xccov code coverage integration; each run is counted
-│                                  as the user's activity from its build to its end, and passes on what its two
-│                                  processes print
+│                                  as the user's activity from its build to its end
 └── utils/
     ├── version.ts               — Swift/macOS version detection via xcrun, version comparison, cleanup(); the
     │                              first-launch check, one passed answer shared for a minute per selected Xcode
@@ -725,7 +720,7 @@ src/
     ├── bundleId.ts              — Bundle id resolution (Info.plist, the project file), Dev Bundle ID suffix, installed
     │                              simulator apps via simctl; the ids builds produce for a PRODUCT_BUNDLE_IDENTIFIER
     │                              holding build-setting references, from xcodebuild -showBuildSettings -json
-    ├── destination.ts           — Destination type, DerivedData paths, a scheme's products root, a workspace's index
+    ├── destination.ts           — Destination type, DerivedData paths, a workspace's index
     │                              folder (~/Library/Developer/VSCode/Index/<key>) and in it the editor's build
     │                              folder, its stamps and the record of what a Mac build registered; the
     │                              destination the editor's build names; xcodebuild destination flags (never -sdk)
@@ -760,9 +755,7 @@ src/
     │                              import)
     └── simulator.ts             — Simulators via xcrun simctl; physical devices via devicectl, read from the
                                    JSON v5 `properties` dictionary (Xcode 27) or the older top-level keys,
-                                   simulators excluded; whether a device's development services are usable, which
-                                   is what a build that names it needs (`devicectl device info ddiServices`, one
-                                   question per device at a time); simulator app process discovery
+                                   simulators excluded; simulator app process discovery
 ```
 
 ### Key Patterns

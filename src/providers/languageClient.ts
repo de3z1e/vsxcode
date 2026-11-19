@@ -527,12 +527,8 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     let serving = false;
     // Before SourceKit-LSP starts and can ask to prepare: from here a build of the user's finds a background build to stop.
     const stopListening = options.userActivity.listen({
-        // What the user's builds print is theirs: the editor's arguments come from the editor's own builds.
-        starting: () => {
-            const started = preparing.userStarting();
-            return { ready: started.ready, token: started.token };
-        },
-        ended: (kind, token, ranToItsEnd) => preparing.userEnded(kind, typeof token === 'number' ? token : undefined, ranToItsEnd)
+        starting: () => preparing.userStarting(),
+        ended: () => preparing.userEnded()
     });
     try {
         // Loaded here, so a window in package mode never loads the library.

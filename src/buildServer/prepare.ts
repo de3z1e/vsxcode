@@ -4,7 +4,6 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 import type { EditorBuildAction } from '../generators/buildTasks';
-import type { UserActivityKind } from '../utils/userActivity';
 
 export interface BackgroundBuildResult {
     /** The exit code; null when a signal ended the build or it could not be started. */
@@ -153,10 +152,10 @@ export interface Prepare {
      * another selection) is never taken for a build's doing.
      */
     changed(watched?: boolean): void;
-    /** A build or test run of the user's is about to start: a running build is stopped, and `ready` resolves once its process is gone. */
-    userStarting(): { ready: Promise<void>; token: number };
-    /** It ended; `token` is what `userStarting` gave, missing for one that began before this coordinator. */
-    userEnded(kind: UserActivityKind, token: number | undefined, ranToItsEnd: boolean): void;
+    /** A build or test run of the user's is about to start: a running build is stopped, and the promise resolves once its process is gone. */
+    userStarting(): Promise<void>;
+    /** It ended: a build that is owed may follow. */
+    userEnded(): void;
     /** Looks whether a build is owed now that nothing of the user's may be under way. */
     settle(): void;
     /** Stops a running build; resolves once its process is gone. Requests are answered at once from then on. */
@@ -572,15 +571,14 @@ export function createPrepare(options: PrepareOptions): Prepare {
             }
             changedOutside = true;
         },
-        userStarting(): { ready: Promise<void>; token: number } {
-            const token = changes;
+        userStarting(): Promise<void> {
             const current = running;
             if (!current) {
-                return { ready: Promise.resolve(), token };
+                return Promise.resolve();
             }
             current.stopReason = 'your build starts';
             current.controller.abort();
-            return { ready: current.done, token };
+            return current.done;
         },
         userEnded(): void {
             if (disposed) {

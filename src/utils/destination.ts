@@ -16,11 +16,6 @@ export function derivedDataPathForScheme(schemeName: string): string {
     return path.join(derivedDataBasePath(), schemeName);
 }
 
-/** Xcode's products root in a scheme's DerivedData tree: one folder per configuration and platform under it. */
-export function productsRootForScheme(schemeName: string): string {
-    return path.join(derivedDataPathForScheme(schemeName), 'Build', 'Products');
-}
-
 /** Where SourceKit-LSP keeps a workspace's index and module cache when VSXcode runs it: outside the workspace, keyed like the Core Data tree. */
 export function indexPathForWorkspace(workspacePath: string): string {
     return path.join(os.homedir(), ...INDEX_SEGMENTS, workspaceKey(workspacePath));
@@ -102,19 +97,17 @@ export function productDirForDestination(dest: DestinationType): string {
 
 /**
  * The destination tokens for an xcodebuild invocation. Never `-sdk`: it overrides SDKROOT on every target, package
- * macros included, and a macro built for the simulator can't run on the Mac. Without `provisioning` the flag that
- * lets xcodebuild talk to the developer site is left out, for a build the user did not start.
+ * macros included, and a macro built for the simulator can't run on the Mac.
  */
-export function xcodebuildDestinationFlags(config: BuildTaskConfig, provisioning: boolean = true): string[] {
+export function xcodebuildDestinationFlags(config: BuildTaskConfig): string[] {
     const dest = getDestinationType(config);
-    const provisioningFlag = provisioning ? ['-allowProvisioningUpdates'] : [];
     if (dest === 'mac') {
-        return [`-destination 'platform=macOS'`, ...provisioningFlag];
+        return [`-destination 'platform=macOS'`, '-allowProvisioningUpdates'];
     }
     const udid = config.simulatorUdid || config.simulatorDevice;
     const flags = [`-destination "id=${udid}"`];
     if (dest === 'device') {
-        flags.push(...provisioningFlag);
+        flags.push('-allowProvisioningUpdates');
     }
     return flags;
 }

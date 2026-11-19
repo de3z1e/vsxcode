@@ -260,64 +260,6 @@ export async function listPhysicalDevices(): Promise<PhysicalDevice[]> {
     }
 }
 
-/**
- * Whether a `devicectl device info ddiServices` document says the device's development services are usable: what a
- * build that names the device needs. A result without the metadata, an error and anything else read as no.
- */
-export function parseDDIServicesUsable(document: unknown): boolean {
-    return record(record(record(document).result).ddiMetadata).isUsable === true;
-}
-
-/** How long one answer about a device's services is used again before the device is asked anew. */
-const DEVICE_SERVICES_ANSWER_MS = 5000;
-
-/**
- * Asks a device whether its development services are usable, by the id devicectl takes (the CoreDevice identifier,
- * or the UDID). They stay usable when the device locks again; the listing's connection state says something else,
- * whether a tool is talking to the device. `--no-auto-mount-ddis` reads the state as it is: the default mounts or
- * updates the developer disk image first. Any failure reads as no. Ask only after the first-launch check, before
- * which devicectl hangs.
- */
-async function queryDeviceServices(deviceId: string): Promise<boolean> {
-    const tmpFile = path.join(os.tmpdir(), `sph-ddi-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
-    try {
-        await execFile(
-            'xcrun',
-            ['devicectl', 'device', 'info', 'ddiServices', '--device', deviceId, '--no-auto-mount-ddis', '--timeout', '15', '--json-output', tmpFile],
-            { encoding: 'utf8', timeout: 20000 }
-        );
-        return parseDDIServicesUsable(JSON.parse(await fsp.readFile(tmpFile, 'utf8')));
-    } catch {
-        return false;
-    } finally {
-        try { await fsp.unlink(tmpFile); } catch { /* ignore cleanup errors */ }
-    }
-}
-
-/**
- * The question above, asked once per device at a time: one under way is shared by every caller asking about that id,
- * and its answer serves that id for 5 s more, so a burst of requests asks the device once.
- */
-export function createDeviceServicesQuestion(
-    ask: (deviceId: string) => Promise<boolean> = queryDeviceServices,
-    now: () => number = Date.now
-): (deviceId: string) => Promise<boolean> {
-    const asked = new Map<string, { answer: Promise<boolean>; answeredAt?: number }>();
-    return (deviceId) => {
-        const known = asked.get(deviceId);
-        if (known && (known.answeredAt === undefined || now() - known.answeredAt < DEVICE_SERVICES_ANSWER_MS)) {
-            return known.answer;
-        }
-        const entry: { answer: Promise<boolean>; answeredAt?: number } = { answer: Promise.resolve(false) };
-        entry.answer = Promise.resolve().then(() => ask(deviceId)).then((usable) => usable === true, () => false).then((usable) => {
-            entry.answeredAt = now();
-            return usable;
-        });
-        asked.set(deviceId, entry);
-        return entry.answer;
-    };
-}
-
 export interface SimulatorAppProcess {
     pid: number;
     /** Raw ps STAT field, e.g. "Ts" (stopped) or "SXs" (traced). */

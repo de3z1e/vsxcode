@@ -3,7 +3,7 @@ import * as cp from 'child_process';
 import type { BuildTaskConfig } from '../types/interfaces';
 import { buildCommandLine, buildForTestingCommandLine, buildInstallCommandLine, runAndDebugCommandLine, debugConsoleCommandLine, testCommandLine } from '../generators/buildTasks';
 import { currentXcodeToolchain } from '../utils/xcodeToolchain';
-import type { UserActivity, UserActivityBracket, UserActivityKind } from '../utils/userActivity';
+import type { UserActivity, UserActivityBracket } from '../utils/userActivity';
 
 export const TASK_TYPE = 'xcode-build';
 const TASK_SOURCE = 'xcode';
@@ -35,8 +35,8 @@ function colorizeBuildOutput(text: string): string {
 
 interface TaskTerminalOptions {
     colorize?: boolean;
-    /** What the task is to the scheme's build folder, and where that is counted. */
-    activity?: { tracker: UserActivity; kind: UserActivityKind };
+    /** Where the task's process is counted as a build of the user's. */
+    activity?: UserActivity;
 }
 
 /** Exported for scripts/prepare-check.js. */
@@ -57,20 +57,19 @@ export class TaskTerminal implements vscode.Pseudoterminal {
     ) {}
 
     open(): void {
-        const activity = this.options?.activity;
-        const bracket = activity?.tracker.begin(activity.kind);
+        const bracket = this.options?.activity?.begin();
         if (bracket?.ready) {
             // In-memory mode: a background build goes out of the way first.
             void bracket.ready.then(() => this.start(bracket)).then(undefined, () => {
                 // No process was started: the activity ends, and the task as one whose process failed.
-                bracket.end(false);
+                bracket.end();
                 this.closeEmitter.fire(1);
             });
         } else {
             try {
                 this.start(bracket);
             } catch (error) {
-                bracket?.end(false);
+                bracket?.end();
                 throw error;
             }
         }
@@ -78,7 +77,7 @@ export class TaskTerminal implements vscode.Pseudoterminal {
 
     private start(bracket: UserActivityBracket | undefined): void {
         if (this.closed) {
-            bracket?.end(false);
+            bracket?.end();
             // As a killed process reports.
             this.closeEmitter.fire(0);
             return;
@@ -97,15 +96,11 @@ export class TaskTerminal implements vscode.Pseudoterminal {
             this.writeEmitter.fire(text);
         };
 
-        const read = (data: Buffer): void => {
-            bracket?.output?.(data);
-            handleData(data);
-        };
-        this.process.stdout?.on('data', read);
-        this.process.stderr?.on('data', read);
+        this.process.stdout?.on('data', handleData);
+        this.process.stderr?.on('data', handleData);
 
         this.process.on('close', (code, signal) => {
-            bracket?.end(signal === null);
+            bracket?.end();
             const exitCode = signal === 'SIGTERM' ? 0 : (code ?? 1);
             this.closeEmitter.fire(exitCode);
         });
@@ -137,11 +132,6 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
     private activeConsoleTerminal?: TaskTerminal;
 
     constructor(private workspaceState: vscode.Memento, private userActivity?: UserActivity) {}
-
-    /** How a task of the given kind is counted among what the user has under way. */
-    private activity(kind: UserActivityKind): { tracker: UserActivity; kind: UserActivityKind } | undefined {
-        return this.userActivity && { tracker: this.userActivity, kind };
-    }
 
     /** Kill the Run and Debug process (task completes, terminal stays open). */
     killConsoleProcess(): void {
@@ -199,7 +189,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
         const task = new vscode.Task(
             { type: TASK_TYPE, task: 'build', dontTriggerTestDiscovery: true },
             folder, 'Build', TASK_SOURCE,
-            new vscode.CustomExecution(async () => new TaskTerminal(buildCommandLine(config), cwd, { colorize: true, activity: this.activity('build') })),
+            new vscode.CustomExecution(async () => new TaskTerminal(buildCommandLine(config), cwd, { colorize: true, activity: this.userActivity })),
             BUILD_PROBLEM_MATCHER
         );
         task.group = vscode.TaskGroup.Build;
@@ -220,7 +210,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
         const task = new vscode.Task(
             { type: TASK_TYPE, task: 'build', dontTriggerTestDiscovery: true },
             folder, 'Build for Testing', TASK_SOURCE,
-            new vscode.CustomExecution(async () => new TaskTerminal(buildForTestingCommandLine(config), cwd, { colorize: true, activity: this.activity('build-for-testing') })),
+            new vscode.CustomExecution(async () => new TaskTerminal(buildForTestingCommandLine(config), cwd, { colorize: true, activity: this.userActivity })),
             BUILD_PROBLEM_MATCHER
         );
         task.group = vscode.TaskGroup.Build;
@@ -237,7 +227,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
         const task = new vscode.Task(
             { type: TASK_TYPE, task: 'build-install', dontTriggerTestDiscovery: true },
             folder, 'Build and Install', TASK_SOURCE,
-            new vscode.CustomExecution(async () => new TaskTerminal(buildInstallCommandLine(config, currentXcodeToolchain()), cwd, { colorize: true, activity: this.activity('other-build') })),
+            new vscode.CustomExecution(async () => new TaskTerminal(buildInstallCommandLine(config, currentXcodeToolchain()), cwd, { colorize: true, activity: this.userActivity })),
             BUILD_PROBLEM_MATCHER
         );
         task.presentationOptions = {
@@ -294,7 +284,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
         const task = new vscode.Task(
             { type: TASK_TYPE, task: 'test', dontTriggerTestDiscovery: true },
             folder, 'Test', TASK_SOURCE,
-            new vscode.CustomExecution(async () => new TaskTerminal(testCommandLine(config, currentXcodeToolchain()), cwd, { colorize: true, activity: this.activity('other-build') })),
+            new vscode.CustomExecution(async () => new TaskTerminal(testCommandLine(config, currentXcodeToolchain()), cwd, { colorize: true, activity: this.userActivity })),
             BUILD_PROBLEM_MATCHER
         );
         task.group = vscode.TaskGroup.Test;
