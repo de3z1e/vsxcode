@@ -179,12 +179,13 @@ export function formatTargets(targets: TargetOutput[]): string {
                 properties.push(formatTargetArray('resources', resourceItems, 3));
             }
 
-            if (target.swiftSettings && target.swiftSettings.length > 0) {
-                properties.push(formatTargetArray('swiftSettings', target.swiftSettings, 3));
-            }
-
+            // In the order of the target's declaration: Swift refuses `cSettings` after `swiftSettings`.
             if (target.cSettings && target.cSettings.length > 0) {
                 properties.push(formatTargetArray('cSettings', target.cSettings, 3));
+            }
+
+            if (target.swiftSettings && target.swiftSettings.length > 0) {
+                properties.push(formatTargetArray('swiftSettings', target.swiftSettings, 3));
             }
 
             if (target.linkerSettings && target.linkerSettings.length > 0) {

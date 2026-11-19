@@ -1,3 +1,4 @@
+import * as path from 'path';
 import type { BuildSettings, SwiftFlagModel, SwiftSettingsInput } from '../types/interfaces';
 import type { SwiftSettingFlagRow } from '../types/swiftSettingFlags';
 import {
@@ -7,6 +8,7 @@ import {
 } from '../types/swiftSettingFlags';
 import { mergeWithInherited } from '../parsers/buildSettings';
 import { parseListValue } from '../parsers/base';
+import { INHERITED, SettingScope } from '../parsers/settingScope';
 import { compareVersions } from '../utils/version';
 
 /** SWIFT_VERSION as Xcode resolves it: the target's, else the project's. */
@@ -189,6 +191,14 @@ export function swiftFlagModel({
     };
 }
 
+/** GCC_PREPROCESSOR_DEFINITIONS, the project's and the target's merged, without the two that Xcode's templates and CocoaPods add. */
+function preprocessorDefinitions(projectSettings: BuildSettings | null, targetSettings: BuildSettings | null): string[] {
+    return mergeWithInherited(projectSettings?.gccPreprocessorDefinitions, targetSettings?.gccPreprocessorDefinitions).filter(
+        (d) => d !== '$(inherited)' && d !== 'DEBUG=1' && !d.startsWith('COCOAPODS=') && d.length > 0
+    );
+}
+
+/** The Swift entries of settings that are already evaluated; generateTargetSettings is the manifest's way in. */
 export function generateSwiftSettings({
     projectSettings,
     targetSettings,
@@ -215,17 +225,9 @@ export function generateSwiftSettings({
         settings.push(`.define("DEBUG", .when(configuration: .debug))`);
     }
 
-    const projectGcc = projectSettings?.gccPreprocessorDefinitions;
-    const targetGcc = targetSettings?.gccPreprocessorDefinitions;
-    const mergedGcc = mergeWithInherited(projectGcc, targetGcc);
-    const filteredGcc = mergedGcc.filter(
-        (d) => d !== '$(inherited)' && d !== 'DEBUG=1' && !d.startsWith('COCOAPODS=') && d.length > 0
-    );
-    for (const def of filteredGcc) {
-        const parts = def.split('=');
-        if (parts.length === 2) {
-            settings.push(`.define("${parts[0]}", to: "${parts[1]}")`);
-        } else {
+    for (const def of preprocessorDefinitions(projectSettings, targetSettings)) {
+        // One with a value is a C setting (generateTargetSettings): Swift settings have no such form, and SwiftPM refuses a manifest that uses it.
+        if (!def.includes('=')) {
             settings.push(`.define("${def}")`);
         }
     }
@@ -255,4 +257,104 @@ export function generateSwiftSettings({
     }
 
     return settings;
+}
+
+export interface TargetSettingsInput extends SwiftSettingsInput {
+    /** What Xcode itself sets for the evaluation: the target's name, the project's folder, the destination's SDK folder (undefined when no Xcode is selected). */
+    targetName: string;
+    projectDir: string;
+    sdkPath: string | undefined;
+    /** The target's folder, from which SwiftPM reads a header search path. */
+    targetDir: string;
+}
+
+export interface TargetSettings {
+    swiftSettings: string[];
+    cSettings: string[];
+}
+
+function isWithin(root: string, folder: string): boolean {
+    const relative = path.relative(root, folder);
+    return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+/**
+ * The target's own header search paths as SwiftPM takes them: unquoted, evaluated, relative to the target's folder.
+ * SwiftPM refuses a manifest for a `$(…)` left as text, and a build for a path outside the package, so a path that
+ * names a setting defined nowhere, or that lands outside the project's folder, is left out.
+ */
+function headerSearchPathSettings(
+    scope: SettingScope,
+    targetSettings: BuildSettings | null,
+    projectDir: string,
+    targetDir: string,
+    logger: ((message: string) => void) | undefined
+): string[] {
+    const paths: string[] = [];
+    for (const entry of targetSettings?.headerSearchPaths ?? []) {
+        const expanded = scope.listItem(entry.replace(/^"(.*)"$/, '$1'), ['HEADER_SEARCH_PATHS']);
+        if (!expanded.complete) {
+            logger?.(`[cSettings] header search path "${entry}" names a setting the project file doesn't define; left out`);
+            continue;
+        }
+        for (const item of expanded.items) {
+            const text = item.replace(/^"(.*)"$/, '$1');
+            if (text.length === 0 || text === INHERITED) {
+                continue;
+            }
+            // SwiftPM reads a relative path from the target's folder; an absolute one is Xcode's, and is rewritten from there.
+            const folder = path.resolve(targetDir, text);
+            if (!isWithin(projectDir, folder)) {
+                logger?.(`[cSettings] header search path "${entry}" lies outside the project's folder, which SwiftPM refuses; left out`);
+                continue;
+            }
+            paths.push(path.isAbsolute(text) ? path.relative(targetDir, folder) || '.' : text);
+        }
+    }
+    return paths.map((folder) => `.headerSearchPath("${escapeSwiftString(folder)}")`);
+}
+
+/**
+ * A target's Swift and C settings for the manifest, from its build settings as Xcode evaluates them: SwiftPM refuses
+ * a whole manifest for one entry it does not take, a `$(…)` reference left as text among them. A definition with a
+ * value is a C setting, which a Swift target's compiler gets as `-Xcc -D`; one whose value holds a quote or a
+ * backslash is left out, since SwiftPM does not pass a backslash on whole.
+ */
+export function generateTargetSettings(input: TargetSettingsInput): TargetSettings {
+    const { projectSettings, targetSettings, targetName, projectDir, sdkPath, targetDir, logger } = input;
+    const known = new Map([['TARGET_NAME', targetName], ['SRCROOT', projectDir], ['PROJECT_DIR', projectDir]]);
+    if (sdkPath) {
+        known.set('SDKROOT', sdkPath);
+    }
+    const scope = new SettingScope(targetSettings, projectSettings, known);
+    const evaluatedProject = scope.evaluated(projectSettings);
+    const evaluatedTarget = scope.evaluated(targetSettings);
+
+    const swiftSettings = generateSwiftSettings({ ...input, projectSettings: evaluatedProject, targetSettings: evaluatedTarget });
+
+    const cSettings: string[] = [];
+    for (const definition of preprocessorDefinitions(evaluatedProject, evaluatedTarget)) {
+        const equals = definition.indexOf('=');
+        if (equals <= 0) {
+            continue;
+        }
+        const name = definition.slice(0, equals);
+        const value = definition.slice(equals + 1);
+        if (/["\\]/.test(value)) {
+            logger?.(`[cSettings] the definition of ${name} is left out: its value holds a quote or a backslash, which SwiftPM does not pass on whole`);
+            continue;
+        }
+        cSettings.push(`.define("${escapeSwiftString(name)}", to: "${escapeSwiftString(value)}")`);
+    }
+    cSettings.push(...headerSearchPathSettings(scope, targetSettings, projectDir, targetDir, logger));
+
+    // The evaluation replaces only the inner reference of a nested one, `$($(NAME))`, and leaves a `$(…)` as text.
+    const accepted = (entries: string[], kind: string): string[] => entries.filter((entry) => {
+        if (!entry.includes('$(')) {
+            return true;
+        }
+        logger?.(`[${kind}] ${entry} is left out: it still holds a build-setting reference, which SwiftPM refuses`);
+        return false;
+    });
+    return { swiftSettings: accepted(swiftSettings, 'swiftSettings'), cSettings: accepted(cSettings, 'cSettings') };
 }

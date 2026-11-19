@@ -24,7 +24,7 @@ import { createSwiftPMProjects } from './utils/swiftPMProject';
 import type { SwiftPMProjectChoice, SwiftPMProjectDecision, SwiftPMProjectPrompt } from './utils/swiftPMProject';
 import { parseLinkedFrameworksForTarget } from './parsers/frameworks';
 import { parseResourcesForTarget, scanForUnhandledFiles } from './parsers/resources';
-import { generateSwiftSettings, effectiveSwiftMajor } from './generators/swiftSettings';
+import { generateTargetSettings, effectiveSwiftMajor } from './generators/swiftSettings';
 import { generateLinkerSettings } from './generators/linkerSettings';
 import { buildPackageSwift, formatPackageDependencyEntry } from './generators/packageSwift';
 import { listAvailableSimulators, listPhysicalDevices, devicectlInstall, checkDeviceReady, getMyMacDestination, listSimulatorAppProcesses, waitForNewSimulatorAppProcess } from './utils/simulator';
@@ -118,16 +118,6 @@ function formatProductType(productType: string): string {
     if (productType.includes('.app-extension')) { return 'App Extension'; }
     if (productType.includes('.widget-extension')) { return 'Widget Extension'; }
     return '';
-}
-
-function generateCSettings(headerSearchPaths: string[] | undefined): string[] {
-    if (!headerSearchPaths || headerSearchPaths.length === 0) {
-        return [];
-    }
-    const filtered = headerSearchPaths.filter(
-        (p) => p !== '$(inherited)' && p.length > 0
-    );
-    return filtered.map((p) => `.headerSearchPath("${p}")`);
 }
 
 function currentDestinationType(workspaceState: vscode.Memento): DestinationType {
@@ -525,15 +515,18 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
         .filter((entry): entry is string => Boolean(entry));
     const uniquePackageDependencies = Array.from(new Set(packageDependenciesList));
 
-    // Resolve developer dir for XCTest framework and Swift overlay paths in test targets
+    // Developer dir for test targets' XCTest paths, and for `$(SDKROOT)`: the generated-for destination's SDK folder.
     let xcTestFrameworkPath: string | undefined;
     let xcTestSwiftOverlayPath: string | undefined;
+    let sdkPath: string | undefined;
     try {
         const cp = await import('child_process');
         const developerDir = cp.execSync('xcode-select -p', { encoding: 'utf8' }).trim();
         const platformDir = `${developerDir}/Platforms/iPhoneSimulator.platform/Developer`;
         xcTestFrameworkPath = `${platformDir}/Library/Frameworks`;
         xcTestSwiftOverlayPath = `${platformDir}/usr/lib`;
+        const sdkName = destinationType === 'mac' ? 'MacOSX' : destinationType === 'device' ? 'iPhoneOS' : 'iPhoneSimulator';
+        sdkPath = `${developerDir}/Platforms/${sdkName}.platform/Developer/SDKs/${sdkName}.sdk`;
     } catch { /* xcode-select not available */ }
 
     // Emit test targets as .target() with XCTest unsafeFlags instead of .testTarget().
@@ -555,17 +548,21 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
             ? getBuildSettingsForTarget(pbxContents, nativeTarget.buildConfigurationListId, configurationName)
             : null;
 
-        const swiftSettings = generateSwiftSettings({
+        const targetAbsolutePath = path.join(rootPath, targetDef.path);
+        const { swiftSettings, cSettings } = generateTargetSettings({
             projectSettings: projectBuildSettings,
             targetSettings,
             configurationName,
             fallbackSwiftVersion: swiftVersion,
             toolsVersion: swiftVersion,
             logger,
-            reportedSettings: reportedSwiftSettings
+            reportedSettings: reportedSwiftSettings,
+            targetName: nativeTarget.name,
+            projectDir: rootPath,
+            sdkPath,
+            targetDir: targetAbsolutePath
         });
         const linkedFrameworks = parseLinkedFrameworksForTarget(pbxContents, buildPhases.frameworksBuildPhaseId);
-        const targetAbsolutePath = path.join(rootPath, targetDef.path);
         const resources = parseResourcesForTarget(pbxContents, buildPhases.resourcesBuildPhaseId, targetAbsolutePath);
         const excluded = parseExcludedFiles(pbxContents, nativeTarget.name);
 
@@ -575,9 +572,6 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
         );
         const allResources = [...resources, ...additionalResources];
         const allExcludes = [...excluded, ...additionalExcludes];
-
-        const headerPaths = targetSettings?.headerSearchPaths;
-        const cSettings = generateCSettings(headerPaths);
 
         // momc needs a concrete language version; NaN means the project named none.
         const majorVersion = effectiveSwiftMajor(targetSettings, projectBuildSettings, swiftVersion);

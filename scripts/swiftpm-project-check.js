@@ -30,6 +30,11 @@
  * it writes the settings after the question and before the manifest. A SwiftPM-generated project used fully is not
  * kept: its own dialog named the manifest and backed it up.
  *
+ * The generated manifest holds only settings SwiftPM accepts: for a project with a definition that has a value,
+ * references among its conditions and flags (a nested one among them) and header search paths in quotes, under
+ * `$(SRCROOT)`, under the SDK and under a setting defined nowhere, `swift package dump-package` must accept what
+ * package mode generates.
+ *
  * Package mode also undoes what the in-memory mode may have written for it: where workspace state says VSXcode turned
  * the Swift extension's language server off (`swift.sourcekit-lsp.disable` in the workspace settings) and the entry
  * is still on, the pass writes the destination's arguments, then removes the entry, and restarts nothing; an entry
@@ -969,6 +974,58 @@ const SCENARIOS = [
                 fs.rmSync(workspace.statePath, { force: true });
             }
             return { workspace: made[0], problems: expect.problems, logs: [...results, reopen, alone, appeared, ...viaButton, accepted, changed, model, pickedAfter, macAfter, fully, macPick, projectEdit] };
+        }
+    },
+    {
+        name: 'package mode: the generated manifest holds only settings SwiftPM accepts',
+        run() {
+            const expect = expectations('accepted settings');
+            const workspace = makeWorkspace('ordinary-fresh');
+            // The target's Debug settings gain what SwiftPM refuses a manifest for when it is written as the project
+            // spells it: a definition with a value, references, and header search paths of every kind.
+            const debugSettings = '\t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = com.example.SyncApp;\n\t\t\t\tPRODUCT_NAME = "$(TARGET_NAME)";\n\t\t\t\tSWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;\n\t\t\t};\n\t\t\tname = Debug;';
+            const more = [
+                'GCC_PREPROCESSOR_DEFINITIONS = ("FEATURE_LEVEL=3", "$(inherited)");',
+                'HEADER_SEARCH_PATHS = ("\\"$(SRCROOT)/Vendor/include\\"", "$(MISSING_ROOT)/include", "$(SDKROOT)/usr/include/libxml2");',
+                'MY_CONDS = "ONE TWO";',
+                'MY_NAME = MY_CONDS;',
+                'OTHER_SWIFT_FLAGS = "$(inherited) -DFLAG_$(TARGET_NAME)";',
+                // The last condition is a nested reference, of which the evaluation leaves the outer one as text.
+                'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(MY_CONDS) $($(MY_NAME))";'
+            ];
+            fs.writeFileSync(path.join(workspace.root, 'SyncApp.xcodeproj', 'project.pbxproj'),
+                replaceOnce(SYNC_APP_PBXPROJ, debugSettings, `${more.map((line) => `\t\t\t\t${line}\n`).join('')}${debugSettings}`));
+            const [open] = runPackage(workspace, [{ kind: 'activate' }]);
+            checkNoCrash(open, expect);
+            let manifest = '';
+            try { manifest = fs.readFileSync(path.join(workspace.root, 'Package.swift'), 'utf8'); } catch { /* reported below */ }
+            expect.that(open.changed.includes('Package.swift') && manifest.length > 0, 'Package.swift was not generated');
+            for (const [entry, what] of [
+                ['.define("FEATURE_LEVEL", to: "3")', 'the definition with a value'],
+                ['.headerSearchPath("../Vendor/include")', "the header search path under the project's folder, from the target's folder"],
+                ['.define("ONE")', 'the first condition another setting names'],
+                ['.define("TWO")', 'the second condition another setting names'],
+                ['.unsafeFlags(["-DFLAG_SyncApp"])', "the flag with the target's name"]
+            ]) {
+                expect.that(manifest.includes(entry), `the manifest lacks ${what}: ${entry}`);
+            }
+            expect.that(!manifest.includes('$('), `a reference reached the manifest: ${manifest.split('\n').filter((line) => line.includes('$(')).map((line) => line.trim()).join(' | ')}`);
+            expect.that(!manifest.includes('libxml2') && !manifest.includes('MISSING_ROOT'), 'a header search path that SwiftPM refuses was written');
+            const cAt = manifest.indexOf('cSettings: [');
+            const swiftAt = manifest.indexOf('swiftSettings: [');
+            expect.that(cAt >= 0 && swiftAt > cAt && manifest.indexOf('.define("FEATURE_LEVEL", to: "3")') < swiftAt, 'the definition is not among C settings written before the Swift settings');
+            expect.that(logLines(open, 'header search path "$(MISSING_ROOT)/include" names a setting the project file doesn\'t define').length === 1,
+                'the log does not name the path under a setting defined nowhere');
+            expect.that(logLines(open, 'header search path "$(SDKROOT)/usr/include/libxml2" lies outside the project\'s folder').length === 1,
+                'the log does not name the path under the SDK');
+            expect.that(logLines(open, '.define("$(MY_CONDS)") is left out: it still holds a build-setting reference').length === 1,
+                'the log does not name the entry a nested reference left');
+            // SwiftPM's own verdict on the manifest, asked in the temp workspace.
+            const dump = spawnSync('swift', ['package', 'dump-package'], { cwd: workspace.root, encoding: 'utf8', timeout: 300000, maxBuffer: 64 * 1024 * 1024 });
+            const reason = `${dump.stdout || ''}\n${dump.stderr || ''}`.split('\n').filter((line) => /invalid component|error: /.test(line)).slice(0, 2)
+                .map((line) => line.split(workspace.root).join('<workspace>').trim().slice(0, 160));
+            expect.that(dump.status === 0, `SwiftPM refuses the manifest: ${JSON.stringify(reason)}`);
+            return { workspace, problems: expect.problems, logs: [open] };
         }
     },
 

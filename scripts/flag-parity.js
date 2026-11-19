@@ -8,7 +8,7 @@
  * instead of surfacing months later as a phantom in-editor diagnostic.
  *
  * KNOWN BLIND SPOT: src/extension.ts imports `vscode` and cannot be loaded here, so its
- * generateSwiftSettings/effectiveSwiftMajor call composition is reproduced below by hand;
+ * generateTargetSettings/effectiveSwiftMajor call composition is reproduced below by hand;
  * a wiring regression there stays invisible to this check.
  *
  * Usage: npm run test:flag-parity
@@ -24,7 +24,7 @@ const REPO = path.resolve(__dirname, '..');
 const OUT = path.join(REPO, 'out');
 const FIXTURE_TEXT = path.join(__dirname, 'fixtures', 'flag-parity-pbxproj.txt');
 
-const { generateSwiftSettings } = require(path.join(OUT, 'generators/swiftSettings.js'));
+const { generateTargetSettings } = require(path.join(OUT, 'generators/swiftSettings.js'));
 const { buildPackageSwift } = require(path.join(OUT, 'generators/packageSwift.js'));
 const { getProjectBuildSettings, getBuildSettingsForTarget } = require(path.join(OUT, 'parsers/buildSettings.js'));
 const { parseNativeTargets } = require(path.join(OUT, 'parsers/targets.js'));
@@ -111,13 +111,15 @@ function swiftpmFlags(pbxContents, targetName, toolsVersion, tmp) {
     const projectSettings = getProjectBuildSettings(pbxContents, 'Debug');
     const nativeTarget = parseNativeTargets(pbxContents).find((entry) => entry.name === targetName);
     const targetSettings = getBuildSettingsForTarget(pbxContents, nativeTarget.buildConfigurationListId, 'Debug');
-    const swiftSettings = generateSwiftSettings({
-        projectSettings, targetSettings, configurationName: 'Debug',
-        fallbackSwiftVersion: toolsVersion, toolsVersion
-    });
-
     const pkgDir = path.join(tmp, `pkg-${targetName}`);
     const sourceDir = path.join(pkgDir, 'Sources', targetName);
+    // The fixture's settings hold no reference to the SDK, so the name stays unset.
+    const { swiftSettings } = generateTargetSettings({
+        projectSettings, targetSettings, configurationName: 'Debug',
+        fallbackSwiftVersion: toolsVersion, toolsVersion,
+        targetName, projectDir: pkgDir, sdkPath: undefined, targetDir: sourceDir
+    });
+
     fs.mkdirSync(sourceDir, { recursive: true });
     fs.writeFileSync(path.join(sourceDir, 'Covered.swift'), 'public struct Covered: Sendable { public init() {} }\n');
     fs.writeFileSync(path.join(pkgDir, 'Package.swift'), buildPackageSwift({

@@ -25,7 +25,8 @@
  *    folder per type, `xcodebuild -dumpPIF` must give the app target the sources the graph gives it.
  *  - Module names. Xcode's `c99extidentifier`, asked for a list of product names and for the edges of every range
  *    of the character table (src/utils/c99Identifier.ts), must equal the module's.
- *  - Package.swift unchanged. `generateSwiftSettings`' entries and log lines for every fixture target must equal
+ *  - Package.swift's settings. `generateTargetSettings`' Swift and C entries and log lines for every fixture target,
+ *    and for a derived project that holds definitions with values, must equal
  *    scripts/fixtures/build-graph/swift-settings.json.
  *
  * Usage: npm run test:build-graph          needs a full Xcode 27.2 or later and a simulator on iOS 27 or later
@@ -121,11 +122,23 @@ function layOut(root, folderName, fixture) {
     return work;
 }
 
-// ── Package.swift unchanged ──────────────────────────────────────────────────────────
+// ── Package.swift's settings ─────────────────────────────────────────────────────────
 
-/** `generateSwiftSettings`' entries and log lines for every target of every fixture, by case. */
+/** The SwiftUI fixture's project with more definitions in its Debug list: no fixture holds one with a value besides `DEBUG=1`, nor a nested reference. */
+function withDefinitions(text) {
+    const first = '\t\t\t\t\t"DEBUG=1",\n';
+    if (text.split(first).length !== 2) { throw new Error('the SwiftUI fixture does not hold its list of definitions once'); }
+    // The last one holds a nested reference, of which the evaluation leaves `$()`.
+    const more = ['"LEVEL=3"', '"PAIR=A=B"', '"QUOTED=\\"x\\""', '"ESCAPED=\\\\\\"y\\\\\\""', 'PLAIN_FLAG', '"NESTED=$($(LEVEL_NAME))"'];
+    return text.replace(first, () => first + more.map((item) => `\t\t\t\t\t${item},\n`).join(''));
+}
+
+/**
+ * `generateTargetSettings`' Swift and C entries and log lines for every target of every fixture, by case, with fixed
+ * folders so that the record is the same on every Mac. A case holds `cSettings` only when there are some.
+ */
 function swiftSettingsCases() {
-    const { generateSwiftSettings } = compiled('generators/swiftSettings.js');
+    const { generateTargetSettings } = compiled('generators/swiftSettings.js');
     const { parseNativeTargets } = compiled('parsers/targets.js');
     const { getProjectBuildSettings, getBuildSettingsForTarget } = compiled('parsers/buildSettings.js');
 
@@ -137,6 +150,7 @@ function swiftSettingsCases() {
     for (const name of fs.readdirSync(path.join(FIXTURES, 'pbxproj')).filter((entry) => entry.endsWith('.txt')).sort()) {
         texts.push([`pbxproj/${name}`, fs.readFileSync(path.join(FIXTURES, 'pbxproj', name), 'utf8')]);
     }
+    texts.push(['derived: definitions', withDefinitions(fs.readFileSync(path.join(FIXTURES, 'pbxproj', 'xcode27-swiftui.txt'), 'utf8'))]);
 
     const cases = {};
     for (const [label, text] of texts) {
@@ -144,15 +158,17 @@ function swiftSettingsCases() {
             for (const configurationName of ['Debug', 'Release']) {
                 for (const toolsVersion of ['5.9', '6.2', '6.4']) {
                     const log = [];
-                    const settings = generateSwiftSettings({
+                    const { swiftSettings: settings, cSettings } = generateTargetSettings({
                         projectSettings: getProjectBuildSettings(text, configurationName),
                         targetSettings: target.buildConfigurationListId
                             ? getBuildSettingsForTarget(text, target.buildConfigurationListId, configurationName)
                             : null,
                         configurationName, fallbackSwiftVersion: toolsVersion, toolsVersion,
-                        logger: (message) => log.push(message)
+                        logger: (message) => log.push(message),
+                        targetName: target.name, projectDir: '/project', sdkPath: '/sdk', targetDir: `/project/${target.name}`
                     });
-                    cases[`${label} / ${target.name} / ${configurationName} / tools ${toolsVersion}`] = { settings, log };
+                    cases[`${label} / ${target.name} / ${configurationName} / tools ${toolsVersion}`] =
+                        { settings, ...(cSettings.length > 0 ? { cSettings } : {}), log };
                 }
             }
         }
@@ -161,12 +177,12 @@ function swiftSettingsCases() {
 }
 
 function checkSwiftSettings() {
-    console.log('Package.swift unchanged');
+    console.log("Package.swift's settings");
     const cases = swiftSettingsCases();
     const recorded = JSON.parse(fs.readFileSync(GOLDEN, 'utf8'));
     const names = new Set([...Object.keys(cases), ...Object.keys(recorded)]);
     const differing = [...names].filter((name) => JSON.stringify(cases[name]) !== JSON.stringify(recorded[name])).sort();
-    report(differing.length === 0, `generateSwiftSettings gives the recorded entries and log lines for ${names.size} cases`,
+    report(differing.length === 0, `generateTargetSettings gives the recorded Swift and C entries and log lines for ${names.size} cases`,
         differing.length > 0 ? `${differing.length} differ, first: ${differing[0]}` : undefined);
     if (differing.length > 0) {
         console.log(`        recorded: ${JSON.stringify(recorded[differing[0]])}`);
