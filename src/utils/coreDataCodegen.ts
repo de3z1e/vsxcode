@@ -46,14 +46,18 @@ export function derivedSourcesHomeRelativePath(workspacePath: string): string {
     return [...DERIVED_SOURCES_SEGMENTS, workspaceKey(workspacePath)].join('/');
 }
 
-/** Records the owning workspace: the key's hash is one-way, so an orphaned tree is otherwise untraceable. */
+/** Records the owning workspace (the key's hash is one-way) and the writing process; with the file's time, they say whether the tree is still in use. */
 export async function writeWorkspaceMarker(treePath: string, workspacePath: string): Promise<void> {
-    await fsp.mkdir(treePath, { recursive: true });
-    await fsp.writeFile(
-        path.join(treePath, WORKSPACE_MARKER_FILE),
-        JSON.stringify({ workspacePath }, null, 2) + '\n',
-        'utf8'
-    );
+    const write = async (): Promise<void> => {
+        await fsp.mkdir(treePath, { recursive: true });
+        await fsp.writeFile(
+            path.join(treePath, WORKSPACE_MARKER_FILE),
+            JSON.stringify({ workspacePath, pid: process.pid }, null, 2) + '\n',
+            'utf8'
+        );
+    };
+    // Once more where another window took an unused tree away between the two steps.
+    await write().catch(write);
 }
 
 // ── momc invocation ──────────────────────────────────────

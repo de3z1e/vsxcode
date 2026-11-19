@@ -9,8 +9,9 @@
  * watchers and their disposal, log lines and every file in the workspace, and prints one result per step. It always
  * replaces vscode-languageclient with ./language-client-stand-in.js, so no run starts a real SourceKit-LSP;
  * `languageClient` gives the stand-in its options. A step can
- * also start or end a debug session (`debug`), write or remove a file anywhere (`file`; with `exists` it records
- * whether each named path is there, with `untilNewer` it waits until one of the named files is newer than another),
+ * also start or end a debug session (`debug`), write or remove a file anywhere (`file`; with `daysAgo` what it writes
+ * is dated back, with `exists` it records whether each named path is there, with `untilNewer` it waits until one of
+ * the named files is newer than another),
  * count the processes whose command line holds a text (`processes`), make the stand-in ask the build server to
  * prepare as SourceKit-LSP does before it type-checks a file (`prepare`), let a time pass (`wait`) and run the
  * extension's `deactivate`; `untilLog` on a step waits for a log line before the step is taken for done;
@@ -597,6 +598,10 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                     if (step.write) {
                         fs.mkdirSync(path.dirname(joined(step.write)), { recursive: true });
                         fs.writeFileSync(joined(step.write), step.contents || '');
+                        if (step.daysAgo) {
+                            const then = new Date(Date.now() - step.daysAgo * 24 * 60 * 60 * 1000);
+                            fs.utimesSync(joined(step.write), then, then);
+                        }
                     }
                     if (step.remove) { fs.rmSync(joined(step.remove), { force: true }); }
                     if (step.exists) {

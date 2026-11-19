@@ -454,6 +454,11 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     const first = await computeModel(false);
     const servedFromXcode = fromXcode;
     await writeWorkspaceMarker(indexRoot, root);
+    // The Core Data tree is in use from here on too, also when no model changed and momc, which writes its marker, never runs.
+    const classesTree = derivedSourcesPathForWorkspace(root);
+    if (fs.existsSync(classesTree)) {
+        await writeWorkspaceMarker(classesTree, root).catch(() => undefined);
+    }
     let model = first.model;
     let stopped = false;
 

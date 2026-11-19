@@ -24,6 +24,13 @@
  * One case runs in package mode, with VSXcode's Package.swift in the folder: a model with generated classes must still
  * reach Package.swift as before.
  *
+ * The editor's folders of workspaces no longer opened, under a temp home, so that none of the user's is touched: of
+ * trees planted under ~/Library/Developer/VSCode/Index and DerivedSources, those whose marker is older than 30 days
+ * and whose writer is gone are removed once per window and every other one stays; a window in package mode removes
+ * nothing; and a window writes its Core Data tree's marker when it starts, also when its classes still stand. The
+ * check's other cases run under the real home, where the same pass runs: the check says at its end how many folders
+ * it removed there.
+ *
  * The editor's builds, and what VSXcode keeps of the compiler arguments Xcode prints, are checked on a temp copy of
  * the check's own project (scripts/fixtures/background-build/), whose build waits in a script phase while a marker
  * file exists (at the start of its second target for one marker, at the end of its main target for another). The
@@ -56,7 +63,23 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { runSteps } = require('./lib/extension-harness.js');
+const harness = require('./lib/extension-harness.js');
+
+// Every in-memory window removes the editor's folders of workspaces not opened for 30 days: under the real home those
+// are the user's own, which any window would remove just the same. How many went is said at the end, not which.
+let removedUnderTheRealHome = 0;
+const runSteps = (workspace, steps, options = {}) => {
+    const results = harness.runSteps(workspace, steps, options);
+    if (!(options.environment && options.environment.HOME)) {
+        for (const result of results) {
+            for (const line of result.log || []) {
+                const removed = /\[workspace-trees\] removed the editor's folders of (\d+) workspace/.exec(line);
+                if (removed) { removedUnderTheRealHome += Number(removed[1]); }
+            }
+        }
+    }
+    return results;
+};
 
 const REPO = path.resolve(__dirname, '..');
 const OUT = path.join(REPO, 'out');
@@ -1049,6 +1072,113 @@ function packageMode() {
         'and nothing of the in-memory mode runs: the log names the mode and its reason, and no more', named.map((line) => line.replace(/^\[[^\]]*\] /, '')).join(' | '));
 }
 
+// ── The editor's folders of workspaces no longer opened ──────────────────────────────
+
+const homes = [];
+function unusedTrees() {
+    console.log("the editor's folders of workspaces no longer opened");
+    // A home of its own for these windows: the folders looked at are then the check's, not the user's.
+    const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-language-support-home-')));
+    homes.push(home);
+    const DAY = 24 * 60 * 60 * 1000;
+    const index = path.join(home, 'Library', 'Developer', 'VSCode', 'Index');
+    const classes = path.join(home, 'Library', 'Developer', 'VSCode', 'DerivedSources');
+    const underHome = { languageClient: {}, environment: { HOME: home } };
+    // A process that has ended.
+    const ended = spawnSync(process.execPath, ['-e', '']).pid;
+    const dated = (file, days) => { const then = new Date(Date.now() - days * DAY); fs.utimesSync(file, then, then); };
+    /** A tree for a workspace of that name, which exists nowhere and is never looked at, its marker `days` old. */
+    const plant = (under, workspaceName, { days = 31, pid, marker = 'valid', as } = {}) => {
+        const workspacePath = path.join(home, 'nowhere', workspaceName);
+        const tree = path.join(under, as || workspaceKey(workspacePath));
+        fs.mkdirSync(path.join(tree, 'inside'), { recursive: true });
+        fs.writeFileSync(path.join(tree, 'inside', 'file'), 'x');
+        if (marker !== 'none') {
+            const file = path.join(tree, 'workspace.json');
+            fs.writeFileSync(file, marker === 'broken' ? '{ not json' : JSON.stringify({ workspacePath, ...(pid ? { pid } : {}) }));
+            dated(file, days);
+        }
+        return tree;
+    };
+    const goes = [
+        ['31 days old with no process recorded, under Index', plant(index, 'OldOne')],
+        ['31 days old with no process recorded, under DerivedSources', plant(classes, 'OldOne')],
+        ['31 days old, written by a process that has ended', plant(index, 'Ended', { pid: ended })]
+    ];
+    const stays = [
+        ['31 days old whose writer still runs', plant(index, 'Running', { pid: process.pid })],
+        ['29 days old', plant(index, 'Recent', { days: 29 })],
+        ['without a marker', plant(index, 'Unmarked', { marker: 'none' })],
+        ['whose marker does not parse', plant(index, 'Broken', { marker: 'broken' })],
+        ["named otherwise than its marker's workspace", plant(index, 'Misnamed', { as: 'Other-000000000000' })]
+    ];
+    // A link under the base to a folder elsewhere with an old marker: neither goes.
+    const linked = plant(path.join(home, 'elsewhere'), 'Linked');
+    fs.symlinkSync(linked, path.join(index, path.basename(linked)));
+    stays.push(['a link under the base points at', linked]);
+    const leftover = path.join(index, 'Left-000000000000.gone');
+    fs.mkdirSync(path.join(leftover, 'inside'), { recursive: true });
+
+    const workspace = makeWorkspace();
+    const laterWorkspace = path.join(home, 'nowhere', 'Later');
+    const later = path.join(index, workspaceKey(laterWorkspace));
+    const [open, , restarted] = runSteps(workspace, [
+        { kind: 'activate', untilLog: '\\[workspace-trees\\] removed' },
+        // Planted once the first pass is over: a second pass would take it.
+        { kind: 'file', write: path.join(later, 'workspace.json'), contents: JSON.stringify({ workspacePath: laterWorkspace }), daysAgo: 31 },
+        { kind: 'command', id: 'vsxcode.restartLanguageServer' }
+    ], underHome);
+    noCrash([open, restarted], 'unused trees');
+    for (const [what, tree] of goes) {
+        report(!fs.existsSync(tree), `a tree ${what} is removed`);
+    }
+    for (const [what, tree] of stays) {
+        report(fs.existsSync(path.join(tree, 'inside', 'file')), `a tree ${what} stays`);
+    }
+    report(fs.lstatSync(path.join(index, path.basename(linked))).isSymbolicLink(), 'and so does the link');
+    report(!fs.existsSync(leftover), 'a folder that a pass left behind is removed');
+    const said = (open.log || []).filter((line) => line.includes('[workspace-trees]'));
+    report(said.length === 1 && /of 3 workspace\(s\)/.test(said[0]) && goes.every(([, tree]) => said[0].includes(path.basename(tree))),
+        'the log names the three trees that went, once', said.map((line) => line.replace(/^\[[^\]]*\] /, '').slice(0, 90)).join(' | '));
+    let ownMarker = {};
+    try { ownMarker = JSON.parse(fs.readFileSync(path.join(index, workspaceKey(workspace.root), 'workspace.json'), 'utf8')); } catch { /* reported below */ }
+    report(ownMarker.workspacePath === workspace.root && Number.isInteger(ownMarker.pid) && ownMarker.pid > 0 && ownMarker.pid !== process.pid,
+        "the window's own tree stays, and its marker holds the window's process");
+    report(events(restarted, 'started').length === 1 && fs.existsSync(later) && (restarted.log || []).every((line) => !line.includes('[workspace-trees]')),
+        'a second start in the same window makes no second pass', `${events(restarted, 'started').length} start(s)`);
+
+    // Package mode starts no language support of VSXcode's, and so makes no pass.
+    const packaged = makeWorkspace();
+    packaged.write('Package.swift', '// swift-tools-version: 5.9\n// Managed by VSXcode — changes will be overwritten\n\nimport PackageDescription\n\nlet package = Package(name: "SyncApp")\n');
+    const idle = plant(index, 'SeenFromPackageMode');
+    const [inPackageMode] = runSteps(packaged, [{ kind: 'activate' }], { environment: { HOME: home } });
+    noCrash([inPackageMode], 'unused trees, package mode');
+    report(fs.existsSync(idle) && (inPackageMode.log || []).every((line) => !line.includes('[workspace-trees]')), 'a window in package mode removes nothing');
+
+    // The Core Data tree's marker is the tree's last use: written at every start, also when no model changed and momc does not run.
+    const withModel = makeWorkspace();
+    withModel.write(`${MODEL}/Model.xcdatamodel/contents`, model(['Item']));
+    const tree = path.join(classes, workspaceKey(withModel.root));
+    const marker = path.join(tree, 'workspace.json');
+    const generatedFile = path.join(tree, 'SyncApp', 'Item+CoreDataClass.swift');
+    const [first] = runSteps(withModel, [{ kind: 'activate' }], underHome);
+    let generatedAt;
+    try { generatedAt = fs.statSync(generatedFile).mtimeMs; } catch { generatedAt = undefined; }
+    report(generatedAt !== undefined && fs.existsSync(marker), 'a first window generates the classes of its model under the temp home');
+    if (generatedAt !== undefined && fs.existsSync(marker)) {
+        fs.writeFileSync(marker, JSON.stringify({ workspacePath: withModel.root, pid: ended }));
+        dated(marker, 31);
+        const [again] = runSteps(withModel, [{ kind: 'activate' }], underHome);
+        noCrash([first, again], 'unused trees, the Core Data marker');
+        let rewritten = {};
+        try { rewritten = JSON.parse(fs.readFileSync(marker, 'utf8')); } catch { /* reported below */ }
+        const ageMs = Date.now() - fs.statSync(marker).mtimeMs;
+        report(fs.statSync(generatedFile).mtimeMs === generatedAt && ageMs < 10 * 60 * 1000 && Number.isInteger(rewritten.pid) && rewritten.pid !== ended,
+            "a later window writes its Core Data tree's marker anew, with its own process, though its classes still stand and momc does not run",
+            `the marker is ${(ageMs / DAY).toFixed(1)} day(s) old`);
+    }
+}
+
 function main() {
     try {
         activation();
@@ -1063,7 +1193,9 @@ function main() {
         schemeNotBuiltForTesting();
         editorBuildsForMacAndDevice();
         packageMode();
+        unusedTrees();
     } finally {
+        for (const home of homes) { fs.rmSync(home, { recursive: true, force: true }); }
         for (const workspace of workspaces) {
             // What the temp workspaces got outside themselves.
             fs.rmSync(indexPathForWorkspace(workspace.root), { recursive: true, force: true });
@@ -1073,6 +1205,9 @@ function main() {
                 fs.rmSync(workspace.statePath, { force: true });
             }
         }
+    }
+    if (removedUnderTheRealHome > 0) {
+        console.log(`\n  NOTE  ${removedUnderTheRealHome} of the editor's folders under the real home, of workspaces not opened for 30 days, were removed by the windows of this check, as any window removes them.`);
     }
     if (failures > 0) {
         console.log(`        workspaces kept in ${os.tmpdir()} (vsxcode-language-support-*)`);

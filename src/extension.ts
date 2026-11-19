@@ -49,11 +49,14 @@ import type { PendingUserStop, StoppedEventBody } from './utils/debugStops';
 import { agentGuidePrompt, agentGuideUrl } from './utils/agentGuide';
 import { destinationBuildArguments, sameArguments, sourceKitLSPArguments, withoutDestinationArguments } from './utils/sourceKitLSP';
 import {
+    derivedSourcesBasePath,
     derivedSourcesHomeRelativePath,
     derivedSourcesPathForWorkspace,
     generateCoreDataClasses,
-    pruneStaleDerivedSources
+    pruneStaleDerivedSources,
+    workspaceKey
 } from './utils/coreDataCodegen';
+import { removeUnusedWorkspaceTrees } from './utils/workspaceTrees';
 import { XcodeBuildTaskProvider, TASK_TYPE } from './providers/taskProvider';
 import { editorBuildCommandLine } from './generators/buildTasks';
 import { UserActivity } from './utils/userActivity';
@@ -1416,6 +1419,8 @@ export function activate(context: vscode.ExtensionContext): void {
     let swiftExtensionWatched = false;
     /** Whether VSXcode's own client runs: from a start that succeeded until a start fails or the mode ends. */
     let ownClientRuns = false;
+    /** The editor's folders of workspaces no longer opened are looked for once in a window. */
+    let unusedTreesLookedFor = false;
     const watchSwiftExtensionServer = (): void => {
         swiftExtensionWatch?.dispose();
         swiftExtensionWatched = true;
@@ -1724,6 +1729,15 @@ export function activate(context: vscode.ExtensionContext): void {
         ownClientRuns = true;
         if (!swiftExtensionWatched) {
             watchSwiftExtensionServer();
+        }
+        if (!unusedTreesLookedFor) {
+            unusedTreesLookedFor = true;
+            // Beside everything else: nothing waits for it.
+            removeUnusedWorkspaceTrees({
+                bases: [path.dirname(indexPathForWorkspace(projectRoot)), derivedSourcesBasePath()],
+                ownKey: workspaceKey(projectRoot),
+                log
+            }).catch((error) => log(`[workspace-trees] ${(error as { message?: string }).message || String(error)}`));
         }
     }
 
