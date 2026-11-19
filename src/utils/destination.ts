@@ -26,6 +26,48 @@ export function indexPathForWorkspace(workspacePath: string): string {
     return path.join(os.homedir(), ...INDEX_SEGMENTS, workspaceKey(workspacePath));
 }
 
+/**
+ * Where VSXcode builds for the editor: a DerivedData tree of the workspace's own inside its index folder, shared by
+ * the workspace's schemes and destinations as Xcode shares its own. The user's builds never go there.
+ */
+export function editorDerivedDataPath(workspacePath: string): string {
+    return path.join(indexPathForWorkspace(workspacePath), 'DerivedData');
+}
+
+/** Xcode's products root in the editor's DerivedData tree. */
+export function editorProductsRoot(workspacePath: string): string {
+    return path.join(editorDerivedDataPath(workspacePath), 'Build', 'Products');
+}
+
+/**
+ * The file that says an editor build for a scheme and a kind of destination has compiled something or succeeded:
+ * beside the build folder, so it holds for the next window and goes with the folder. Files in a products folder say
+ * less: the Mac's also receives what an iOS build makes for the host, and a stopped build leaves files too.
+ */
+export function editorBuildStampPath(workspacePath: string, schemeName: string, destination: DestinationType): string {
+    return path.join(indexPathForWorkspace(workspacePath), 'Built', `${encodeURIComponent(schemeName)}.${productDirForDestination(destination)}`);
+}
+
+/** Where a Mac build records the apps it registered with the system, one path a line. */
+export function registeredAppsRecordPath(derivedData: string): string {
+    return path.join(derivedData, 'Build', 'Intermediates.noindex', 'XCBuildData', 'registered-launchservices.txt');
+}
+
+/**
+ * What an editor build names as its destination: the selected simulator, any iOS device (no phone has to be there,
+ * and nothing is signed), or the Mac.
+ */
+export function editorBuildDestination(config: BuildTaskConfig): string {
+    switch (getDestinationType(config)) {
+        case 'device':
+            return 'generic/platform=iOS';
+        case 'mac':
+            return 'platform=macOS';
+        case 'simulator':
+            return `id=${config.simulatorUdid || config.simulatorDevice}`;
+    }
+}
+
 /** `$HOME/...` form of a scheme's DerivedData tree for shell command lines. */
 export function derivedDataShellPathForScheme(schemeName: string): string {
     return `$HOME/${DERIVED_DATA_SEGMENTS.join('/')}/${schemeName}`;

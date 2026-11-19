@@ -255,7 +255,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
             { type: TASK_TYPE, task: 'run-and-debug', dontTriggerTestDiscovery: true },
             folder, 'Run and Debug', TASK_SOURCE,
             new vscode.CustomExecution(async () => {
-                const terminal = new TaskTerminal(debugConsoleCommandLine(config), cwd, { activity: this.activity('use') });
+                const terminal = new TaskTerminal(debugConsoleCommandLine(config), cwd);
                 this.activeConsoleTerminal = terminal;
                 return terminal;
             }),
@@ -275,7 +275,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
             { type: TASK_TYPE, task: 'run-and-debug', dontTriggerTestDiscovery: true },
             folder, 'Run and Debug', TASK_SOURCE,
             new vscode.CustomExecution(async () => {
-                const terminal = new TaskTerminal(runAndDebugCommandLine(config), cwd, { activity: this.activity('use') });
+                const terminal = new TaskTerminal(runAndDebugCommandLine(config), cwd);
                 this.activeConsoleTerminal = terminal;
                 return terminal;
             }),

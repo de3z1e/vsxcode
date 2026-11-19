@@ -219,6 +219,16 @@ async function runSteps(root, check, startedAt) {
                             return found.length === step.exactly ? found : undefined;
                         }, step.timeoutMs || 30000)) || await hoversAt(step);
                     }
+                    if (step.contains) {
+                        // Until what is shown names that text: the place is found in the file on disk, and the editor's
+                        // copy of a file written just now may still be the one before.
+                        const shown = (found) => found.map((hover) => hover.contents.map(textOf).join(' ')).join(' || ');
+                        hovers = (await until(async () => {
+                            const found = await hoversAt(step);
+                            return shown(found).includes(step.contains) ? found : undefined;
+                        }, step.timeoutMs || 30000)) || await hoversAt(step);
+                        result.contained = shown(hovers).includes(step.contains);
+                    }
                     result.count = hovers.length;
                     result.text = hovers.map((hover) => hover.contents.map(textOf).join(' ')).join(' || ').replace(/\s+/g, ' ').slice(0, 200);
                     break;
@@ -279,7 +289,9 @@ async function runSteps(root, check, startedAt) {
                     // The picker resolves only once an item is accepted, so it is started and then driven.
                     const picked = vscode.commands.executeCommand('vsxcode.sidebar.selectSimulator');
                     await sleep(step.waitMs || 12000);
-                    await vscode.commands.executeCommand('quickInput.next');
+                    // The picker opens on the stored selection. `first` takes its first entry, which is My Mac where the
+                    // target builds for the Mac; otherwise the entry after the stored one.
+                    await vscode.commands.executeCommand(step.first ? 'quickInput.first' : 'quickInput.next');
                     await vscode.commands.executeCommand('quickInput.accept');
                     result.settled = await Promise.race([
                         picked.then(() => 'resolved', (error) => `failed: ${error}`),

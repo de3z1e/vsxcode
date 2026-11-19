@@ -14,6 +14,7 @@ import { buildGraph } from '../buildServer/buildGraph';
 import type { BuildGraphTarget } from '../buildServer/buildGraph';
 import { createPrepare } from '../buildServer/prepare';
 import type { BackgroundBuild, BuildOutput } from '../buildServer/prepare';
+import type { EditorBuildAction } from '../generators/buildTasks';
 import { applyRecord, createArgumentsStore, createDriverReader, emptyRecord, packageTargets, translationFingerprint } from '../buildServer/xcodeArguments';
 import type { ArgumentsRecord, ModelTarget } from '../buildServer/xcodeArguments';
 import { startBuildServer } from '../buildServer/server';
@@ -22,7 +23,7 @@ import {
     currentCoreDataSources, derivedSourcesPathForWorkspace, generateCoreDataClasses, pruneStaleDerivedSources, workspaceKey, writeWorkspaceMarker
 } from '../utils/coreDataCodegen';
 import type { CoreDataTarget } from '../utils/coreDataCodegen';
-import { derivedDataBasePath, derivedDataPathForScheme, indexPathForWorkspace, productDirForDestination, productsRootForScheme } from '../utils/destination';
+import { editorBuildStampPath, editorDerivedDataPath, editorProductsRoot, indexPathForWorkspace, productDirForDestination, registeredAppsRecordPath } from '../utils/destination';
 import type { UserActivity } from '../utils/userActivity';
 import type { LanguageToolchain } from '../utils/languageMode';
 import { isXcodeFirstLaunchComplete } from '../utils/version';
@@ -52,9 +53,9 @@ export interface LanguageSelection {
     /** The selected project's definition file. */
     projectFilePath: string;
     destination: DestinationType;
-    /** The selected scheme, whose DerivedData the targets' imports are searched in. */
+    /** The selected scheme, which the editor's build builds. */
     schemeName: string;
-    /** The selected target: a test target makes the Build button, and so the background build, build for testing. */
+    /** The selected target. */
     targetName: string;
 }
 
@@ -67,18 +68,13 @@ export interface LanguageSupportOptions {
     toolchain: LanguageToolchain;
     /** The extension's version, reported to SourceKit-LSP by the build server. */
     extensionVersion: string;
-    /** What the user has under way in the scheme's build folder; the support listens to it while it runs. */
+    /** The builds and test runs the user has under way; the support listens to them while it runs. */
     userActivity: UserActivity;
     /**
-     * The build to run in the background for the stored selection, given whether the selected target is a test
-     * target: the Build button's own command line and its action. Nothing when none is to run.
+     * The build VSXcode runs for the editor, for the stored selection: its command line for an action, with or
+     * without updating the packages first. Nothing when there is no selection.
      */
-    backgroundBuild: (testTarget: boolean) => { commandLine: string; action: 'build' | 'build-for-testing' } | undefined;
-    /**
-     * Whether that build may start now for the stored selection, and why not: My Mac and a device set conditions. Asked
-     * when a build would start; it may ask a device, which takes a moment or seconds.
-     */
-    backgroundBuildAllowed?: () => Promise<{ allowed: boolean; why?: string }>;
+    editorBuild: () => { commandLineFor(action: EditorBuildAction, skipPackageUpdates: boolean): string } | undefined;
     log: (message: string) => void;
 }
 
@@ -384,10 +380,11 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         }
     };
 
-    // Xcode's own arguments, read from the output of the builds that run through VSXcode and kept per DerivedData.
+    // Xcode's own arguments, read from the output of the editor's builds and kept in the editor's build folder.
+    const derivedData = editorDerivedDataPath(root);
     const moduleCachePath = path.join(indexRoot, 'ModuleCache');
     const hostArchitecture = os.arch() === 'x64' ? 'x86_64' : 'arm64';
-    const recorded = createArgumentsStore(derivedDataBasePath(), workspaceKey(root), log);
+    const recorded = createArgumentsStore(indexRoot, workspaceKey(root), log);
     /** Counts the builds whose lines changed a record: what was read from the disk for a record holds until then. */
     let recordings = 0;
     let packagesHeld: { key: string; targets: ModelTarget[] } | undefined;
@@ -416,7 +413,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                 configurationName: 'Debug',
                 destination: selection.destination,
                 developerDir: options.developerDir,
-                productsRoot: productsRootForScheme(selection.schemeName),
+                productsRoot: editorProductsRoot(root),
                 moduleCachePath,
                 toolchainSwiftVersion: toolchain.swiftVersion,
                 hostArchitecture,
@@ -435,11 +432,10 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         }
         translated = graph;
         translation = JSON.stringify(graph);
-        const derivedData = derivedDataPathForScheme(selection.schemeName);
         const record: ArgumentsRecord = recorded.record(derivedData) ?? emptyRecord();
         const applying = {
             projectName: projectNameOf(selection.projectFilePath),
-            productsRoot: productsRootForScheme(selection.schemeName),
+            productsRoot: editorProductsRoot(root),
             destinationFolder: productDirForDestination(selection.destination),
             hostArchitecture,
             moduleCachePath,
@@ -461,17 +457,19 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     let model = first.model;
     let stopped = false;
 
-    /** The Build button's build for the stored selection, where it has one to run in the background. */
+    /** The editor's build for the stored selection. */
     const backgroundBuild = (): BackgroundBuild | undefined => {
         const selection = options.selection();
-        if (!selection) {
+        const command = selection && options.editorBuild();
+        if (!selection || !command) {
             return undefined;
         }
-        const testTarget = model.targets.find((target) => target.name === selection.targetName)?.isTest === true;
-        const command = options.backgroundBuild(testTarget);
-        return command && {
-            ...command,
-            productsFolder: path.join(productsRootForScheme(selection.schemeName), productDirForDestination(selection.destination))
+        return {
+            commandLine: command.commandLineFor('build-for-testing', false),
+            commandLineFor: (action, skipPackageUpdates) => command.commandLineFor(action, skipPackageUpdates),
+            scheme: selection.schemeName,
+            stamp: editorBuildStampPath(root, selection.schemeName, selection.destination),
+            registeredApps: selection.destination === 'mac' ? registeredAppsRecordPath(derivedData) : undefined
         };
     };
     // Set once the client runs: the notice needs the build server and the client, and both need the coordinator first.
@@ -503,28 +501,14 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             }
         };
     };
-    // What the conditions last answered, so that the log says each change once and not each question.
-    let lastAllowed: string | undefined;
-    const backgroundBuildAllowed = async (): Promise<boolean> => {
-        const answer = options.backgroundBuildAllowed ? await options.backgroundBuildAllowed() : { allowed: true };
-        const said = answer.allowed ? '' : answer.why ?? 'nothing is built in the background now';
-        if (said !== lastAllowed) {
-            if (said !== '') {
-                log(`[language] ${said}`);
-            } else if (lastAllowed !== undefined) {
-                log('[language] building in the background is possible again');
-            }
-            lastAllowed = said;
-        }
-        return answer.allowed;
-    };
     const preparing = createPrepare({
         build: backgroundBuild,
-        allowed: backgroundBuildAllowed,
         cwd: root,
-        // A debug session reads the object files and binaries a build rewrites.
-        busy: () => options.userActivity.active || vscode.debug.activeDebugSession !== undefined,
+        // The editor's builds have a folder of their own, so a debug session or a running app holds nothing back.
+        busy: () => options.userActivity.active,
         firstLaunchComplete: isXcodeFirstLaunchComplete,
+        // Under the Xcode this window's language server came from, whatever is selected by now.
+        environment: () => ({ ...process.env, DEVELOPER_DIR: options.developerDir }),
         lookAgain: () => lookAgain(),
         output: buildOutput,
         log
@@ -543,31 +527,13 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     let serving = false;
     // Before SourceKit-LSP starts and can ask to prepare: from here a build of the user's finds a background build to stop.
     const stopListening = options.userActivity.listen({
+        // What the user's builds print is theirs: the editor's arguments come from the editor's own builds.
         starting: () => {
             const started = preparing.userStarting();
-            // A failing reader never keeps the build from starting, nor its end from being taken in.
-            let output: BuildOutput | undefined;
-            try {
-                output = buildOutput();
-            } catch {
-                output = undefined;
-            }
-            const reader = output;
-            return { ready: started.ready, token: { count: started.token, output: reader }, output: reader && ((bytes) => reader.write(bytes)) };
+            return { ready: started.ready, token: started.token };
         },
-        ended: (kind, token, ranToItsEnd) => {
-            // Missing for an activity that began before this support listened.
-            const held = token as { count: number; output?: BuildOutput } | undefined;
-            try {
-                held?.output?.ended();
-            } catch {
-                // As above.
-            }
-            preparing.userEnded(kind, held?.count, ranToItsEnd);
-        }
+        ended: (kind, token, ranToItsEnd) => preparing.userEnded(kind, typeof token === 'number' ? token : undefined, ranToItsEnd)
     });
-    // Also fires when the session changes to none: the end of a debug session, whatever else VS Code reports about it.
-    const debugSessions = vscode.debug.onDidChangeActiveDebugSession(() => preparing.settle());
     try {
         // Loaded here, so a window in package mode never loads the library.
         const library = require('vscode-languageclient/node') as typeof import('vscode-languageclient/node');
@@ -605,8 +571,8 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         if (vscode.extensions.getExtension('ms-vscode.cpptools')?.isActive !== true) {
             languages.push('c', 'cpp');
         }
-        // Package checkouts lie in each scheme's DerivedData; their files are package targets once a build compiled them.
-        const inCheckouts = { baseUri: vscode.Uri.file(derivedDataBasePath()).toString(), pattern: '*/SourcePackages/checkouts/**' };
+        // Package checkouts lie in the editor's build folder; their files are package targets once a build compiled them.
+        const inCheckouts = { baseUri: vscode.Uri.file(derivedData).toString(), pattern: 'SourcePackages/checkouts/**' };
         const documentSelector = [
             { scheme: REFERENCE_DOCUMENT_SCHEME, language: 'swift' },
             ...languages.map((language) => ({ scheme: 'file', language, pattern: inFolder })),
@@ -805,7 +771,6 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                 // First of all: a background build is stopped, and from here none starts. The caller may delete the
                 // build folder once this has resolved, which is after the build's process is gone. The listener stays
                 // until then, so a build of the user's that starts meanwhile still waits for that process.
-                debugSessions.dispose();
                 // From here nothing is filed or written, and a write under way is awaited: the caller may delete its DerivedData.
                 const written = recorded.stop();
                 const built = preparing.dispose().then(stopListening);
@@ -828,7 +793,6 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         };
     } catch (error) {
         stopped = true;
-        debugSessions.dispose();
         // `serving` is unset, so the connection that closes with the process restarts nothing.
         client?.serverProcess?.kill();
         // The listener goes last: a build of the user's that starts meanwhile still waits for a build being stopped.

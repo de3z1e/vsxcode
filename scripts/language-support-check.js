@@ -24,22 +24,29 @@
  * One case runs in package mode, with VSXcode's Package.swift in the folder: a model with generated classes must still
  * reach Package.swift as before.
  *
- * The background builds, and what VSXcode keeps of the compiler arguments Xcode prints, are checked on a temp copy of
+ * The editor's builds, and what VSXcode keeps of the compiler arguments Xcode prints, are checked on a temp copy of
  * the check's own project (scripts/fixtures/background-build/), whose build waits in a script phase while a marker
- * file exists (at the start of its second target for one marker, at the end of its main target for another): with a
- * debug session active nothing is built; the session's end starts the build that is owed; that build's lines give
- * the targets it compiled Xcode's own arguments and add the package's target, and no build follows; a build whose
- * lines say what is kept makes the client name the active document again until a prepare request comes; a
- * project-file change puts a target's translation back until a build has compiled it again; a failed build's error
- * is named in the log; a second activation serves what the first kept; and Clean DerivedData and the extension's
- * deactivate stop a running build before they go on, and keep nothing it printed.
+ * file exists (at the start of its second target for one marker, at the end of its main target for another). The
+ * builds are real and go into the temp workspace's own folder, beside its index: with nothing built a prepare request
+ * starts the build, a debug session being active or not, by the editor's command line (unsigned, for testing); when
+ * it ends the request is answered, the targets it compiled have Xcode's own arguments, the tests and the framework
+ * only they use among them, the package's target has joined, and the build has left its stamp; with the stamp there
+ * a request is answered at once and an owed build follows; a build whose lines say what is kept makes the client name
+ * the active document again until a prepare request comes; a project-file change puts a target's translation back
+ * until a build has compiled it again; with a function body in the second target not compiling and a function added
+ * beside it, the main target's arguments type-check with a use of that function after the one failed build, whose
+ * error the log names; a second activation serves what the first kept and answers at once; Clean DerivedData and the
+ * extension's deactivate stop a running build before they go on, and keep nothing it printed, nor a stamp. A variant
+ * of the fixture's scheme that xcodebuild refuses for testing is built by the Build button's action. And on the Xcode
+ * 27 app fixture: My Mac picked with nothing built gets the same unsigned build for the Mac, whose app the system's
+ * registry no longer knows afterwards, and a stored device selection gets it for any iOS device, with no phone named.
  *
- * momc, xcodebuild -list and those builds run for real, so a full Xcode with Swift 6.4 or later is required. The
- * index and codegen folders the temp workspaces get under ~/Library/Developer/VSCode are removed. Clean DerivedData
- * offers what is under the real ~/Library/Developer/VSCode/DerivedData: the check makes an empty folder there for the
- * fixture's scheme, picks that scheme by its label, confirms only a dialog that names it, and leaves those cases out
- * when such a folder already exists. The background builds write into a folder there named for their scheme,
- * VSXcodeCheckMain: those cases are left out when a folder named VSXcodeCheck… exists already, and theirs is removed.
+ * momc, xcodebuild -list and those builds run for real, so a full Xcode with Swift 6.4 or later is required. What the
+ * temp workspaces get under ~/Library/Developer/VSCode (the index folder with the editor's build folder in it, the
+ * codegen folder) is removed. Clean DerivedData offers what is under the real
+ * ~/Library/Developer/VSCode/DerivedData: the check makes an empty folder there for the SyncApp fixture's scheme,
+ * picks that scheme, or the editor's own folder, by its label, confirms only a dialog that names it, and leaves those
+ * cases out when such a folder already exists. No build of the check goes into that folder.
  *
  * Usage: npm run test:language-support
  */
@@ -53,8 +60,7 @@ const { runSteps } = require('./lib/extension-harness.js');
 
 const REPO = path.resolve(__dirname, '..');
 const OUT = path.join(REPO, 'out');
-const { indexPathForWorkspace, derivedDataPathForScheme, derivedDataBasePath } = require(path.join(OUT, 'utils', 'destination.js'));
-const { buildCommandLine, builtAppSignaturePath } = require(path.join(OUT, 'generators', 'buildTasks.js'));
+const { indexPathForWorkspace, derivedDataPathForScheme, derivedDataBasePath, editorBuildStampPath, editorDerivedDataPath, registeredAppsRecordPath } = require(path.join(OUT, 'utils', 'destination.js'));
 const { derivedSourcesPathForWorkspace, workspaceKey } = require(path.join(OUT, 'utils', 'coreDataCodegen.js'));
 const { readRecord, recordFile } = require(path.join(OUT, 'buildServer', 'xcodeArguments.js'));
 
@@ -166,31 +172,18 @@ function selection() {
     console.log('a device pick');
     // A project that builds for macOS too, so the picker has a My Mac entry and the graph computes the target for macOS.
     const workspace = makeWorkspace(replaceOnce(SYNC_APP, '    "SDKROOT": "iphoneos",\n', '    "SDKROOT": "iphoneos",\n    "SUPPORTED_PLATFORMS": "iphoneos iphonesimulator macosx",\n'));
-    // The stand-in asks to prepare after the notice the pick brings, as SourceKit-LSP does after a changed model. Not
-    // where the scheme's real build folder holds a Mac app that a build has signed: VSXcode would then build there in
-    // the background, and the check builds only into folders it made.
-    const signedMacApp = path.join(derivedDataPathForScheme('SyncApp'), 'Build', 'Products', 'Debug', 'SyncApp.app', 'Contents', '_CodeSignature', 'CodeResources');
-    const prepares = !fs.existsSync(signedMacApp);
-    if (!prepares) {
-        console.log(`  NOTE  ${path.dirname(path.dirname(path.dirname(signedMacApp)))} is a signed app already, so the prepare request for My Mac is left out: it would start a build there`);
-    }
+    // No prepare request here: one would start the editor's build for the Mac, which has its own cases below.
     const [open, pick] = run(workspace, [
         { kind: 'activate' },
         { kind: 'command', id: 'vsxcode.sidebar.selectSimulator', inputs: ['My Mac'] }
-    ], prepares ? { prepareOnNotice: true } : {});
+    ]);
     noCrash([open, pick], 'device pick');
     const view = lastView(pick);
     report(/-simulator$/.test((lastView(open) || {}).triple || '') && view !== undefined && /-apple-macos/.test(view.triple || ''),
         'My Mac brings a macOS triple', `${(lastView(open) || {}).triple} then ${view && view.triple}`);
     report(events(pick, 'notice').length === 1 && refreshed(pick).length === 1, 'with one refresh and one notice',
         `${refreshed(pick).length} refresh(es), ${events(pick, 'notice').length} notice(s)`);
-    const stored = JSON.parse(fs.readFileSync(workspace.statePath, 'utf8')).buildTaskConfig || {};
-    report(builtAppSignaturePath(stored) === signedMacApp, "the signature VSXcode looks for is in the fixture scheme's build folder, where the check looked", builtAppSignaturePath(stored));
-    if (prepares) {
-        report(events(pick, 'prepare answered').length === 1 && ![...(open.log || []), ...(pick.log || [])].some((line) => /background build/.test(line)),
-            'a prepare request for My Mac is answered and no build runs in the background',
-            `${events(pick, 'prepare answered').length} answer(s)`);
-    }
+    report(![...(open.log || []), ...(pick.log || [])].some((line) => /background build/.test(line)), 'and with no prepare request nothing is built');
     report(written([open, pick], []).length === 0, 'and nothing is written in the workspace', written([open, pick], []).join(', '));
 }
 
@@ -527,9 +520,12 @@ function cleanDerivedData() {
         console.log(`  NOTE  ${schemeFolder} exists already, so these cases are left out: the check deletes nothing it did not make`);
         return;
     }
-    // The confirmation is given only to the dialog that names the fixture's scheme: with any other pick, "all schemes"
-    // above all, the dialog is dismissed and nothing is deleted.
-    const clean = { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', inputs: ['Clean "SyncApp"'], answers: [{ answer: 'Delete', when: 'scheme "SyncApp"' }] };
+    // A confirmation is given only to the dialog that names what the case means to delete: with any other pick, "all
+    // schemes" above all, the dialog is dismissed and nothing is deleted.
+    const SCHEMES_PICK = 'Clean "SyncApp"';
+    const EDITORS_PICK = "Clean the Editor's Build Folder and Index";
+    const cleanScheme = { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', inputs: [SCHEMES_PICK], answers: [{ answer: 'Delete', when: 'scheme "SyncApp"' }] };
+    const cleanEditors = { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', inputs: [EDITORS_PICK], answers: [{ answer: 'Delete', when: "the editor's build folder and index" }] };
     const prepare = () => {
         const workspace = makeWorkspace();
         run(workspace, [{ kind: 'activate' }]);
@@ -540,19 +536,60 @@ function cleanDerivedData() {
         const sentinel = path.join(indexPathForWorkspace(workspace.root), 'index-store', 'sentinel');
         fs.mkdirSync(path.dirname(sentinel), { recursive: true });
         fs.writeFileSync(sentinel, 'x');
+        // What an editor build would have left: its folder lies in the same tree.
+        const built = path.join(editorDerivedDataPath(workspace.root), 'Build', 'Products', 'sentinel');
+        fs.mkdirSync(path.dirname(built), { recursive: true });
+        fs.writeFileSync(built, 'x');
         fs.mkdirSync(schemeFolder, { recursive: true });
-        return { workspace, sentinel };
+        return { workspace, sentinel, built };
     };
+    const offered = (result) => ((typed(result || {}, 'quickPick')[0] || {}).labels || []);
+    const confirmation = (result) => typed(result || {}, 'dialog').map((event) => event.message).join(' | ');
+    const stopsAndStarts = (result) => events(result || {}).filter((event) => ['stop', 'starting', 'started'].includes(event.what)).map((event) => event.what);
     try {
-        let { workspace, sentinel } = prepare();
-        let results = run(workspace, [{ kind: 'activate' }, clean]);
-        noCrash(results, 'clean');
-        report(!fs.existsSync(sentinel) && !fs.existsSync(schemeFolder), "the scheme's folder and the workspace's index go");
-        report(same(events(results[1]).filter((event) => ['stop', 'starting', 'started'].includes(event.what)).map((event) => event.what), ['stop', 'starting', 'started']),
-            'between one stop of the language support and one new start', events(results[1]).map((event) => event.what).join(', '));
+        // The user's own build folder of the scheme: what the editor has stays.
+        let { workspace, sentinel, built } = prepare();
+        let results = run(workspace, [{ kind: 'activate' }, cleanScheme]);
+        noCrash(results, 'clean, the scheme');
+        report(same(offered(results[1]).slice(0, 2), [SCHEMES_PICK, EDITORS_PICK]), "the scheme's own build folder and the editor's are picks of their own, in that order",
+            offered(results[1]).slice(0, 2).join(' | '));
+        report(!fs.existsSync(schemeFolder) && fs.existsSync(sentinel) && fs.existsSync(built), "the scheme's pick removes the user's build folder of that scheme and leaves the editor's build folder and index");
+        report(/scheme "SyncApp"/.test(confirmation(results[1])) && !/editor/.test(confirmation(results[1])) && stopsAndStarts(results[1]).length === 0,
+            'its confirmation names the scheme alone, and the language support is neither stopped nor started', `${confirmation(results[1]).slice(0, 160)}; ${stopsAndStarts(results[1]).join(', ') || 'no stop'}`);
 
-        ({ workspace, sentinel } = prepare());
-        results = run(workspace, [{ kind: 'activate' }, clean], { processOutlivesStop: true, watch: sentinel });
+        // The editor's own: the tree goes, the user's folder stays.
+        ({ workspace, sentinel, built } = prepare());
+        results = run(workspace, [{ kind: 'activate' }, cleanEditors]);
+        noCrash(results, "clean, the editor's folder");
+        report(!fs.existsSync(sentinel) && !fs.existsSync(built) && fs.existsSync(schemeFolder), "the editor's pick removes the editor's build folder and index and leaves the user's build folder");
+        report(/The editor builds and indexes again\. Your own build folders stay\./.test(confirmation(results[1])), 'its confirmation says what follows and what stays', confirmation(results[1]).slice(0, 200));
+        report(same(stopsAndStarts(results[1]), ['stop', 'starting', 'started']), 'between one stop of the language support and one new start', events(results[1]).map((event) => event.what).join(', '));
+
+        // In package mode, where VSXcode's manifest is in the folder: a tree an earlier in-memory window left is offered too.
+        ({ workspace, sentinel, built } = prepare());
+        workspace.write('Package.swift', '// swift-tools-version: 5.9\n// Managed by VSXcode — changes will be overwritten\n\nimport PackageDescription\n\nlet package = Package(name: "SyncApp")\n');
+        results = runSteps(workspace, [{ kind: 'activate' }, cleanScheme, cleanEditors]);
+        noCrash(results, 'clean, in package mode');
+        report((results[0].log || []).some((line) => line.includes('package mode')) && offered(results[1]).includes(EDITORS_PICK) && !fs.existsSync(schemeFolder),
+            "in package mode the tree an in-memory window left is a pick too, and the scheme's pick leaves it");
+        report(!fs.existsSync(sentinel) && !fs.existsSync(built) && /A window in in-memory mode left them/.test(confirmation(results[2])),
+            'that pick removes it, with a confirmation that says whose it was', confirmation(results[2]).slice(0, 200));
+        fs.mkdirSync(schemeFolder, { recursive: true });
+
+        // With no build folder of the user's for the scheme, which is the usual state before the first Build, the
+        // editor's pick comes first (a list is shown only where other schemes' folders are there).
+        ({ workspace, sentinel, built } = prepare());
+        fs.rmSync(schemeFolder, { recursive: true, force: true });
+        results = run(workspace, [{ kind: 'activate' }, cleanEditors]);
+        noCrash(results, "clean, with no build folder of the user's");
+        const listed = offered(results[1]);
+        report(!fs.existsSync(sentinel) && !fs.existsSync(built) && (listed.length === 0 || listed[0] === EDITORS_PICK),
+            "where the scheme has no build folder of the user's, the editor's pick is the first, or the only one, and removes the tree",
+            listed.length === 0 ? 'the only pick: no list was shown' : `first of ${listed.length}`);
+        fs.mkdirSync(schemeFolder, { recursive: true });
+
+        ({ workspace, sentinel, built } = prepare());
+        results = run(workspace, [{ kind: 'activate' }, cleanEditors], { processOutlivesStop: true, watch: sentinel });
         noCrash(results, 'clean, with a server that outlives its stop');
         const order = events(results[1]).map((event) => event.what);
         const kill = events(results[1], 'kill')[0];
@@ -560,13 +597,13 @@ function cleanDerivedData() {
             'a server that outlives its stop is killed before the index goes and before the new start', order.join(', '));
 
         // Beside a Swift extension, whose folders VSXcode watches while its own client runs.
-        ({ workspace, sentinel } = prepare());
+        ({ workspace, sentinel, built } = prepare());
         // The notice is open when the new start fails, and is answered with its first choice afterwards. The restart
         // command is what the warning's Try Again runs.
         results = runSteps(workspace, [
             { kind: 'activate' },
             { kind: 'swiftFolder', add: 'Packages/Kit', notices: [{ pending: true, when: ANSWERS_TWICE, releaseWith: TURN_OFF }] },
-            clean,
+            cleanEditors,
             { kind: 'releaseNotices' },
             { kind: 'swiftFolder', add: 'Packages/Other' },
             { kind: 'command', id: 'vsxcode.restartLanguageServer' },
@@ -598,21 +635,8 @@ function cleanDerivedData() {
     }
 }
 
-function backgroundBuilds() {
-    console.log('background builds');
-    const base = derivedDataBasePath();
-    const taken = fs.existsSync(base) ? fs.readdirSync(base).filter((name) => name.startsWith('VSXcodeCheck')) : [];
-    if (taken.length > 0) {
-        console.log(`  NOTE  ${base} holds ${taken.join(', ')} already, so these cases are left out: the check builds into and deletes only a folder it made`);
-        return;
-    }
-    const SCHEME = 'VSXcodeCheckMain';
-    const schemeFolder = derivedDataPathForScheme(SCHEME);
-
-    // The check's own project. Its build waits in a script phase while a marker exists: at its start, before anything
-    // is compiled, for the first marker, and at its end, after every target has been compiled, for the second.
-    // xcodebuild prints no other task's lines while a script phase runs, so only a build that waits at its end has
-    // printed what it compiled.
+/** A temp workspace with the check's own project, whose build waits in a script phase while a marker exists. */
+function fixtureWorkspace() {
     const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-language-support-')));
     const workspace = { root, statePath: path.join(root, '..', `${path.basename(root)}-state.json`) };
     const marker = path.join(root, '..', `${path.basename(root)}-wait`);
@@ -622,74 +646,93 @@ function backgroundBuilds() {
         fs.writeFileSync(path.join(root, relative), contents);
     };
     const fixture = path.join(__dirname, 'fixtures', 'background-build');
-    const PROJECT_FILE = 'VSXcodeCheck.xcodeproj/project.xcproj';
     const project = replaceOnce(replaceOnce(fs.readFileSync(path.join(fixture, 'VSXcodeCheck.xcproj.txt'), 'utf8'), '__WAIT_MARKER__', marker), '__WAIT_AFTER_MARKER__', afterMarker);
-    write(PROJECT_FILE, project);
+    write(FIXTURE_PROJECT_FILE, project);
     const sources = {
         ...JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'build-server', 'sources.json'), 'utf8')).files,
         ...JSON.parse(fs.readFileSync(path.join(fixture, 'sources.json'), 'utf8')).files
     };
     for (const [relative, contents] of Object.entries(sources)) { write(relative, contents); }
+    workspace.write = write;
     workspaces.push(workspace);
+    return { workspace, root, marker, afterMarker, project, sources };
+}
+const FIXTURE_PROJECT_FILE = 'VSXcodeCheck.xcodeproj/project.xcproj';
+const FIXTURE_SCHEME = 'VSXcodeCheckMain';
+const FIXTURE_SCHEME_FILE = `VSXcodeCheck.xcodeproj/xcshareddata/xcschemes/${FIXTURE_SCHEME}.xcscheme`;
+const shells = (result) => typed(result || {}, 'shell').map((event) => event.commandLine);
+const quoted = (text) => `'${text.replace(/'/g, `'\\''`)}'`;
 
-    // The xcodebuild processes for the scheme's build folder. Not everything that names the folder: the fixture's
-    // waiting script lives in it and outlives a stopped build until its marker goes. In parts, joined in the harness,
-    // whose own command line must not match.
-    const named = ['xcodebuild.*DerivedData', SCHEME];
-    const sentinel = [base, SCHEME, 'put-there-by-the-check'];
+function editorBuilds() {
+    console.log("the editor's builds");
+    const base = derivedDataBasePath();
+    const checkFolders = () => (fs.existsSync(base) ? fs.readdirSync(base).filter((name) => name.startsWith('VSXcodeCheck')) : []);
+    const before = checkFolders();
+
+    // The check's own project. Its build waits in a script phase while a marker exists: at its start, before anything
+    // is compiled, for the first marker, and at its end, after every target has been compiled, for the second.
+    // xcodebuild prints no other task's lines while a script phase runs, so only a build that waits at its end has
+    // printed what it compiled.
+    const { workspace, root, marker, afterMarker, project, sources } = fixtureWorkspace();
+    // Where the editor's builds of this workspace go: its own folder, beside its index.
+    const folder = editorDerivedDataPath(root);
+    // The xcodebuild processes for that folder. In parts, joined in the harness, whose own command line must not match.
+    const named = ['xcodebuild.*Index', workspaceKey(root)];
+    const sentinel = [folder, 'put-there-by-the-check'];
     const MAIN = 'VSXcodeCheckMain';
     const KIT = 'VSXcodeCheckKit';
     const PROBE = 'VSXcodeCheckProbe';
+    const TESTS = 'VSXcodeCheckTests';
+    const SUPPORT = 'VSXcodeCheckTestSupport';
     const PACKAGE = 'VSXcodeCheckPackage/VSXcodeCheckPackage';
     const USES = 'Main/UsesKit.swift';
+    const KIT_FILE = 'Kit/Kit.swift';
     const GREETER = 'VSXcodeCheckPackage/Sources/VSXcodeCheckPackage/Greeter.swift';
     const WORDS = 'VSXcodeCheckPackage/Sources/VSXcodeCheckPackage/Words.swift';
     const change = (relative, contents) => ({ kind: 'fire', write: { relative, contents }, glob: '**/*', event: 'change', relative });
-    const saved = (count) => change('Kit/Kit.swift', `${sources['Kit/Kit.swift']}// saved ${count}\n`);
-    const sessionEnds = (untilLog) => [{ kind: 'debug', active: true }, { kind: 'debug', active: false, untilLog }];
+    const saved = (count) => change(KIT_FILE, `${sources[KIT_FILE]}// saved ${count}\n`);
+    // SourceKit-LSP asks to prepare, as before it type-checks a file; the step ends once the log has the line.
+    const ask = (untilLog) => ({ kind: 'prepare', untilLog, timeoutMs: 180000 });
     const STARTED = 'background build started';
     const ENDED = 'background build ended';
     const RECORDED = '\\[xcode-arguments\\]: build graph refreshed';
-    // What VSXcode keeps of Xcode's arguments for this workspace, in the scheme's build folder.
-    const recordPath = recordFile(schemeFolder, workspaceKey(root));
-    const recordParts = [base, SCHEME, path.relative(schemeFolder, recordPath)];
+    // What VSXcode keeps of Xcode's arguments for this workspace, in the editor's build folder.
+    const recordPath = recordFile(folder, workspaceKey(root));
+    const stamp = editorBuildStampPath(root, FIXTURE_SCHEME, 'simulator');
     // The main target gets one more compilation condition: what VSXcode translates for it changes.
     const withCondition = replaceOnce(project, '"PRODUCT_BUNDLE_IDENTIFIER": "com.example.check.main",',
         '"PRODUCT_BUNDLE_IDENTIFIER": "com.example.check.main",\n        "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "EXTRA $(inherited)",');
-    const clean = { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', inputs: [`Clean "${SCHEME}"`], answers: [{ answer: 'Delete', when: `scheme "${SCHEME}"` }] };
+    // A function body in the second target that does not compile, with a function added beside it, which the main target uses.
+    const kitWithBodyError = `${replaceOnce(sources[KIT_FILE], 'name.uppercased()', 'name.uppercased() + 1')}\npublic extension KitThing {\n    func whisper() -> String {\n        name.lowercased()\n    }\n}\n`;
+    const usesWhisper = replaceOnce(sources[USES], '.shout()', '.whisper()');
+    const clean = { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', inputs: ["Clean the Editor's Build Folder and Index"], answers: [{ answer: 'Delete', when: "the editor's build folder and index" }] };
     try {
-        // A first activation stores the selection; with a debug session active it builds nothing.
-        const [stored] = runSteps(workspace, [{ kind: 'activate' }], { languageClient: { debugSession: true } });
-        noCrash([stored], 'background builds, the first activation');
-        const config = JSON.parse(fs.readFileSync(workspace.statePath, 'utf8')).buildTaskConfig;
-        if (!config || config.schemeName !== SCHEME || config.destinationType !== 'simulator') {
-            throw new Error(`the stored selection is ${config && `${config.schemeName} for ${config.destinationType}`}, not the fixture's scheme for a simulator: no build is run`);
-        }
-        report(!fs.existsSync(schemeFolder) && !(stored.log || []).some((line) => /background build/.test(line)), 'an activation during a debug session builds nothing');
-
         fs.writeFileSync(marker, '');
         const results = runSteps(workspace, [
-            /*  0 */ { kind: 'activate' },
-            /*  1 */ { kind: 'debug', active: false, untilLog: STARTED },
-            /*  2 */ { kind: 'processes', named },
-            /*  3 */ { kind: 'file', remove: marker, untilLog: RECORDED },
-            /*  4 */ saved(1),
-            /*  5, 6 */ ...sessionEnds(ENDED),
-            /*  7 */ saved(2),
-            /*  8, 9 */ ...sessionEnds(ENDED),
-            /* 10 */ { kind: 'fire', write: { relative: PROJECT_FILE, contents: withCondition }, glob: '**/*.xcproj', event: 'change', relative: PROJECT_FILE },
-            /* 11, 12 */ ...sessionEnds(RECORDED),
-            /* 13 */ change(USES, `${sources[USES]}let broken: Int = "text"\n`),
-            /* 14, 15 */ ...sessionEnds(ENDED),
-            /* 16 */ change(USES, sources[USES]),
-            /* 17 */ { kind: 'deactivate' }
+            /*  0 */ { kind: 'activate', untilLog: STARTED, timeoutMs: 120000 },
+            /*  1 */ { kind: 'processes', named },
+            /*  2 */ { kind: 'file', remove: marker, untilLog: RECORDED, timeoutMs: 300000 },
+            /*  3 */ saved(1),
+            /*  4 */ ask(ENDED),
+            /*  5 */ saved(2),
+            /*  6 */ ask(ENDED),
+            /*  7 */ { kind: 'fire', write: { relative: FIXTURE_PROJECT_FILE, contents: withCondition }, glob: '**/*.xcproj', event: 'change', relative: FIXTURE_PROJECT_FILE },
+            /*  8 */ ask(RECORDED),
+            /*  9 */ change(KIT_FILE, kitWithBodyError),
+            /* 10 */ change(USES, usesWhisper),
+            /* 11 */ ask(ENDED),
+            /* 12 */ { kind: 'deactivate' }
         ], {
-            timeoutMs: 600000,
-            // It asks to prepare at its first start, after the second notice (the one a changed model brings, after
-            // which SourceKit-LSP prepares by itself), and from the fourth notice on whenever the active document is named.
-            languageClient: { debugSession: true, activeDocument: USES, prepareAtStart: 1, prepareOnNoticeNumber: 2, prepareOnNameFromNotice: 4 }
+            timeoutMs: 900000,
+            // A debug session is active throughout: it holds nothing back. The stand-in asks to prepare at its first
+            // start, after the first notice (the one the changed arguments bring, after which SourceKit-LSP prepares by
+            // itself), and from the third notice on whenever the active document is named.
+            languageClient: { debugSession: true, activeDocument: USES, prepareAtStart: 1, prepareOnNoticeNumber: 1, prepareOnNameFromNotice: 3, fullArguments: true }
         });
-        noCrash(results, 'background builds');
+        noCrash(results, "the editor's builds");
+        const config = JSON.parse(fs.readFileSync(workspace.statePath, 'utf8')).buildTaskConfig;
+        report(config !== undefined && config.schemeName === FIXTURE_SCHEME && config.destinationType === 'simulator', "the stored selection is the fixture's scheme for a simulator",
+            config && `${config.schemeName} for ${config.destinationType}`);
         let logOf = (index) => (results[index] && results[index].log) || [];
         let has = (index, pattern) => logOf(index).some((line) => pattern.test(line));
         let count = (index) => (((results[index] || {}).events || []).find((event) => event.type === 'processes') || {}).count;
@@ -699,23 +742,35 @@ function backgroundBuilds() {
         const lastTargets = (result) => targetsOf(result).pop();
         const target = (view, name) => (view || []).find((entry) => entry.name === name) || {};
         const shape = (view) => (view || []).map((entry) => `${entry.name}${entry.fromXcode ? ' (Xcode)' : ''}`).join(', ');
+        const answers = (result) => events(result || {}, 'prepare answered');
 
-        report(events(results[0], 'prepare answered').length === 1 && !has(0, /background build/),
-            'with a debug session active a prepare request is answered and nothing is built');
+        // The first build: for the stand-in's request, with a debug session active.
+        const first = shells(results[0]);
+        report(has(0, /background build started: nothing is built yet/) && count(1) > 0,
+            'with nothing built, a prepare request starts a build, a debug session being active or not', `${count(1)} xcodebuild process(es) for the workspace's folder`);
+        report(first.length === 1 && first[0].includes(`-derivedDataPath ${quoted(folder)}`) && / CODE_SIGNING_ALLOWED=NO VSXCODE_EDITOR_BUILD=YES -IDEBuildingContinueBuildingAfterErrors=YES build-for-testing 2>&1$/.test(first[0])
+            && !/allowProvisioningUpdates/.test(first[0]),
+            "its command line is the editor's: unsigned, for testing, into the workspace's own folder", (first[0] || '').split(folder).join('<folder>').slice(0, 260));
+        const selectedXcode = spawnSync('xcode-select', ['-p'], { encoding: 'utf8' }).stdout.trim();
+        const ranUnder = (typed(results[0] || {}, 'shell')[0] || {}).developerDir;
+        report(selectedXcode !== '' && ranUnder === (process.env.DEVELOPER_DIR || selectedXcode), "it runs under the Xcode the window's language server came from, named in its environment", ranUnder ? path.basename(path.dirname(path.dirname(ranUnder))) : 'no DEVELOPER_DIR');
+        report(answers(results[0]).length === 0, 'the request is not answered while that build runs');
         const atStart = lastTargets(results[0]);
-        report(atStart !== undefined && atStart.length === 3 && atStart.every((entry) => entry.fromXcode === false),
-            'the three targets have the arguments VSXcode translates', shape(atStart));
-        report(has(1, /background build started: your build or run ended and the workspace changed meanwhile/) && count(2) > 0,
-            'the session changing to none starts the build that is owed', `${count(2)} xcodebuild process(es) for the build folder`);
+        report(atStart !== undefined && atStart.length === 5 && atStart.every((entry) => entry.fromXcode === false),
+            'the five targets have the arguments VSXcode translates', shape(atStart));
 
-        // The first build: its lines are new to the record.
-        const recorded = lastTargets(results[3]);
-        report(has(3, /background build ended: exit 0/) && events(results[3], 'notice').length === 2,
-            'when it ends two change notices go out: the one that makes open files look again, and the changed arguments\'',
-            logOf(3).filter((line) => /background build|build graph/.test(line)).join(' | ').slice(0, 220));
-        report(has(3, /\[xcode-arguments\]: build graph refreshed, 4 target\(s\), 3 with Xcode's arguments, changed/)
+        // Its end: the request is answered, and its lines are new to the record.
+        const recorded = lastTargets(results[2]);
+        report(has(2, /background build ended: exit 0/) && answers(results[2]).length === 2 && events(results[2], 'notice').length === 1,
+            "when it ends the request is answered, and the changed arguments bring one change notice, after which the stand-in's next request is answered too",
+            `${answers(results[2]).length} answer(s), ${events(results[2], 'notice').length} notice(s)`);
+        report(logOf(2).filter((line) => /background build started/.test(line)).length === 0 && !has(3, /background build started/),
+            'and no build follows: nothing changed that a build would take up');
+        report(has(2, /\[xcode-arguments\]: build graph refreshed, 6 target\(s\), 5 with Xcode's arguments, changed/)
             && target(recorded, MAIN).fromXcode === true && target(recorded, KIT).fromXcode === true && target(recorded, PROBE).fromXcode === false,
             "the targets the build compiled now have Xcode's own arguments, the one it didn't keeps the translation", shape(recorded));
+        report(target(recorded, TESTS).fromXcode === true && target(recorded, SUPPORT).fromXcode === true,
+            'among them the tests and the framework only they use: the build is one for testing', shape(recorded));
         const ofPackage = target(recorded, PACKAGE);
         report(same(ofPackage.sources, [GREETER, WORDS]) && ofPackage.fromXcode === true && same(ofPackage.tags, []) && (target(recorded, MAIN).dependencies || []).includes(PACKAGE)
             && !(target(recorded, KIT).dependencies || []).includes(PACKAGE),
@@ -723,89 +778,97 @@ function backgroundBuilds() {
             `${(ofPackage.sources || []).join(', ')}; ${MAIN} depends on ${(target(recorded, MAIN).dependencies || []).join(', ')}`);
         const caches = new Set((recorded || []).map((entry) => entry.moduleCache));
         report(caches.size === 1 && String([...caches][0]).startsWith(indexPathForWorkspace(root)), "every target, Xcode's arguments or not, uses the workspace's own module cache");
-        report(events(results[3], 'prepare answered').length === 1 && !has(3, /background build started/) && !has(4, /background build started/),
-            'the prepare request that follows the changed arguments is answered, and no build follows: nothing changed that a build would take up',
-            `${events(results[3], 'prepare answered').length} request(s) answered`);
         const kept = readRecord(recordPath);
         const keptFor = Object.keys(kept.folders['Debug-iphonesimulator'] || {}).map((key) => key.split('\t').slice(0, 2).join('/')).sort();
-        report(same(keptFor, [`VSXcodeCheck/${KIT}`, `VSXcodeCheck/${MAIN}`, PACKAGE].sort()), "the lines are kept in the scheme's build folder, in a file named for this workspace",
-            `${path.relative(schemeFolder, recordPath)}: ${keptFor.join(', ')}`);
+        report(same(keptFor, [`VSXcodeCheck/${KIT}`, `VSXcodeCheck/${MAIN}`, `VSXcodeCheck/${SUPPORT}`, `VSXcodeCheck/${TESTS}`, PACKAGE].sort()),
+            "the lines are kept in the editor's build folder, in a file named for this workspace", `${path.relative(indexPathForWorkspace(root), recordPath)}: ${keptFor.join(', ')}`);
+        report(fs.existsSync(stamp), 'and the build has left its stamp beside that folder', path.relative(indexPathForWorkspace(root), stamp));
 
-        // The second: its lines say what the record holds.
+        // The second: a request with the stamp there is answered at once; the owed build's lines say what the record holds.
         // The name and the notice travel on different connections: which of the two the stand-in gets first is open.
-        const first = names(6);
-        const notice = events(results[6], 'notice')[0];
-        const after = notice && first.length > 0 && Math.abs(notice.at - first[0].at) < 200 ? first.map((event) => event.at - first[0].at) : [];
-        report(has(6, /background build ended: exit 0/) && events(results[6], 'notice').length === 1 && !has(6, /build graph refreshed/),
+        const named1 = names(4);
+        const notice = events(results[4], 'notice')[0];
+        const after = notice && named1.length > 0 && Math.abs(notice.at - named1[0].at) < 200 ? named1.map((event) => event.at - named1[0].at) : [];
+        report(has(4, /background build started: the build output is older than the workspace/) && has(4, /background build ended: exit 0/)
+            && answers(results[4]).length === 1 && (answers(results[4])[0].ms || 0) < 1000,
+            'after a saved file, a request is answered at once and one build brings the output up to date beside the reply', `${(answers(results[4])[0] || {}).ms} ms`);
+        report(events(results[4], 'notice').length === 1 && !has(4, /build graph refreshed/),
             'a build whose lines say what is kept brings one change notice and no refresh',
-            logOf(6).filter((line) => /background build|build graph/.test(line)).join(' | ').slice(0, 200));
-        report(first.length === 3 && first.every((event) => event.document === USES) && after[1] >= 200 && after[1] < 700 && after[2] >= 900 && after[2] < 2000
-            && events(results[6], 'prepare asked').length === 0,
+            logOf(4).filter((line) => /background build|build graph/.test(line)).join(' | ').slice(0, 200));
+        report(named1.length === 3 && named1.every((event) => event.document === USES) && after[1] >= 200 && after[1] < 700 && after[2] >= 900 && after[2] < 2000,
             'and with no prepare request following, the active document is named three times: at once, 250 ms and 1 s later',
-            `${first.length} time(s), ${after.map((ms) => `+${ms} ms`).join(', ')}`);
+            `${named1.length} time(s), ${after.map((ms) => `+${ms} ms`).join(', ')}`);
 
         // The stand-in gets the name before the notice it belongs to (the notice comes over the socket), so the first
         // name prepares nothing; the one 250 ms later finds the notice taken and brings the prepare request.
-        const second = names(9);
-        const gap = second.length > 1 ? second[1].at - second[0].at : -1;
-        report(has(9, /background build ended: exit 0/) && events(results[9], 'notice').length === 1 && second.length === 2 && gap >= 200 && gap < 700
-            && events(results[9], 'prepare answered').length === 1,
+        const named2 = names(6);
+        const gap = named2.length > 1 ? named2[1].at - named2[0].at : -1;
+        report(has(6, /background build ended: exit 0/) && events(results[6], 'notice').length === 1 && named2.length === 2 && gap >= 200 && gap < 700
+            && answers(results[6]).length === 2,
             'a name that arrives before its notice prepares nothing, the next one brings the prepare request, and it is not named a third time',
-            `${second.length} time(s), +${gap} ms, ${events(results[9], 'prepare answered').length} request(s) answered`);
-        report(!has(4, /build graph refreshed/) && events(results[4], 'notice').length === 0, 'the saved file itself brought no refresh and no notice');
+            `${named2.length} time(s), +${gap} ms, ${answers(results[6]).length} request(s) answered`);
+        report(!has(3, /build graph refreshed/) && events(results[3], 'notice').length === 0, 'the saved file itself brought no refresh and no notice');
 
         // The project file changes what VSXcode translates for the main target.
-        const translatedAgain = lastTargets(results[10]);
+        const translatedAgain = lastTargets(results[7]);
         report(target(translatedAgain, MAIN).fromXcode === false && (target(translatedAgain, MAIN).conditions || []).includes('EXTRA')
             && target(translatedAgain, KIT).fromXcode === true && target(translatedAgain, PACKAGE).fromXcode === true
-            && has(10, /build graph refreshed, 4 target\(s\), 2 with Xcode's arguments, changed/),
+            && has(7, /build graph refreshed, 6 target\(s\), 4 with Xcode's arguments, changed/),
             'a project-file change that alters a target\'s flags puts its translation back, and leaves the other targets Xcode\'s arguments',
             `${shape(translatedAgain)}; ${(target(translatedAgain, MAIN).conditions || []).join(' ')}`);
-        const compiledAgain = lastTargets(results[12]);
-        report(has(12, /background build started: your build or run ended and the workspace changed meanwhile/) && target(compiledAgain, MAIN).fromXcode === true
+        const compiledAgain = lastTargets(results[8]);
+        report(has(8, /background build started: the build output is older than the workspace/) && target(compiledAgain, MAIN).fromXcode === true
             && (target(compiledAgain, MAIN).conditions || []).includes('EXTRA'),
             "until the next build has compiled the target: then Xcode's arguments are back, with the change",
             `${shape(compiledAgain)}; ${(target(compiledAgain, MAIN).conditions || []).join(' ')}`);
 
-        const failed = logOf(15).find((line) => /background build ended/.test(line)) || '';
-        report(/background build ended: exit 65 after [\d.]+ s: .*UsesKit\.swift:\d+:\d+: error: cannot convert value of type 'String' to specified type 'Int'/.test(failed),
-            "a build that fails names the first error of its output in VSXcode's log", failed.replace(root, '<workspace>').slice(0, 220));
+        // A function body that does not compile in the second target, a function added beside it and used by the main
+        // one. The window is closed with the files as they are, so what the server answered can be tried on them.
+        const failed = logOf(11).find((line) => /background build ended/.test(line)) || '';
+        report(/background build ended: exit 65 after [\d.]+ s: .*Kit\.swift:\d+:\d+: error: cannot convert value of type 'Int' to expected argument type 'String'/.test(failed),
+            "a build that fails names the first error of its output in VSXcode's log", failed.split(root).join('<workspace>').slice(0, 220));
+        const afterFailure = target(lastTargets(results[11]), MAIN);
+        const checked = Array.isArray(afterFailure.arguments)
+            ? spawnSync('xcrun', ['swiftc', '-typecheck', ...afterFailure.arguments], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 300000 })
+            : { status: null, stderr: 'the stand-in saw no arguments for the main target' };
+        report(afterFailure.fromXcode === true && checked.status === 0 && fs.readFileSync(path.join(root, USES), 'utf8') === usesWhisper,
+            "after that one failed build the main target's arguments, as the build server answers them, type-check with a use of the new function: the build went on past the error",
+            `exit ${checked.status}${checked.status === 0 ? '' : `: ${(checked.stderr || '').split('\n').filter((line) => /error/.test(line)).slice(0, 2).join(' | ').split(root).join('<workspace>').slice(0, 200)}`}`);
+        // Back as they were, while no window is open.
+        fs.writeFileSync(path.join(root, KIT_FILE), sources[KIT_FILE]);
+        fs.writeFileSync(path.join(root, USES), sources[USES]);
 
         // ── A second activation: the lines kept by the first serve from the first answer on ──
         // The package's objects, wherever this Xcode puts them: one is rewritten when the package's file is compiled.
         const objects = [];
-        const walk = (folder) => {
-            for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
-                const full = path.join(folder, entry.name);
+        const walk = (dir) => {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
                 if (entry.isDirectory()) { walk(full); } else if (entry.name.endsWith('.o') && full.includes('VSXcodeCheckPackage.build')) { objects.push(full); }
             }
         };
-        walk(path.join(schemeFolder, 'Build', 'Intermediates.noindex'));
-        const inParts = (file) => [base, SCHEME, path.relative(schemeFolder, file)];
+        walk(path.join(folder, 'Build', 'Intermediates.noindex'));
+        const inParts = (file) => [folder, path.relative(folder, file)];
         // From here a build waits at its end: it has compiled what changed and printed the lines.
         fs.writeFileSync(afterMarker, '');
         const again = runSteps(workspace, [
             /*  0 */ { kind: 'activate' },
             // A save that changes code: the compiler leaves an object file alone whose contents a save doesn't change.
             /*  1 */ change(GREETER, `${sources[GREETER]}public let vsxcodeCheckSaved = 1\n`),
-            /*  2, 3 */ ...sessionEnds(STARTED),
-            /*  4 */ { kind: 'file', untilNewer: { files: objects.map(inParts), than: path.join(root, GREETER) } },
-            /*  5 */ { kind: 'file', write: sentinel },
-            /*  6 */ { kind: 'processes', named },
-            /*  7 */ clean,
-            /*  8 */ { kind: 'processes', named },
-            /*  9 */ { kind: 'file', exists: [recordParts, [base, SCHEME]] },
-            /* 10 */ saved(3),
-            /* 11, 12 */ ...sessionEnds(STARTED),
-            /* 13 */ { kind: 'file', untilNewer: { files: objects.map(inParts), than: path.join(root, 'Kit/Kit.swift') } },
-            /* 14 */ { kind: 'processes', named },
-            /* 15 */ { kind: 'deactivate' },
-            /* 16 */ { kind: 'processes', named }
+            /*  2 */ ask(STARTED),
+            /*  3 */ { kind: 'file', untilNewer: { files: objects.map(inParts), than: path.join(root, GREETER) }, timeoutMs: 180000 },
+            /*  4 */ { kind: 'file', write: sentinel },
+            /*  5 */ { kind: 'processes', named },
+            /*  6 */ clean,
+            /*  7 */ { kind: 'processes', named },
+            /*  8 */ { kind: 'file', exists: [[recordPath], [folder]] },
+            /*  9 */ { kind: 'deactivate' }
         ], {
             timeoutMs: 420000,
-            languageClient: { debugSession: true, activeDocument: USES, prepareAtStart: 1, watchGone: sentinel }
+            // No debug session here: Clean DerivedData refuses to run during one.
+            languageClient: { activeDocument: USES, watchGone: sentinel }
         });
-        noCrash(again, 'background builds, the second activation');
+        noCrash(again, "the editor's builds, the second activation");
         logOf = (index) => (again[index] && again[index].log) || [];
         has = (index, pattern) => logOf(index).some((line) => pattern.test(line));
         count = (index) => (((again[index] || {}).events || []).find((event) => event.type === 'processes') || {}).count;
@@ -813,122 +876,159 @@ function backgroundBuilds() {
         const served = targetsOf(again[0])[0];
         report(target(served, MAIN).fromXcode === true && (target(served, MAIN).conditions || []).includes('EXTRA') && target(served, KIT).fromXcode === true
             && same(target(served, PACKAGE).sources, [GREETER, WORDS]) && target(served, PROBE).fromXcode === false
-            && has(0, /serves .* from VSXcode's build server: 4 target\(s\), 3 with Xcode's arguments for simulator/),
-            "a second activation serves Xcode's arguments and the package's target from its first answer", shape(served));
+            && has(0, /serves .* from VSXcode's build server: 6 target\(s\), 5 with Xcode's arguments for simulator/),
+            "a second activation serves Xcode's arguments and the package's target from its first answer, read from the editor's folder", shape(served));
+        report(answers(again[2]).length === 1 && (answers(again[2])[0].ms || 0) < 1000 && has(2, /background build started: the build output is older than the workspace/),
+            'with the stamp of the window before, its request is answered at once, and the owed build starts beside the reply', `${(answers(again[2])[0] || {}).ms} ms`);
 
-        const sequence = (again[7] || {}).sequence || [];
+        const sequence = (again[6] || {}).sequence || [];
         const stopped = sequence.findIndex((entry) => /log: .*background build stopped after [\d.]+ s: the language support stops/.test(entry));
         const gone = sequence.indexOf('gone');
         const linesRead = (line) => Number((/the language support stops; (\d+) driver line\(s\) read/.exec(line || '') || [])[1]);
         const read = linesRead(sequence[stopped]);
-        const compiled = ((again[4] || {}).events || []).find((event) => event.type === 'newer') || {};
-        report(count(6) > 0 && stopped !== -1 && gone !== -1 && stopped < gone,
-            'Clean DerivedData stops the running build before it deletes the build folder', `${count(6)} process(es) before; stopped at ${stopped}, deleted at ${gone} of ${sequence.length}`);
+        const compiled = ((again[3] || {}).events || []).find((event) => event.type === 'newer') || {};
+        report(count(5) > 0 && stopped !== -1 && gone !== -1 && stopped < gone,
+            "Clean DerivedData stops the running build before it deletes the editor's folder", `${count(5)} process(es) before; stopped at ${stopped}, deleted at ${gone} of ${sequence.length}`);
         report(compiled.found === true && read >= 1, "that build had compiled the package's changed file and printed its driver line, which the stopped build's log line counts",
             `${read} driver line(s) read`);
-        const left = ((again[9] || {}).events || []).find((event) => event.type === 'exists') || { found: [] };
-        report(count(8) === 0 && !fs.existsSync(path.join(...sentinel)) && same(left.found, [false, false]),
-            'when the command returns no xcodebuild runs for the build folder, and neither the folder nor the kept arguments are there: a stopped build files nothing',
-            `${count(8)} process(es); the file ${left.found[0] ? 'exists' : 'is gone'}, the folder ${left.found[1] ? 'exists' : 'is gone'}`);
-        const afterClean = lastTargets(again[7]);
-        report(same(events(again[7]).filter((event) => ['stop', 'starting', 'started'].includes(event.what)).map((event) => event.what), ['stop', 'starting', 'started'])
-            && afterClean !== undefined && afterClean.length === 3 && afterClean.every((entry) => entry.fromXcode === false),
-            'one new start follows, back on the translated arguments', `${events(again[7]).map((event) => event.what).join(', ')}; ${shape(afterClean)}`);
+        const left = ((again[8] || {}).events || []).find((event) => event.type === 'exists') || { found: [] };
+        report(count(7) === 0 && !fs.existsSync(path.join(...sentinel)) && same(left.found, [false, false]) && !fs.existsSync(stamp),
+            'when the command returns no xcodebuild runs for the folder, and neither the folder, the kept arguments nor the stamp are there: a stopped build files nothing',
+            `${count(7)} process(es); the file ${left.found[0] ? 'exists' : 'is gone'}, the folder ${left.found[1] ? 'exists' : 'is gone'}`);
+        const afterClean = lastTargets(again[6]);
+        report(same(events(again[6]).filter((event) => ['stop', 'starting', 'started'].includes(event.what)).map((event) => event.what), ['stop', 'starting', 'started'])
+            && afterClean !== undefined && afterClean.length === 5 && afterClean.every((entry) => entry.fromXcode === false),
+            'one new start follows, back on the translated arguments', `${events(again[6]).map((event) => event.what).join(', ')}; ${shape(afterClean)}`);
 
-        report(has(12, /background build started/) && count(14) > 0 && has(15, /background build stopped after [\d.]+ s: the language support stops/) && count(16) === 0,
-            "the extension's deactivate stops a running build, and no xcodebuild runs for the build folder afterwards", `${count(14)} then ${count(16)} process(es)`);
-        const lastRead = linesRead(logOf(15).find((line) => /background build stopped/.test(line)));
-        report(lastRead >= 1 && !fs.existsSync(recordPath), 'and the lines that build had printed are not kept: nothing is filed once the stop has begun', `${lastRead} driver line(s) read`);
-        const ownWrites = ['Kit/Kit.swift', USES, GREETER, PROJECT_FILE, 'VSXcodeCheck.xcodeproj/project.xcworkspace'];
-        report(written([stored, ...results, ...again], ownWrites).length === 0, "and nothing but the check's own saves and xcodebuild's own folder is written in the workspace",
-            written([stored, ...results, ...again], ownWrites).join(', '));
+        // ── A third: the extension's deactivate stops a running build ──
+        const last = runSteps(workspace, [
+            /* 0 */ { kind: 'activate', untilLog: STARTED, timeoutMs: 120000 },
+            /* 1 */ { kind: 'file', untilNewer: { files: objects.map(inParts), than: path.join(root, GREETER) }, timeoutMs: 240000 },
+            /* 2 */ { kind: 'processes', named },
+            /* 3 */ { kind: 'deactivate' },
+            /* 4 */ { kind: 'processes', named }
+        ], { timeoutMs: 420000, languageClient: { activeDocument: USES, prepareAtStart: 1 } });
+        noCrash(last, "the editor's builds, the third activation");
+        const lastLog = (index) => (last[index] && last[index].log) || [];
+        const lastCount = (index) => (((last[index] || {}).events || []).find((event) => event.type === 'processes') || {}).count;
+        const lastStopped = lastLog(3).find((line) => /background build stopped after [\d.]+ s: the language support stops/.test(line));
+        report(lastLog(0).some((line) => /background build started: nothing is built yet/.test(line)) && lastCount(2) > 0 && lastStopped !== undefined && lastCount(4) === 0,
+            "the extension's deactivate stops a running build, and no xcodebuild runs for the folder afterwards", `${lastCount(2)} then ${lastCount(4)} process(es)`);
+        report(linesRead(lastStopped) >= 1 && !fs.existsSync(recordPath) && !fs.existsSync(stamp),
+            'neither the lines it had printed nor a stamp are kept: nothing is filed once the stop has begun, and a stopped build leaves no stamp', `${linesRead(lastStopped)} driver line(s) read`);
+
+        const ownWrites = [KIT_FILE, USES, GREETER, FIXTURE_PROJECT_FILE, 'VSXcodeCheck.xcodeproj/project.xcworkspace'];
+        report(written([...results, ...again, ...last], ownWrites).length === 0, "and nothing but the check's own saves and xcodebuild's own folder is written in the workspace",
+            written([...results, ...again, ...last], ownWrites).join(', '));
+        report(same(checkFolders(), before), "none of it went into the user's own build folders", checkFolders().filter((name) => !before.includes(name)).join(', '));
     } finally {
         fs.rmSync(marker, { force: true });
         fs.rmSync(afterMarker, { force: true });
-        // Made by this run: there was no folder of the name before.
-        fs.rmSync(schemeFolder, { recursive: true, force: true });
     }
 }
 
-// ── My Mac: background builds once a build of the user's has signed the app ──
+// ── A scheme that cannot be built for testing ──
 
-function backgroundBuildsForMyMac() {
-    console.log('background builds for My Mac');
-    // The Xcode 27 app fixture builds for the Mac. Its scheme's build folder is a real one, named for the scheme.
+function schemeNotBuiltForTesting() {
+    console.log('a scheme that cannot be built for testing');
+    const { workspace, root, sources } = fixtureWorkspace();
+    // The fixture's scheme with its entry not built for testing and no tests: xcodebuild refuses it for that action.
+    const scheme = sources[FIXTURE_SCHEME_FILE];
+    const withoutTests = replaceOnce(scheme.replace(/ *<Testables>[\s\S]*<\/Testables>\n/, ''), 'buildForTesting = "YES"', 'buildForTesting = "NO"');
+    workspace.write(FIXTURE_SCHEME_FILE, withoutTests);
+    const [open] = runSteps(workspace, [{ kind: 'activate', untilLog: '\\[xcode-arguments\\]: build graph refreshed', timeoutMs: 300000 }],
+        { timeoutMs: 420000, languageClient: { prepareAtStart: 1 } });
+    noCrash([open], 'a scheme not built for testing');
+    const commands = shells(open);
+    const log = open.log || [];
+    report(/<Testables>/.test(scheme) && !/<Testables>/.test(withoutTests), "the fixture's scheme names its tests, and the variant none");
+    report(commands.length === 2 && / build-for-testing 2>&1$/.test(commands[0]) && / build 2>&1$/.test(commands[1]) && commands[0].replace(' build-for-testing 2>&1', '') === commands[1].replace(' build 2>&1', ''),
+        "refused for testing, the same command runs with the Build button's action", commands.map((line) => line.split(' ').slice(-2).join(' ')).join(' | '));
+    report(log.some((line) => /cannot be built for testing/.test(line)) && log.some((line) => /background build ended: exit 0/.test(line)) && events(open, 'prepare answered').length >= 1,
+        'the log says so, that build succeeds, and the request is answered', log.filter((line) => /background build|cannot be built/.test(line)).map((line) => line.replace(/^.*\[language\] /, '')).join(' | ').slice(0, 240));
+    const view = events(open, 'view').map((event) => event.targets).pop() || [];
+    const fromXcode = view.filter((entry) => entry.fromXcode).map((entry) => entry.name).sort();
+    report(fromXcode.includes('VSXcodeCheckMain') && fromXcode.includes('VSXcodeCheckKit') && !fromXcode.includes('VSXcodeCheckTests'),
+        "its modules come from that build: the targets it compiled have Xcode's arguments, the tests none", fromXcode.join(', '));
+    report(fs.existsSync(editorBuildStampPath(root, FIXTURE_SCHEME, 'simulator')), 'and it leaves the stamp');
+}
+
+// ── The Mac and a device: the same build, unsigned ──
+
+function editorBuildsForMacAndDevice() {
+    console.log("the editor's build for My Mac and for a device");
+    // The Xcode 27 app fixture builds for the Mac and for iOS. Nothing of it goes into a folder of the user's.
     const SCHEME = 'SwiftUISample';
-    const schemeFolder = derivedDataPathForScheme(SCHEME);
-    if (fs.existsSync(schemeFolder)) {
-        console.log(`  NOTE  ${schemeFolder} exists already, so these cases are left out: the check builds into and deletes only a folder it made`);
-        return;
-    }
+    const userFolder = derivedDataPathForScheme(SCHEME);
+    const userFolderBefore = fs.existsSync(userFolder);
     const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-language-support-')));
     const workspace = { root, statePath: path.join(root, '..', `${path.basename(root)}-state.json`) };
     const write = (relative, contents) => {
         fs.mkdirSync(path.dirname(path.join(root, relative)), { recursive: true });
         fs.writeFileSync(path.join(root, relative), contents);
     };
-    // Signed to run locally: with the fixture's placeholder team a build without the provisioning flag cannot sign.
-    const fixture = fs.readFileSync(path.join(__dirname, 'fixtures', 'pbxproj', 'xcode27-swiftui.txt'), 'utf8');
-    const TEAM = 'DEVELOPMENT_TEAM = ABCDE12345;';
-    write(`${SCHEME}.xcodeproj/project.pbxproj`, fixture.split(TEAM).join('DEVELOPMENT_TEAM = ""; CODE_SIGN_IDENTITY = "-";'));
+    // The fixture as it is, its placeholder team included: an unsigned build needs none.
+    write(`${SCHEME}.xcodeproj/project.pbxproj`, fs.readFileSync(path.join(__dirname, 'fixtures', 'pbxproj', 'xcode27-swiftui.txt'), 'utf8'));
     write(`${SCHEME}/${SCHEME}App.swift`, `import SwiftUI\n\n@main\nstruct ${SCHEME}App: App {\n    var body: some Scene {\n        WindowGroup {\n            ContentView()\n        }\n    }\n}\n`);
-    const view = (text) => `import SwiftUI\n\nstruct ContentView: View {\n    var body: some View {\n        Text("${text}")\n    }\n}\n`;
-    write(`${SCHEME}/ContentView.swift`, view('Hello'));
+    write(`${SCHEME}/ContentView.swift`, 'import SwiftUI\n\nstruct ContentView: View {\n    var body: some View {\n        Text("Hello")\n    }\n}\n');
     workspaces.push(workspace);
-    const STARTED = 'background build started';
+    const folder = editorDerivedDataPath(root);
     const ENDED = 'background build ended';
-    const NOT_YET = 'nothing is built in the background for My Mac yet';
-    const shells = (result) => typed(result, 'shell').map((event) => event.commandLine);
-    const logged = (result, text) => (result.log || []).filter((line) => line.includes(text)).length;
-    try {
-        report(fixture.split(TEAM).length === 3, "the fixture names its placeholder team in both of the target's configurations");
-        // Nothing built: My Mac is picked, and the stand-in asks to prepare after the notice the pick brings.
-        // Each of these steps ends once the log gives the reason: the checks before a start take a moment.
-        let results = run(workspace, [
-            { kind: 'activate' },
-            { kind: 'command', id: 'vsxcode.sidebar.selectSimulator', inputs: ['My Mac'], untilLog: NOT_YET, timeoutMs: 60000 }
-        ], { prepareOnNotice: true });
-        noCrash(results, 'My Mac, nothing built');
-        const picked = results[1] || {};
-        const stored = (JSON.parse(fs.readFileSync(workspace.statePath, 'utf8')).buildTaskConfig || {});
-        report(stored.destinationType === 'mac' && stored.schemeName === SCHEME, 'My Mac is the stored selection for the fixture', `${stored.destinationType}, ${stored.schemeName}`);
-        report(events(picked, 'prepare answered').length === 1 && shells(picked).length === 0 && logged(picked, STARTED) === 0 && logged(picked, NOT_YET) === 1,
-            'with nothing built for My Mac a prepare request is answered, nothing is built, and the log says once why',
-            `${events(picked, 'prepare answered').length} answer(s), ${shells(picked).length} shell command(s), ${logged(picked, NOT_YET)} reason line(s)`);
 
-        // A build of the user's: the Build task's command line for the selection, which signs the app. It goes without
-        // the provisioning flag here, which makes no difference to what is built for a project with no team.
-        const own = buildCommandLine(stored).replace(' -allowProvisioningUpdates', '');
-        const built = spawnSync('/bin/zsh', ['-c', own], { cwd: root, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 300000 });
-        const signature = path.join(schemeFolder, 'Build', 'Products', 'Debug', `${SCHEME}.app`, 'Contents', '_CodeSignature', 'CodeResources');
-        report(builtAppSignaturePath(stored) === signature, 'the signature is looked for where the Build command leaves it', builtAppSignaturePath(stored));
-        report(built.status === 0 && fs.existsSync(signature), 'the Build command for My Mac builds the fixture and signs its app', `exit ${built.status}`);
+    // Nothing built: My Mac is picked, and the stand-in asks to prepare after the notice the pick brings.
+    let results = run(workspace, [
+        { kind: 'activate' },
+        { kind: 'command', id: 'vsxcode.sidebar.selectSimulator', inputs: ['My Mac'], untilLog: ENDED, timeoutMs: 300000 },
+        // The system can finish registering the app after the build has exited, so VSXcode takes it out of the
+        // registry when the build ends and once more 3 s later: the window stays open that long.
+        { kind: 'wait', ms: 4000 }
+    ], { prepareOnNotice: true });
+    noCrash(results, 'My Mac, nothing built');
+    const picked = results[1] || {};
+    const stored = (JSON.parse(fs.readFileSync(workspace.statePath, 'utf8')).buildTaskConfig || {});
+    report(stored.destinationType === 'mac' && stored.schemeName === SCHEME, 'My Mac is the stored selection for the fixture', `${stored.destinationType}, ${stored.schemeName}`);
+    const forMac = shells(picked);
+    report(forMac.length === 1 && forMac[0].includes(`-destination 'platform=macOS'`) && forMac[0].includes(`-derivedDataPath ${quoted(folder)}`) && / CODE_SIGNING_ALLOWED=NO /.test(forMac[0])
+        && !/allowProvisioningUpdates/.test(forMac[0]),
+        "with nothing built for My Mac, a prepare request starts the editor's build: the same command, unsigned, for the Mac", (forMac[0] || '').split(folder).join('<folder>').slice(0, 240));
+    // The stand-in asks at every notice: the first request is the one that waited, the one after the build's lines finds the output current.
+    const macBuilt = (picked.log || []).map((line) => /background build ended: exit 0 after ([\d.]+) s/.exec(line)).find(Boolean);
+    const macAnswers = events(picked, 'prepare answered');
+    report(macBuilt !== undefined && macAnswers.length >= 1 && macAnswers[0].ms >= Number(macBuilt[1]) * 1000 - 500,
+        'it ends with exit 0, and the request that waited for it is answered then', `the build took ${macBuilt ? macBuilt[1] : '?'} s, the request ${macAnswers[0] ? macAnswers[0].ms : '?'} ms`);
+    const app = path.join(folder, 'Build', 'Products', 'Debug', `${SCHEME}.app`);
+    const record = registeredAppsRecordPath(folder);
+    const registered = fs.existsSync(record) ? fs.readFileSync(record, 'utf8').split('\n').filter(Boolean) : [];
+    report(fs.existsSync(app) && !fs.existsSync(path.join(app, 'Contents', '_CodeSignature')) && fs.existsSync(editorBuildStampPath(root, SCHEME, 'mac')),
+        "the app is in the workspace's own folder, unsigned, and the build has left its stamp");
+    // Asked of the system as an app is looked up, for this one app's bundle id: the copies it names. (The registry's own
+    // dump can list the path again a few seconds later, as a record it will not launch, so the dump is not what is asked.)
+    const bundleId = spawnSync('plutil', ['-extract', 'CFBundleIdentifier', 'raw', path.join(app, 'Contents', 'Info.plist')], { encoding: 'utf8' }).stdout.trim();
+    const lookedUp = spawnSync('osascript', ['-l', 'JavaScript', '-e',
+        `ObjC.import('AppKit'); const urls = $.NSWorkspace.sharedWorkspace.URLsForApplicationsWithBundleIdentifier(${JSON.stringify(bundleId)}); const found = []; for (let n = 0; n < urls.count; n++) { found.push(ObjC.unwrap(urls.objectAtIndex(n).path)); } JSON.stringify(found)`],
+        { encoding: 'utf8' });
+    let namedCopies;
+    try { namedCopies = JSON.parse(lookedUp.stdout); } catch { namedCopies = undefined; }
+    report(registered.length === 1 && registered[0] === app && bundleId !== '' && Array.isArray(namedCopies) && !namedCopies.includes(app),
+        "the build's own record names the app it registered, and the system no longer names that copy for the app's bundle id",
+        `${registered.length} path(s) in the record; ${Array.isArray(namedCopies) ? `${namedCopies.length} copy(ies) named` : `no answer: ${(lookedUp.stderr || '').trim().slice(0, 120)}`}`);
 
-        // A file changes, the window opens again and the stand-in asks to prepare at its start.
-        write(`${SCHEME}/ContentView.swift`, view('Hello again'));
-        results = run(workspace, [{ kind: 'activate', untilLog: ENDED, timeoutMs: 180000 }], { prepareAtStart: 1 });
-        noCrash(results, 'My Mac, a signed app');
-        const [after] = results;
-        const commands = after ? shells(after) : [];
-        report(commands.length === 1 && logged(after, STARTED) === 1 && (after.log || []).some((line) => /background build ended: exit 0 after/.test(line)),
-            'with the app signed, a prepare request brings one background build, which ends with exit 0',
-            `${commands.length} shell command(s); ${(after && after.log || []).filter((line) => /background build (started|ended)/.test(line)).map((line) => line.replace(/^.*background build /, '')).join(' | ').slice(0, 160)}`);
-        report(commands.length === 1 && commands[0] === own && !/allowProvisioningUpdates/.test(commands[0]) && /-destination 'platform=macOS'/.test(commands[0]),
-            "its command line is the Build task's own for My Mac, with no provisioning flag");
-        report(after !== undefined && events(after, 'prepare answered').length === 1 && logged(after, NOT_YET) === 0, 'the request was answered, and the log gives no reason against building');
-
-        // The signature goes: a build of the user's has not signed what is there.
-        fs.rmSync(path.dirname(signature), { recursive: true, force: true });
-        write(`${SCHEME}/ContentView.swift`, view('Hello once more'));
-        results = run(workspace, [{ kind: 'activate', untilLog: NOT_YET, timeoutMs: 60000 }], { prepareAtStart: 1 });
-        noCrash(results, 'My Mac, the signature gone');
-        const [unsigned] = results;
-        report(unsigned !== undefined && events(unsigned, 'prepare answered').length === 1 && shells(unsigned).length === 0 && logged(unsigned, STARTED) === 0 && logged(unsigned, NOT_YET) === 1,
-            "with the app's signature gone nothing is built, and the log says once why",
-            unsigned ? `${shells(unsigned).length} shell command(s), ${logged(unsigned, NOT_YET)} reason line(s)` : 'no result');
-    } finally {
-        fs.rmSync(schemeFolder, { recursive: true, force: true });
-    }
+    // A device: no phone is there, and none is needed. The selection is stored as a device pick stores it.
+    const state = JSON.parse(fs.readFileSync(workspace.statePath, 'utf8'));
+    state.buildTaskConfig = { ...state.buildTaskConfig, destinationType: 'device', isPhysicalDevice: true, simulatorDevice: 'My iPhone', simulatorUdid: '00000000-0000000000000002', deviceIdentifier: 'A0000000-0000-0000-0000-000000000002' };
+    fs.writeFileSync(workspace.statePath, JSON.stringify(state));
+    results = run(workspace, [{ kind: 'activate', untilLog: ENDED, timeoutMs: 300000 }], { prepareAtStart: 1 });
+    noCrash(results, 'a device, nothing built');
+    const [device] = results;
+    const forDevice = shells(device);
+    report(forDevice.length === 1 && forDevice[0].includes(`-destination 'generic/platform=iOS'`) && / CODE_SIGNING_ALLOWED=NO /.test(forDevice[0]) && !/00000000-0000000000000002|A0000000/.test(forDevice[0]),
+        'for a device the same build runs for any iOS device: the phone is not named, and need not be there', (forDevice[0] || '').split(folder).join('<folder>').slice(0, 240));
+    report((device.log || []).some((line) => /background build ended: exit 0 after/.test(line)) && events(device, 'prepare answered').length === 1
+        && fs.existsSync(path.join(folder, 'Build', 'Products', 'Debug-iphoneos')) && fs.existsSync(editorBuildStampPath(root, SCHEME, 'device')),
+        "it ends with exit 0 in the same folder, beside the Mac's products, and the request is answered then");
+    const view = events(device, 'view').map((event) => event.targets).pop() || [];
+    report(view.length > 0 && view.every((entry) => /-apple-ios[\d.]+$/.test(entry.triple || '')), "the target is served for the device's triple", view.map((entry) => entry.triple).join(', '));
+    report(fs.existsSync(userFolder) === userFolderBefore, "and nothing went into the scheme's folder among the user's own build folders");
 }
 
 function packageMode() {
@@ -959,8 +1059,9 @@ function main() {
         coreData();
         besideTheSwiftExtension();
         cleanDerivedData();
-        backgroundBuilds();
-        backgroundBuildsForMyMac();
+        editorBuilds();
+        schemeNotBuiltForTesting();
+        editorBuildsForMacAndDevice();
         packageMode();
     } finally {
         for (const workspace of workspaces) {

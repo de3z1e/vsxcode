@@ -30,7 +30,7 @@ import { buildPackageSwift, formatPackageDependencyEntry } from './generators/pa
 import { listAvailableSimulators, listPhysicalDevices, devicectlInstall, checkDeviceReady, getMyMacDestination, listSimulatorAppProcesses, waitForNewSimulatorAppProcess, createDeviceServicesQuestion } from './utils/simulator';
 import { findDeviceSymbols, deviceSupportFolderName, prepareDeviceSupport, PrepareAbortedError } from './utils/deviceSupport';
 import type { SimulatorAppQuery, SimulatorAppProcess, PhysicalDevice } from './utils/simulator';
-import { getDestinationType, builtAppPath, derivedDataBasePath, indexPathForWorkspace } from './utils/destination';
+import { getDestinationType, builtAppPath, derivedDataBasePath, editorDerivedDataPath, indexPathForWorkspace } from './utils/destination';
 import { detectXcodeToolchain, revealSimulator, canPrepareDeviceSupport, needsNewerXcodeForJSON } from './utils/xcodeToolchain';
 import type { XcodeToolchain } from './utils/xcodeToolchain';
 import {
@@ -54,7 +54,7 @@ import {
     pruneStaleDerivedSources
 } from './utils/coreDataCodegen';
 import { XcodeBuildTaskProvider, TASK_TYPE } from './providers/taskProvider';
-import { backgroundBuildAllowed, backgroundBuildCommandLine } from './generators/buildTasks';
+import { editorBuildCommandLine } from './generators/buildTasks';
 import { UserActivity } from './utils/userActivity';
 import { resolveProductName } from './utils/productName';
 import { SWIFT_EXTENSION_ID, restoreSwiftExtensionServer, swiftExtensionWatchWanted, watchSwiftExtension } from './providers/swiftExtensionWatch';
@@ -1716,13 +1716,11 @@ export function activate(context: vscode.ExtensionContext): void {
             extensionVersion: (context.extension.packageJSON as { version: string }).version,
             userActivity,
             // Read when a build is about to start, as the selection is.
-            backgroundBuild: (testTarget) => {
+            editorBuild: () => {
                 const config = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
-                return config && backgroundBuildCommandLine(config, testTarget);
-            },
-            backgroundBuildAllowed: async () => {
-                const config = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
-                return config ? backgroundBuildAllowed(config, { exists: fs.existsSync, servicesUsable: deviceServicesUsable }) : { allowed: true };
+                return config && {
+                    commandLineFor: (action, skipPackageUpdates) => editorBuildCommandLine(config, editorDerivedDataPath(workspaceFolder.uri.fsPath), action, skipPackageUpdates)
+                };
             },
             log
         });
@@ -2924,26 +2922,18 @@ export function activate(context: vscode.ExtensionContext): void {
                 }
                 return;
             }
-            // One use of the build folder from before the flow's Build task to its return: between that task's end and
-            // the console task's start the app is installed from the build output with no task alive.
-            const run = userActivity.begin('use');
-            try {
-                if (run.ready) {
-                    await run.ready;
-                }
-                switch (getDestinationType(config)) {
-                    case 'device':
-                        await buildAndDebugPhysicalDevice(config);
-                        break;
-                    case 'mac':
-                        await buildAndDebugMac(config);
-                        break;
-                    case 'simulator':
-                        await buildAndDebugSimulator(config);
-                        break;
-                }
-            } finally {
-                run.end(true);
+            // The flow's own tasks bracket their builds; installing and running use the user's build folder, which
+            // nothing of the editor's touches.
+            switch (getDestinationType(config)) {
+                case 'device':
+                    await buildAndDebugPhysicalDevice(config);
+                    break;
+                case 'mac':
+                    await buildAndDebugMac(config);
+                    break;
+                case 'simulator':
+                    await buildAndDebugSimulator(config);
+                    break;
             }
         }
     );
@@ -3010,15 +3000,14 @@ export function activate(context: vscode.ExtensionContext): void {
                 hasDerivedSources = (await fsp.stat(derivedSourcesTree)).isDirectory();
             } catch { /* no codegen tree for this workspace */ }
 
-            // In in-memory mode the index SourceKit-LSP keeps for this workspace is derived state too.
+            // What VSXcode keeps for this workspace's editor: the editor's own build folder and the index SourceKit-LSP
+            // keeps. Looked for in either mode: a window in package mode can find a tree an earlier one left.
             const inMemory = languageMode === 'in-memory';
             const indexTree = indexPathForWorkspace(projectRoot);
             let hasIndex = false;
-            if (inMemory) {
-                try {
-                    hasIndex = (await fsp.stat(indexTree)).isDirectory();
-                } catch { /* no index for this workspace yet */ }
-            }
+            try {
+                hasIndex = (await fsp.stat(indexTree)).isDirectory();
+            } catch { /* nothing kept for this workspace's editor yet */ }
             if (schemeDirs.length === 0 && !hasDerivedSources && !hasIndex) {
                 vscode.window.showInformationMessage('VSXcode DerivedData is already clean.');
                 return;
@@ -3037,18 +3026,17 @@ export function activate(context: vscode.ExtensionContext): void {
                     ...(hasIndex ? [indexTree] : [])
                 ])
             );
-            const totalBytes = [...sizes.values()].reduce((sum, b) => sum + b, 0);
-            // What belongs to this workspace alone: the codegen tree and, in in-memory mode, the index.
-            const workspaceSizes = [hasDerivedSources ? sizes.get(derivedSourcesTree) : undefined, hasIndex ? sizes.get(indexTree) : undefined]
-                .filter((bytes): bytes is number => bytes !== undefined);
-            const derivedSourcesBytes = workspaceSizes.length === 0 ? undefined : workspaceSizes.reduce((sum, bytes) => sum + bytes, 0);
-            // Both picks also wipe those, so both carry their bytes.
+            const derivedSourcesBytes = hasDerivedSources ? sizes.get(derivedSourcesTree) : undefined;
+            const schemesBytes = schemeDirs.map((dir) => sizes.get(path.join(base, dir))).filter((bytes): bytes is number => bytes !== undefined);
+            // Every pick also wipes the codegen tree, so each carries its bytes.
             const withDerivedSourcesBytes = (bytes: number | undefined): number | undefined =>
                 bytes === undefined && derivedSourcesBytes === undefined
                     ? undefined
                     : (bytes ?? 0) + (derivedSourcesBytes ?? 0);
 
-            type CleanPick = vscode.QuickPickItem & { schemes: string[]; bytes: number | undefined; noun: string };
+            // The user's builds and the editor's are apart, so each pick removes only what it names: cleaning a scheme
+            // to mend one's own build leaves the editor its modules and index, and the editor's tree is a pick of its own.
+            type CleanPick = vscode.QuickPickItem & { schemes: string[]; editor: boolean; bytes: number | undefined; noun: string };
             const picks: CleanPick[] = [];
             if (currentScheme) {
                 const bytes = withDerivedSourcesBytes(sizes.get(path.join(base, currentScheme)));
@@ -3057,29 +3045,49 @@ export function activate(context: vscode.ExtensionContext): void {
                     description: bytes === undefined ? undefined : formatBytes(bytes),
                     detail: path.join(base, currentScheme),
                     schemes: [currentScheme],
+                    editor: false,
                     bytes,
                     noun: `scheme "${currentScheme}"`,
                 });
             }
+            if (hasIndex) {
+                // After the selected scheme's own pick; first where that scheme has no build folder of the user's.
+                // In in-memory mode the codegen tree is the editor's too, and is named with the rest; in package mode it is
+                // the generated package's, and only said to be regenerated.
+                const withCodegen = hasDerivedSources && inMemory;
+                const bytes = withDerivedSourcesBytes(sizes.get(indexTree));
+                picks.push({
+                    label: withCodegen ? "Clean the Editor's Build Folder, Index and Core Data Codegen" : "Clean the Editor's Build Folder and Index",
+                    description: bytes === undefined ? undefined : formatBytes(bytes),
+                    detail: indexTree,
+                    schemes: [],
+                    editor: true,
+                    bytes,
+                    noun: withCodegen ? "the editor's build folder, index and Core Data codegen" : "the editor's build folder and index",
+                });
+            }
             if (schemeDirs.length > 1 || (!currentScheme && schemeDirs.length > 0)) {
+                const bytes = withDerivedSourcesBytes(schemesBytes.length === 0 ? undefined : schemesBytes.reduce((sum, value) => sum + value, 0));
                 picks.push({
                     label: `Clean All Schemes (${schemeDirs.length})`,
-                    description: sizes.size === 0 ? undefined : formatBytes(totalBytes),
+                    description: bytes === undefined ? undefined : formatBytes(bytes),
                     detail: base,
                     schemes: schemeDirs,
-                    bytes: sizes.size === 0 ? undefined : totalBytes,
+                    editor: false,
+                    bytes,
                     noun: schemeDirs.length === 1 ? `scheme "${schemeDirs[0]}"` : `all ${schemeDirs.length} schemes`,
                 });
             }
             if (picks.length === 0) {
-                // No scheme folder: the pick names what this workspace has.
+                // Neither a scheme's folder nor anything of the editor's: the codegen tree alone.
                 picks.push({
-                    label: hasIndex ? (hasDerivedSources ? 'Clean Editor Index and Core Data Codegen' : 'Clean Editor Index') : 'Clean Core Data Codegen',
+                    label: 'Clean Core Data Codegen',
                     description: derivedSourcesBytes === undefined ? undefined : formatBytes(derivedSourcesBytes),
-                    detail: hasIndex ? indexTree : derivedSourcesTree,
+                    detail: derivedSourcesTree,
                     schemes: [],
+                    editor: false,
                     bytes: derivedSourcesBytes,
-                    noun: hasIndex ? (hasDerivedSources ? "the editor's index and Core Data codegen" : "the editor's index") : 'Core Data codegen',
+                    noun: 'Core Data codegen',
                 });
             }
             const pick = picks.length === 1
@@ -3089,12 +3097,12 @@ export function activate(context: vscode.ExtensionContext): void {
 
             const sizeNote = pick.bytes === undefined ? '' : ` This frees ${formatBytes(pick.bytes)}.`;
             const codegenNote = hasDerivedSources ? ' Core Data codegen will be regenerated automatically.' : '';
-            const indexNote = hasIndex ? " The editor's index will be rebuilt." : '';
-            const confirmed = await vscode.window.showWarningMessage(
-                `Delete DerivedData for ${pick.noun}?${sizeNote} The next build will start from scratch.${codegenNote}${indexNote}`,
-                { modal: true },
-                'Delete'
-            );
+            const question = pick.editor
+                ? `Delete ${pick.noun} of this workspace?${sizeNote}`
+                    + (inMemory ? ' The editor builds and indexes again.' : ' A window in in-memory mode left them; this window does not use them.')
+                    + ` Your own build folders stay.${hasDerivedSources && !inMemory ? codegenNote : ''}`
+                : `Delete DerivedData for ${pick.noun}?${sizeNote} The next build will start from scratch.${codegenNote}`;
+            const confirmed = await vscode.window.showWarningMessage(question, { modal: true }, 'Delete');
             if (confirmed !== 'Delete') { return; }
 
             // Re-check: a build or test run can start while the prompts are up.
@@ -3103,22 +3111,25 @@ export function activate(context: vscode.ExtensionContext): void {
                 return;
             }
 
+            const deletions = async (): Promise<void> => {
+                for (const scheme of pick.schemes) {
+                    await fsp.rm(path.join(base, scheme), { recursive: true, force: true });
+                }
+                if (hasDerivedSources) {
+                    await fsp.rm(derivedSourcesTree, { recursive: true, force: true });
+                }
+                if (pick.editor) {
+                    await fsp.rm(indexTree, { recursive: true, force: true });
+                }
+            };
             try {
                 await vscode.window.withProgress(
                     { location: vscode.ProgressLocation.Notification, title: 'Cleaning DerivedData…' },
-                    // In in-memory mode SourceKit-LSP holds the index and reads the codegen tree: it is stopped for the
-                    // deletions and started again after them, which also generates the classes anew.
-                    () => restartLanguageSupport(async () => {
-                        for (const scheme of pick.schemes) {
-                            await fsp.rm(path.join(base, scheme), { recursive: true, force: true });
-                        }
-                        if (hasDerivedSources) {
-                            await fsp.rm(derivedSourcesTree, { recursive: true, force: true });
-                        }
-                        if (hasIndex) {
-                            await fsp.rm(indexTree, { recursive: true, force: true });
-                        }
-                    })
+                    // In in-memory mode SourceKit-LSP holds the index, reads the codegen tree and a build of the editor's
+                    // may be writing into its folder: for a deletion of any of these the language support is stopped and
+                    // started again afterwards, which also generates the classes anew. A scheme's folder alone is the
+                    // user's, which nothing of the editor's reads: the editor goes on as it is.
+                    () => (pick.editor || hasDerivedSources ? restartLanguageSupport(deletions) : deletions())
                 );
             } catch (error) {
                 const message = (error as { message?: string }).message || String(error);
@@ -3126,9 +3137,9 @@ export function activate(context: vscode.ExtensionContext): void {
                 return;
             }
             log(`[clean-derived-data] removed ${pick.schemes.length} scheme tree(s) under ${base}` +
-                (hasDerivedSources ? ' and the Core Data codegen tree' : '') + (hasIndex ? " and the editor's index" : ''));
+                (hasDerivedSources ? ' and the Core Data codegen tree' : '') + (pick.editor ? " and the editor's build folder and index" : ''));
             const freed = pick.bytes === undefined ? '' : ` — freed ${formatBytes(pick.bytes)}`;
-            vscode.window.showInformationMessage(`Cleaned DerivedData for ${pick.noun}${freed}.`);
+            vscode.window.showInformationMessage(pick.editor ? `Cleaned ${pick.noun}${freed}.` : `Cleaned DerivedData for ${pick.noun}${freed}.`);
             if (hasDerivedSources && !inMemory) {
                 // The live manifest points at absolute paths inside the wiped tree. In in-memory mode the new start covers it.
                 regeneratePackageSwift('[clean-derived-data]');

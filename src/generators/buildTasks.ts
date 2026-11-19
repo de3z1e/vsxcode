@@ -2,7 +2,7 @@ import * as path from 'path';
 
 import type { BuildTaskConfig } from '../types/interfaces';
 import { devBundleIdOverrideArgs } from '../utils/bundleId';
-import { builtAppPath, derivedDataShellPathForScheme, getDestinationType, productDirForDestination, xcodebuildDestinationFlags } from '../utils/destination';
+import { builtAppPath, derivedDataShellPathForScheme, editorBuildDestination, getDestinationType, productDirForDestination, xcodebuildDestinationFlags } from '../utils/destination';
 import { currentXcodeToolchain, revealSimulatorCommand } from '../utils/xcodeToolchain';
 import type { XcodeToolchain } from '../utils/xcodeToolchain';
 
@@ -33,6 +33,38 @@ function appBundleShellPath(config: BuildTaskConfig): string {
 
 export function buildCommandLine(config: BuildTaskConfig): string {
     return buildLine(config, true);
+}
+
+/** One argument of a zsh command line, whatever it holds: a workspace's name can carry spaces, quotes, `$` and glob characters. */
+function shellQuoted(text: string): string {
+    return `'${text.replace(/'/g, `'\\''`)}'`;
+}
+
+/** The two actions an editor build can run: the one that also builds what only tests use, and the Build button's. */
+export type EditorBuildAction = 'build-for-testing' | 'build';
+
+/**
+ * The build VSXcode runs for the editor: the project as it is, unsigned, into the workspace's own build folder, one
+ * shape for a simulator, a device and the Mac. It signs nothing and installs nothing, so it carries neither the
+ * provisioning flag nor the Dev Bundle ID override of the user's commands. `VSXCODE_EDITOR_BUILD` reaches the
+ * project's script phases, which may skip themselves by it; continuing after errors keeps a target that fails from
+ * holding back the modules of the others. `skipPackageUpdates` takes the packages from the cache, for a second try
+ * where they could not be fetched.
+ */
+export function editorBuildCommandLine(config: BuildTaskConfig, derivedData: string, action: EditorBuildAction, skipPackageUpdates: boolean = false): string {
+    return [
+        'set -eo pipefail; xcodebuild',
+        `-project ${shellQuoted(config.projectFile)}`,
+        `-scheme ${shellQuoted(config.schemeName)}`,
+        '-configuration Debug',
+        `-destination ${shellQuoted(editorBuildDestination(config))}`,
+        `-derivedDataPath ${shellQuoted(derivedData)}`,
+        'CODE_SIGNING_ALLOWED=NO',
+        'VSXCODE_EDITOR_BUILD=YES',
+        '-IDEBuildingContinueBuildingAfterErrors=YES',
+        ...(skipPackageUpdates ? ['-skipPackageUpdates'] : []),
+        `${action} 2>&1`
+    ].join(' ');
 }
 
 function buildLine(config: BuildTaskConfig, provisioning: boolean): string {

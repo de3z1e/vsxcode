@@ -1,7 +1,9 @@
 // No vscode import: scripts/prepare-check.js runs this in plain Node.
 import { spawn } from 'child_process';
 import * as fs from 'fs';
+import * as path from 'path';
 
+import type { EditorBuildAction } from '../generators/buildTasks';
 import type { UserActivityKind } from '../utils/userActivity';
 
 export interface BackgroundBuildResult {
@@ -18,20 +20,27 @@ const KILL_AFTER_MS = 500;
  * about 150 ms late (91 to 154 ms measured, alone, in a burst and under load), so a short build can end first.
  */
 const LATE_REPORT_MS = 1000;
+/**
+ * How long after a Mac build's end its apps are taken out of the system's registry once more. The build registers
+ * its app as its last step, and the system can finish that after the build has exited: taken out in that moment, the
+ * app was named by the system afterwards in one of three runs, and never when it was taken out two seconds or more
+ * after the exit.
+ */
+const REGISTERED_LATE_MS = 3000;
 
 /**
  * Runs a build's command line the way the tasks run theirs (`/bin/zsh -c`, a process group of its own). What it
  * prints goes to `onOutput` as it arrives, and is dropped without one. Aborting the signal stops it as a task is
  * stopped: SIGTERM to the group, SIGKILL half a second later. Resolves only once the process is gone, so whoever
- * stopped it may start a build of their own.
+ * stopped it may start a build of their own. `environment` is what the build runs in, the host's own without it.
  */
-export function runBackgroundBuild(commandLine: string, cwd: string, signal: AbortSignal, onOutput?: (bytes: Buffer) => void): Promise<BackgroundBuildResult> {
+export function runBackgroundBuild(commandLine: string, cwd: string, signal: AbortSignal, onOutput?: (bytes: Buffer) => void, environment?: NodeJS.ProcessEnv): Promise<BackgroundBuildResult> {
     return new Promise((resolve) => {
         if (signal.aborted) {
             resolve({ exitCode: null, stopped: true });
             return;
         }
-        const child = spawn('/bin/zsh', ['-c', commandLine], { cwd, env: process.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        const child = spawn('/bin/zsh', ['-c', commandLine], { cwd, env: environment ?? process.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
         // Read in any case: an unread pipe would stall the build once it is full.
         const take = (bytes: Buffer): void => {
             try {
@@ -81,50 +90,59 @@ export interface BuildOutput {
     ended(): { errors: readonly string[]; driverLines: number };
 }
 
-/** The build to run in the background now. */
+/** The build to run for the editor now. */
 export interface BackgroundBuild {
+    /**
+     * The command line that builds for testing. It also tells this build from one for another selection: another
+     * project, scheme or destination gives another line.
+     */
     commandLine: string;
-    /** Which of the Build button's two actions it runs. */
-    action: 'build' | 'build-for-testing';
-    /** Where its products go: an entry there is output of an earlier build, to use until this one has ended. */
-    productsFolder: string;
+    /** The command line for an action, with or without updating the packages first. */
+    commandLineFor(action: EditorBuildAction, skipPackageUpdates: boolean): string;
+    /** The scheme: one that could not be built for testing keeps the Build button's action. */
+    scheme: string;
+    /** The file that says such a build has compiled something or succeeded, for this scheme and kind of destination. */
+    stamp: string;
+    /** For the Mac: where the build records the apps it registered with the system. */
+    registeredApps?: string;
 }
 
 export interface PrepareOptions {
-    /** The build for the stored selection; nothing when there is none to run (no selection, My Mac, a device). */
+    /** The build for the stored selection; nothing when there is none to run (no selection). */
     build(): BackgroundBuild | undefined;
     /** The build's working directory: the workspace folder. */
     cwd: string;
-    /** Whether something of the user's builds into the output or runs from it right now. */
+    /** Whether a build or a test run of the user's is under way right now. */
     busy(): boolean;
     /** Whether Xcode is set up; no build can run before that. */
     firstLaunchComplete(): Promise<boolean>;
-    /**
-     * Whether this build may start now, where its destination sets conditions (My Mac and a device: something of the
-     * user's built and signed there, a device whose development services are usable). Asked after the first-launch
-     * check; it can take seconds, so a request that has output to use is answered before it. Without it, yes.
-     */
-    allowed?: (build: BackgroundBuild) => Promise<boolean>;
-    /** A build no request waited for ended, or one of the user's did: open files are to look at the output again. */
+    /** A build no request waited for ended: open files are to look at the output again. */
     lookAgain(): void;
     log(message: string): void;
     /** Asked when a build starts: reads what that build prints. */
     output?: () => BuildOutput;
+    /** What the build runs in: the Xcode the window's language server came from. The host's own environment without it. */
+    environment?: () => NodeJS.ProcessEnv | undefined;
     /** In place of `runBackgroundBuild`, for the check. */
-    run?: (commandLine: string, cwd: string, signal: AbortSignal, onOutput?: (bytes: Buffer) => void) => Promise<BackgroundBuildResult>;
-    /** In place of a look into the products folder, for the check. */
-    hasOutput?: (productsFolder: string) => boolean;
+    run?: (commandLine: string, cwd: string, signal: AbortSignal, onOutput?: (bytes: Buffer) => void, environment?: NodeJS.ProcessEnv) => Promise<BackgroundBuildResult>;
+    /** In place of the stamp files on disk, for the check. */
+    stamps?: { has(file: string): boolean; leave(file: string): void };
+    /** In place of taking a Mac build's apps out of the system's registry, for the check. */
+    unregister?: (recordFile: string) => Promise<void>;
     /** In place of the time a late report gets, for the check. */
     lateReportMs?: number;
+    /** In place of the time after which a Mac build's apps are taken out of the registry once more, for the check. */
+    registeredLateMs?: number;
 }
 
 export interface Prepare {
     /**
-     * What one prepare request of SourceKit-LSP waits for. Answered at once while something of the user's is under
-     * way, while the output is current, when there is no build to run, and when output of an earlier build exists:
-     * what a start depends on (Xcode set up, the destination's conditions) is then asked beside the reply, and an
-     * owed build brings the output up to date, after which open files look again. Only with nothing built yet does
-     * the request wait: for those checks and for the build. Never rejects.
+     * What one prepare request of SourceKit-LSP waits for. Answered at once while the output is current, when there
+     * is no build to run, and when an earlier build has left its stamp: an owed build then brings the output up to
+     * date beside the reply, after which open files look again. Without a stamp the request waits for a build that
+     * runs to its end, also across a build of the user's that comes in between, and is answered when that build has
+     * ended, whatever its outcome. For a build that compiled nothing it waits once in a window: after it, a request
+     * for the same command is answered at once and the build is tried again beside the reply. Never rejects.
      */
     prepare(): Promise<void>;
     /** How many prepare requests there have been. */
@@ -135,19 +153,21 @@ export interface Prepare {
      * another selection) is never taken for a build's doing.
      */
     changed(watched?: boolean): void;
-    /** Something of the user's is about to start: a running build is stopped, and `ready` resolves once its process is gone. */
+    /** A build or test run of the user's is about to start: a running build is stopped, and `ready` resolves once its process is gone. */
     userStarting(): { ready: Promise<void>; token: number };
     /** It ended; `token` is what `userStarting` gave, missing for one that began before this coordinator. */
     userEnded(kind: UserActivityKind, token: number | undefined, ranToItsEnd: boolean): void;
-    /** Looks whether a build is owed now that less of the user's may be under way; a debug session's end asks this. */
+    /** Looks whether a build is owed now that nothing of the user's may be under way. */
     settle(): void;
     /** Stops a running build; resolves once its process is gone. Requests are answered at once from then on. */
     dispose(): Promise<void>;
 }
 
 interface Running {
-    /** Whether no request waits for it: open files look again when it ends. */
+    /** Whether no request started it: open files look again when it ends. */
     owed: boolean;
+    /** The selection it builds for: its build's command line for testing. */
+    key: string;
     controller: AbortController;
     /** Why it was stopped, for the log. */
     stopReason?: string;
@@ -155,25 +175,93 @@ interface Running {
     done: Promise<void>;
 }
 
-function hasEntries(folder: string): boolean {
+const diskStamps = {
+    has(file: string): boolean {
+        try {
+            return fs.statSync(file).isFile();
+        } catch {
+            return false;
+        }
+    },
+    leave(file: string): void {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, `${new Date().toISOString()}\n`);
+    }
+};
+
+const LSREGISTER = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
+
+/**
+ * Takes the apps a Mac build registered with the system out of its registry again: the paths are read from the
+ * build's own record, one a line. Every Mac build registers its app, and the system may open the copy registered
+ * last; the editor's unsigned copy must not be that one. Never rejects.
+ */
+export async function unregisterApps(recordFile: string): Promise<void> {
+    let text: string;
     try {
-        return fs.readdirSync(folder).length > 0;
+        text = await fs.promises.readFile(recordFile, 'utf8');
     } catch {
-        return false;
+        // No record: the build registered nothing.
+        return;
+    }
+    for (const app of text.split('\n').filter((line) => line.trim() !== '')) {
+        await new Promise<void>((resolve) => {
+            const child = spawn(LSREGISTER, ['-u', app], { stdio: 'ignore' });
+            child.on('close', () => resolve());
+            child.on('error', () => resolve());
+        });
     }
 }
 
+/**
+ * What xcodebuild prints when it refuses a scheme for an action before building anything. A scheme that names
+ * something to run but is not set up for the action gets "Failed to build project … with scheme …" (it "is not
+ * configured for testing", or its tests' host is not found). One that holds nothing at all for the action has no
+ * destination for it either, and gets "Unable to find a destination matching the provided destination specifier".
+ * A simulator that is no longer there reads otherwise, "Unable to find a device matching …", and is no refusal of
+ * the scheme: the other action would wait xcodebuild's minute for it again.
+ */
+const REFUSED_SCHEME = /^xcodebuild: error: (?:Failed to build project .* with scheme |Unable to find a destination matching the provided destination specifier)/;
+/** A line that says a compiler ran. */
+const COMPILED = /^(SwiftDriver|SwiftEmitModule|SwiftCompile|CompileC) /;
+
+/** Reads a build's output for the two things the coordinator decides by. */
+function watchOutput(): { write(bytes: Buffer): void; compiled: boolean; refusedScheme: boolean } {
+    let rest = '';
+    const seen = {
+        compiled: false,
+        refusedScheme: false,
+        write(bytes: Buffer): void {
+            // Both patterns are ASCII at a line's start, so a character cut in two changes nothing.
+            const lines = (rest + bytes.toString('latin1')).split('\n');
+            rest = lines.pop() ?? '';
+            for (const line of lines) {
+                if (!seen.compiled && COMPILED.test(line)) {
+                    seen.compiled = true;
+                } else if (!seen.refusedScheme && REFUSED_SCHEME.test(line)) {
+                    seen.refusedScheme = true;
+                }
+            }
+        }
+    };
+    return seen;
+}
+
 const seconds = (milliseconds: number): string => `${(milliseconds / 1000).toFixed(1)} s`;
+/** How often one request looks again before it is answered as it is: each look answers or waits for something to end. */
+const MAX_TURNS = 20;
 
 /**
- * Decides when VSXcode builds in the background and what a prepare request waits for. The build output is current
+ * Decides when VSXcode builds for the editor and what a prepare request waits for. The build output is current
  * while no change has been counted since the last completed build started. A build starts for a prepare request, or
- * once when the user's activity ends with the output not current; never beside anything of the user's.
+ * once when a build of the user's ends with the output not current; never beside a build or test run of the user's.
  */
 export function createPrepare(options: PrepareOptions): Prepare {
     const run = options.run ?? runBackgroundBuild;
-    const hasOutput = options.hasOutput ?? hasEntries;
+    const stamps = options.stamps ?? diskStamps;
+    const unregister = options.unregister ?? unregisterApps;
     const lateReportMs = options.lateReportMs ?? LATE_REPORT_MS;
+    const registeredLateMs = options.registeredLateMs ?? REGISTERED_LATE_MS;
 
     let changes = 0;
     /** The count of changes the output is as new as; undefined before anything made it current. */
@@ -185,6 +273,43 @@ export function createPrepare(options: PrepareOptions): Prepare {
     let running: Running | undefined;
     let requests = 0;
     let disposed = false;
+    /** The schemes that could not be built for testing and were built by the Build button's action: they keep it while the window is open. */
+    const buildOnly = new Set<string>();
+    /**
+     * The commands whose build ran to its end in this window compiling nothing (a missing destination, packages that
+     * cannot be resolved): no file changes what such a build comes to, so later ones run beside the reply.
+     */
+    const triedInVain = new Set<string>();
+    /** The requests that wait for the user's build or test run to end. */
+    const idleWaiters: Array<() => void> = [];
+    /** The second look at what a Mac build registered, which is still to come. */
+    let registeredLater: { timer: ReturnType<typeof setTimeout>; record: string } | undefined;
+
+    /** Takes a Mac build's apps out of the system's registry. Never rejects. */
+    const takeOut = async (record: string): Promise<void> => {
+        try {
+            await unregister(record);
+        } catch {
+            // Nothing of a build's outcome depends on it.
+        }
+    };
+    /**
+     * Now, and once more a little later: the system can finish registering an app after the build that registered
+     * it has exited, and what is taken out before that is back afterwards.
+     */
+    const takeOutRegistered = async (record: string): Promise<void> => {
+        await takeOut(record);
+        if (registeredLater) {
+            clearTimeout(registeredLater.timer);
+        }
+        const timer = setTimeout(() => {
+            registeredLater = undefined;
+            void takeOut(record);
+        }, registeredLateMs);
+        // Nothing waits for it: a host that has nothing else to do may end.
+        timer.unref?.();
+        registeredLater = { timer, record };
+    };
 
     const isCurrent = (): boolean => builtAt === changes;
     /** The build under way, read anew: after an await it may be another than before. */
@@ -197,6 +322,21 @@ export function createPrepare(options: PrepareOptions): Prepare {
             return undefined;
         }
     };
+    const stamped = (command: BackgroundBuild): boolean => {
+        try {
+            return stamps.has(command.stamp);
+        } catch {
+            return false;
+        }
+    };
+    const idle = (): Promise<void> => (options.busy() ? new Promise<void>((resolve) => { idleWaiters.push(resolve); }) : Promise.resolve());
+    const releaseIdle = (everyone: boolean): void => {
+        if (everyone || !options.busy()) {
+            for (const resolve of idleWaiters.splice(0)) {
+                resolve();
+            }
+        }
+    };
 
     const start = (command: BackgroundBuild, owed: boolean, why: string): Running => {
         const since = changes;
@@ -207,7 +347,7 @@ export function createPrepare(options: PrepareOptions): Prepare {
         const controller = new AbortController();
         const startedAt = Date.now();
         options.log(`[language] background build started: ${why}`);
-        const entry: Running = { owed, controller, done: Promise.resolve() };
+        const entry: Running = { owed, key: command.commandLine, controller, done: Promise.resolve() };
         // Before the build starts: whatever changes from here on changes while it runs.
         running = entry;
         // What reads the output never keeps a build from starting or its end from being taken in.
@@ -218,13 +358,60 @@ export function createPrepare(options: PrepareOptions): Prepare {
             output = undefined;
         }
         const reader = output;
-        entry.done = Promise.resolve().then(() => run(command.commandLine, options.cwd, controller.signal, reader && ((bytes) => reader.write(bytes)))).then(
-            (result) => result,
-            (error): BackgroundBuildResult => {
+        let environment: NodeJS.ProcessEnv | undefined;
+        try {
+            environment = options.environment?.();
+        } catch {
+            environment = undefined;
+        }
+        const once = async (commandLine: string): Promise<{ result: BackgroundBuildResult; compiled: boolean; refusedScheme: boolean }> => {
+            const seen = watchOutput();
+            const take = (bytes: Buffer): void => {
+                seen.write(bytes);
+                reader?.write(bytes);
+            };
+            let result: BackgroundBuildResult;
+            try {
+                result = await run(commandLine, options.cwd, controller.signal, take, environment);
+            } catch (error) {
                 options.log(`[language] background build could not run: ${(error as { message?: string }).message || String(error)}`);
-                return { exitCode: null, stopped: false };
+                result = { exitCode: null, stopped: false };
             }
-        ).then((result) => {
+            return { result, compiled: seen.compiled, refusedScheme: seen.refusedScheme };
+        };
+        /**
+         * The build, with its two second tries. A scheme xcodebuild refuses for testing before anything is compiled
+         * is built by the Build button's action; where the packages could not be resolved, once more from the cache.
+         */
+        const attempt = async (): Promise<{ result: BackgroundBuildResult; compiled: boolean }> => {
+            let action: EditorBuildAction = buildOnly.has(command.scheme) ? 'build' : 'build-for-testing';
+            let skipPackageUpdates = false;
+            let switched = false;
+            let last = await once(command.commandLineFor(action, skipPackageUpdates));
+            for (let tries = 0; tries < 2 && !last.result.stopped && !last.compiled; tries += 1) {
+                if (action === 'build-for-testing' && last.result.exitCode === 70 && last.refusedScheme) {
+                    options.log('[language] the scheme cannot be built for testing: the build goes on with the Build action');
+                    action = 'build';
+                    switched = true;
+                } else if (!skipPackageUpdates && last.result.exitCode === 74) {
+                    options.log('[language] the packages could not be fetched: the build tries once more without updating them');
+                    skipPackageUpdates = true;
+                } else {
+                    break;
+                }
+                last = await once(command.commandLineFor(action, skipPackageUpdates));
+            }
+            // Kept only once the other action got somewhere: a refusal of both says nothing about testing.
+            if (switched && !last.result.stopped && (last.compiled || last.result.exitCode === 0)) {
+                buildOnly.add(command.scheme);
+            }
+            return { result: last.result, compiled: last.compiled };
+        };
+        entry.done = Promise.resolve().then(attempt).then(async ({ result, compiled }) => {
+            if (command.registeredApps) {
+                // Whether the build ran to its end or was stopped: what it registered is not to be the copy the system opens.
+                await takeOutRegistered(command.registeredApps);
+            }
             if (running === entry) {
                 running = undefined;
             }
@@ -241,37 +428,51 @@ export function createPrepare(options: PrepareOptions): Prepare {
                 options.log(`[language] background build stopped after ${took}: ${entry.stopReason ?? 'it was stopped'}${read ? `; ${read.driverLines} driver line(s) read` : ''}`);
                 return;
             }
+            if (compiled || result.exitCode === 0) {
+                // From here a request is answered at once, in this window and the next.
+                triedInVain.delete(command.commandLine);
+                try {
+                    stamps.leave(command.stamp);
+                } catch (error) {
+                    options.log(`[language] the build's stamp could not be written: ${(error as { message?: string }).message || String(error)}`);
+                }
+            } else {
+                // No request waits for this command a second time in this window.
+                triedInVain.add(command.commandLine);
+            }
             const ownDoing = followUp && changes !== since && !changedOutside;
             builtAt = ownDoing ? changes : since;
             lastEnded = { at: Date.now(), followUp };
             // Its output is shown nowhere: a build that failed says why here.
-            const why = result.exitCode !== 0 && read && read.errors.length > 0 ? `: ${read.errors.join(' | ')}` : '';
-            options.log(`[language] background build ended: exit ${result.exitCode ?? 'unknown'} after ${took}${why}${ownDoing ? '; the workspace changed only while it ran, which is taken for the build\'s own doing' : ''}`);
+            const failed = result.exitCode !== 0 && read && read.errors.length > 0 ? `: ${read.errors.join(' | ')}` : '';
+            options.log(`[language] background build ended: exit ${result.exitCode ?? 'unknown'} after ${took}${failed}${ownDoing ? '; the workspace changed only while it ran, which is taken for the build\'s own doing' : ''}`);
             if (owed && !disposed) {
                 options.lookAgain();
             }
+        }).then(undefined, (error) => {
+            // Whatever went wrong in taking the build's end in: no build is held for running, and nobody waits for good.
+            if (running === entry) {
+                running = undefined;
+            }
+            options.log(`[language] the background build's end could not be taken in: ${(error as { message?: string }).message || String(error)}`);
         });
         return entry;
     };
 
-    /** Whether a build may start: Xcode is set up, and the destination's conditions hold. Takes a moment, or seconds; never rejects. */
+    /** Whether a build may start: Xcode is set up, and the selection is still the one asked for. Takes a moment; never rejects. */
     const mayStart = async (command: BackgroundBuild): Promise<boolean> => {
         try {
             if (!(await options.firstLaunchComplete())) {
                 return false;
             }
-            // Asked only for this command's selection, so an answer always belongs to the command it lets start.
-            if (build()?.commandLine !== command.commandLine) {
-                return false;
-            }
-            return options.allowed ? await options.allowed(command) : true;
+            return build()?.commandLine === command.commandLine;
         } catch (error) {
             options.log(`[language] whether to build in the background could not be asked: ${(error as { message?: string }).message || String(error)}`);
             return false;
         }
     };
 
-    /** Starts the owed build once the checks allow it; the state is read again after them, since they take a while. */
+    /** Starts the owed build once the check allows it; the state is read again after it, since it takes a while. */
     const startOwed = async (asked: BackgroundBuild, why: string): Promise<void> => {
         if (!(await mayStart(asked))) {
             return;
@@ -283,48 +484,69 @@ export function createPrepare(options: PrepareOptions): Prepare {
     };
 
     const settle = (): void => {
+        releaseIdle(false);
         const command = disposed || options.busy() || isCurrent() || running ? undefined : build();
         if (command) {
-            void startOwed(command, 'your build or run ended and the workspace changed meanwhile');
+            // The user's builds go into a folder of their own, so the reason is the one a request would give.
+            void startOwed(command, stamped(command) ? 'the build output is older than the workspace' : 'nothing is built yet');
         }
     };
 
     return {
         async prepare(): Promise<void> {
             requests += 1;
-            const asked = disposed || options.busy() || isCurrent() ? undefined : build();
-            if (!asked) {
-                return;
-            }
-            if (running) {
-                if (!running.owed) {
-                    await running.done;
+            // Each turn answers the request or waits for something to end, after which the state is looked at anew.
+            for (let turn = 0; turn < MAX_TURNS && !disposed; turn += 1) {
+                if (isCurrent()) {
+                    return;
                 }
-                return;
-            }
-            if (hasOutput(asked.productsFolder)) {
-                // Earlier output serves the editor meanwhile: answer now, and run the checks beside the reply.
-                void startOwed(asked, 'the build output is older than the workspace');
-                return;
-            }
-            // Nothing is built yet: the request waits for the build, and so for the checks before it.
-            if (!(await mayStart(asked))) {
-                return;
-            }
-            // Looked at again, in the step that starts a build: the checks took a moment.
-            const command = !disposed && !options.busy() && !isCurrent() ? build() : undefined;
-            if (!command || command.commandLine !== asked.commandLine) {
-                return;
-            }
-            // Another request may have started the build while this one asked.
-            const begun = runningNow();
-            if (begun) {
-                if (!begun.owed) {
-                    await begun.done;
+                const asked = build();
+                if (!asked) {
+                    return;
                 }
-                return;
+                const hasStamp = stamped(asked);
+                // Nothing to wait for: an earlier build left its stamp, or this command's build already came to nothing here.
+                const answersNow = hasStamp || triedInVain.has(asked.commandLine);
+                if (options.busy()) {
+                    if (answersNow) {
+                        // What an earlier build left serves meanwhile; the owed build follows the user's.
+                        return;
+                    }
+                    // Nothing is built yet: the editor's build comes after the user's, and the request waits for both.
+                    await idle();
+                    continue;
+                }
+                const current = runningNow();
+                if (current) {
+                    if (current.key !== asked.commandLine) {
+                        // A build for another selection is of no use to this one.
+                        current.stopReason = 'the selection changed';
+                        current.controller.abort();
+                        await current.done;
+                        continue;
+                    }
+                    if (answersNow && current.owed) {
+                        return;
+                    }
+                    await current.done;
+                    continue;
+                }
+                if (answersNow) {
+                    // Earlier output serves the editor meanwhile, or there is none to wait for: answer now, and run the
+                    // check and the build beside the reply.
+                    void startOwed(asked, hasStamp ? 'the build output is older than the workspace' : 'nothing is built yet');
+                    return;
+                }
+                // Nothing is built yet: the request waits for the build, and so for the check before it.
+                if (!(await mayStart(asked))) {
+                    return;
+                }
+                // Looked at again, in the step that starts a build: the check took a moment.
+                if (disposed || options.busy() || isCurrent() || runningNow()) {
+                    continue;
+                }
+                await start(asked, false, 'nothing is built yet').done;
             }
-            await start(command, false, 'nothing is built yet').done;
         },
         get requests(): number {
             return requests;
@@ -356,31 +578,33 @@ export function createPrepare(options: PrepareOptions): Prepare {
             if (!current) {
                 return { ready: Promise.resolve(), token };
             }
-            current.stopReason = 'your build or run starts';
+            current.stopReason = 'your build starts';
             current.controller.abort();
             return { ready: current.done, token };
         },
-        userEnded(kind: UserActivityKind, token: number | undefined, ranToItsEnd: boolean): void {
+        userEnded(): void {
             if (disposed) {
                 return;
             }
-            if (kind !== 'use') {
-                // The Build button's own build, with nothing changed since it began, did what a background build would do.
-                if (ranToItsEnd && token === changes && build()?.action === kind) {
-                    builtAt = changes;
-                }
-                options.lookAgain();
-            }
+            // The user's builds go into a folder of their own: nothing of the editor's changed by them.
             settle();
         },
         settle,
         async dispose(): Promise<void> {
             disposed = true;
+            releaseIdle(true);
             const current = running;
             if (current) {
                 current.stopReason = 'the language support stops';
                 current.controller.abort();
                 await current.done;
+            }
+            // The second look that is still to come is taken now: nothing runs after the stop.
+            const later = registeredLater;
+            if (later) {
+                registeredLater = undefined;
+                clearTimeout(later.timer);
+                await takeOut(later.record);
             }
         }
     };

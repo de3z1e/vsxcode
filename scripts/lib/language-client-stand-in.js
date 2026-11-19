@@ -35,6 +35,8 @@ module.exports = function standIn({ record, options, repo, root }) {
     let starts = 0;
     let processIds = 70000;
     let notices = 0;
+    /** The client that runs now: what a step of the harness asks to prepare. */
+    let current;
 
     /** A source as the checks name it: relative to the workspace, or `generated:<name>` for one outside it. */
     const named = (uri) => {
@@ -127,6 +129,7 @@ module.exports = function standIn({ record, options, repo, root }) {
             await this.view();
             this.process = serverProcess();
             this.running = true;
+            current = this;
             // As the library does once the server has answered `initialize`: the server takes the active document.
             for (const feature of this.features) {
                 if (typeof feature.resend === 'function') {
@@ -157,7 +160,9 @@ module.exports = function standIn({ record, options, repo, root }) {
                     swiftVersion: after(list, '-swift-version'),
                     conditions: list.filter((argument) => argument.startsWith('-D')).map((argument) => argument.slice(2)),
                     fromXcode: list.includes('-working-directory'),
-                    moduleCache: after(list, '-module-cache-path')
+                    moduleCache: after(list, '-module-cache-path'),
+                    // Whole only where a check asks: the lists are long.
+                    ...(options.fullArguments ? { arguments: list } : {})
                 });
             }
             record('language', { what: 'view', targets: seen });
@@ -178,6 +183,12 @@ module.exports = function standIn({ record, options, repo, root }) {
 
     return {
         LanguageClient,
+        /** A prepare request now, as SourceKit-LSP sends one before it type-checks a file; false when no client runs. */
+        prepareNow: () => {
+            if (!current || !current.running) { return false; }
+            current.prepare();
+            return true;
+        },
         RevealOutputChannelOn: { Never: 4 },
         ErrorAction: { Continue: 1, Shutdown: 2 },
         CloseAction: { DoNotRestart: 1, Restart: 2 },

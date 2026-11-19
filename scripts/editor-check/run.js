@@ -7,8 +7,9 @@
  * the user's extensions folder, and two development extensions, VSXcode from this repository and a small helper
  * (scripts/editor-check/helper) that runs a list of steps and writes what it saw. The user's own profile and
  * extensions are never touched. The workspace is a temp copy of the check's own project
- * (scripts/fixtures/background-build/), in a folder whose name holds glob characters: a main target whose one file
- * imports the second target and a local package, and a probe target with the files of the one-target fixture
+ * (scripts/fixtures/background-build/), in a folder whose name holds glob characters: a main target whose file
+ * imports the second target and a local package, unit tests with a module only they use, all of which build for iOS
+ * and the Mac, and a probe target for iOS alone with the files of the one-target fixture
  * (scripts/fixtures/build-server/), an Objective-C file and a file using a macro, whose deliberate errors no scheme
  * the check builds compiles. The second target's build waits in a script phase while a marker file outside the
  * workspace exists, so the check decides when a build ends.
@@ -37,27 +38,31 @@
  * By default it checks the in-memory mode, which a folder without a Package.swift of VSXcode's gets on a fit
  * toolchain, in ten scenarios:
  *  - A first open with nothing built, with the client library's message trace on (every message VSXcode's
- *    SourceKit-LSP client sends and receives, in the file VS Code keeps for the client's output channel). The first
- *    background build starts and waits, and the importing file has no diagnostics meanwhile; VSXcode's Build command
- *    stops that build before its own starts and ends with exit code 0, after which the importing file is clean with
- *    no edit and nothing more is built; the lines that Build printed give Xcode's own arguments to the targets it
- *    compiled and make the local package's target one of the build server's, so that at the window's end a file of
- *    the package gets hover on a type from the package's other file. The probe file gets the simulator branch's
- *    error and one hover result;
+ *    SourceKit-LSP client sends and receives, in the file VS Code keeps for the client's output channel). The
+ *    editor's first build starts and waits, and the importing file has no diagnostics meanwhile; VSXcode's Build
+ *    command stops that build before its own starts, and while the user's Build runs, in its own folder, the file
+ *    still has none: the request waits for a build of the editor's that runs to its end. The Build ends with exit
+ *    code 0; the editor's build then starts again in the workspace's own folder, after which the importing file is
+ *    clean with no edit and nothing more is built. The lines the editor's build printed give Xcode's own arguments to
+ *    the targets it compiled, the tests among them, and make the local package's target one of the build server's,
+ *    so that at the window's end a file of the package gets hover on a type from the package's other file; nothing
+ *    is kept of what the user's Build printed. A test file's import of a module only the tests use resolves. The
+ *    probe file gets the simulator branch's error and one hover result;
  *    go-to-definition on an SDK type opens a generated interface under VSXcode's own URI scheme; an Objective-C file
  *    gets hover; nothing about a file outside the folder is sent to the server; Expand Macro makes the server name
  *    its expansions, which open with their text; a file using a Core Data entity is type-checked against the class
  *    momc generates; a compilation condition added in the project file moves an error to the other branch of an
  *    `#if` while the build that change brought is still waiting, and a file created in the synchronized folder is
  *    served, with the same server process; a killed server comes back and answers again; a function added to the
- *    second target and used in the importing file resolves once a background build has ended; the workspace folder
- *    gets no Package.swift, .build or settings file; closing the window while a background build waits leaves no
- *    xcodebuild, ends SourceKit-LSP and removes the build server's folder; the index is kept under
- *    ~/Library/Developer/VSCode/Index.
- *  - A reopen, where the selection is already stored and the server starts beside the workspace setup: no request
- *    waits for a build, one build brings the output up to date, and open files are asked to look again after it.
- *    The arguments kept by the window before are served from the start. Before it opens, the check puts two Swift
- *    files where a remote package's checkout lies (under the scheme's build folder) and one elsewhere under that
+ *    second target and used in the importing file resolves once a build of the editor's has ended; the workspace
+ *    folder gets no Package.swift, .build or settings file; closing the window while a build of the editor's waits
+ *    leaves no xcodebuild, ends SourceKit-LSP and removes the build server's folder; the index and the editor's
+ *    build folder are kept under ~/Library/Developer/VSCode/Index.
+ *  - A reopen, where the selection is already stored and the server starts beside the workspace setup: with the
+ *    stamp a build of the window before left, no request waits for a build, one build brings the output up to date,
+ *    and open files are asked to look again after it. The arguments kept by the window before are served from the
+ *    start. Before it opens, the check puts two Swift files where a remote package's checkout lies (under the
+ *    editor's build folder) and one elsewhere under that
  *    folder, and adds a package target for the two to the kept arguments: the first gets hover on a type from the
  *    second through VSXcode's client, the file elsewhere gets none and nothing about it reaches the server. This
  *    window has the message trace on as well.
@@ -93,7 +98,10 @@
  *    in package mode: a project-file change and a device pick refresh the build graph and write nothing, and
  *    VSXcode's log holds no line about the Swift extension's settings, which is what shows, with that extension
  *    gone, that the pick stopped where the in-memory mode stops it (after the window before it, so that a pick of
- *    another kind of destination can't change what that one builds). Package
+ *    another kind of destination can't change what that one builds). The pick is My Mac, for which nothing is
+ *    built: the editor's build runs for the Mac, unsigned, into the same folder, and after it a file of the main
+ *    target shows the Mac branch's warning in place of the phone's, the importing file knows a function of the
+ *    second target, and the probe file, whose target builds for iOS alone, shows the device branch's error. Package
  *    mode, by an outdated manifest of VSXcode's the check puts in the folder, with no settings: Package.swift is
  *    regenerated, none of the Swift extension's settings is written, and VSXcode's log says why and holds no failed
  *    write.
@@ -103,9 +111,10 @@
  * the failing file's error in the Problems view, once and as the build tasks always reported it, which the Build
  * that succeeds takes away again.
  *
- * Both runs build for real into ~/Library/Developer/VSCode/DerivedData/VSXcodeCheckMain, the folder of the fixture's
- * scheme. The check refuses to run when a folder named VSXcodeCheck… is already there, and removes the ones its run
- * made.
+ * Both runs press VSXcode's Build, which builds for real into ~/Library/Developer/VSCode/DerivedData/VSXcodeCheckMain,
+ * the folder of the fixture's scheme among the user's own build folders. The check refuses to run when a folder
+ * named VSXcodeCheck… is already there, and removes the ones its run made. The editor's builds of the in-memory run
+ * go into the temp workspace's own folder under ~/Library/Developer/VSCode/Index, which is removed with the index.
  *
  * Usage: npm run test:editor                 in-memory mode
  *        npm run test:editor -- --package    package mode
@@ -136,9 +145,13 @@ const PROBE_SETTING = '"PRODUCT_BUNDLE_IDENTIFIER": "com.example.check.probe",';
 /** The file that imports the second target and the package, and the second target's file. */
 const USES = 'Main/UsesKit.swift';
 const KIT = 'Kit/Kit.swift';
+/** A test file: it imports a module that nothing but the tests use. */
+const TESTS_FILE = 'Tests/KitTests.swift';
+/** A file of the main target with an unused value in each branch of `#if os(macOS)`: the warning says which platform it is served for. */
+const PLATFORM = 'Main/Platform.swift';
 /** A file of the local package; the type it uses is declared in the package's other file. */
 const GREETER = 'VSXcodeCheckPackage/Sources/VSXcodeCheckPackage/Greeter.swift';
-/** What stands in for a remote package's checkout in the scheme's build folder, and a file beside it that is no checkout's. */
+/** What stands in for a remote package's checkout in the editor's build folder, and a file beside it that is no checkout's. */
 const CHECKOUT_ROOT = ['SourcePackages', 'checkouts', 'CheckedOut'];
 const CHECKOUT = [...CHECKOUT_ROOT, 'Sources', 'CheckedOut'];
 const CHECKOUT_MANIFEST = '// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(\n    name: "CheckedOut",\n    products: [.library(name: "CheckedOut", targets: ["CheckedOut"])],\n    targets: [.target(name: "CheckedOut")]\n)\n';
@@ -409,7 +422,12 @@ function prepare(installed) {
     // so they have to be where expected.
     const destination = require(path.join(REPO, 'out', 'utils', 'destination.js'));
     setup.indexRoot = destination.indexPathForWorkspace(setup.workspace);
-    // Where the in-memory windows build: the folder of the fixture's scheme, among the user's own build folders.
+    // Where the editor's builds of the workspace go: a folder of VSXcode's own, beside the workspace's index.
+    setup.editorDerivedData = destination.editorDerivedDataPath(setup.workspace);
+    if (path.dirname(setup.editorDerivedData) !== setup.indexRoot) {
+        throw new Error(`unexpected build folder ${setup.editorDerivedData}`);
+    }
+    // Where the user's own Build goes, which the check runs: the folder of the fixture's scheme, among the user's own build folders.
     setup.derivedDataBase = destination.derivedDataBasePath();
     setup.derivedData = destination.derivedDataPathForScheme(SCHEME);
     if (path.dirname(setup.derivedData) !== setup.derivedDataBase || path.basename(setup.derivedData) !== SCHEME) {
@@ -657,22 +675,22 @@ async function closeWindow(setup) {
 async function addCheckoutTarget(setup) {
     const { readRecord, recordFile, writeRecord } = require(path.join(REPO, 'out', 'buildServer', 'xcodeArguments.js'));
     const { workspaceKey } = require(path.join(REPO, 'out', 'utils', 'coreDataCodegen.js'));
-    const file = recordFile(setup.derivedData, workspaceKey(setup.workspace));
+    const file = recordFile(setup.editorDerivedData, workspaceKey(setup.workspace));
     const record = readRecord(file);
     const folder = record.folders['Debug-iphonesimulator'] || {};
     const local = Object.entries(folder).find(([key]) => key.startsWith('VSXcodeCheckPackage\tVSXcodeCheckPackage\t'));
     if (!local) {
         return `the window before kept no arguments for the local package's target in ${path.basename(file)}`;
     }
-    const files = Object.keys(CHECKOUT_FILES).map((name) => path.join(setup.derivedData, ...CHECKOUT, name));
+    const files = Object.keys(CHECKOUT_FILES).map((name) => path.join(setup.editorDerivedData, ...CHECKOUT, name));
     for (const [name, text] of Object.entries(CHECKOUT_FILES)) {
-        fs.mkdirSync(path.join(setup.derivedData, ...CHECKOUT), { recursive: true });
-        fs.writeFileSync(path.join(setup.derivedData, ...CHECKOUT, name), text);
+        fs.mkdirSync(path.join(setup.editorDerivedData, ...CHECKOUT), { recursive: true });
+        fs.writeFileSync(path.join(setup.editorDerivedData, ...CHECKOUT, name), text);
     }
     // As a checkout has: its package's manifest.
-    fs.writeFileSync(path.join(setup.derivedData, ...CHECKOUT_ROOT, 'Package.swift'), CHECKOUT_MANIFEST);
-    fs.mkdirSync(path.dirname(path.join(setup.derivedData, ...ELSEWHERE)), { recursive: true });
-    fs.writeFileSync(path.join(setup.derivedData, ...ELSEWHERE), 'struct NotServedThing {\n    let value = 1\n}\n');
+    fs.writeFileSync(path.join(setup.editorDerivedData, ...CHECKOUT_ROOT, 'Package.swift'), CHECKOUT_MANIFEST);
+    fs.mkdirSync(path.dirname(path.join(setup.editorDerivedData, ...ELSEWHERE)), { recursive: true });
+    fs.writeFileSync(path.join(setup.editorDerivedData, ...ELSEWHERE), 'struct NotServedThing {\n    let value = 1\n}\n');
     const [key, entry] = local;
     folder[`CheckedOut\tCheckedOut\t${key.split('\t')[2]}`] = {
         arguments: entry.arguments.map((argument, index) => (entry.arguments[index - 1] === '-module-name' ? 'CheckedOut' : argument)),
@@ -723,9 +741,9 @@ function removeSwiftExtensionBuild(setup, window) {
 const hasPackage = (setup) => fs.existsSync(path.join(setup.workspace, 'Package.swift'))
     && fs.readFileSync(path.join(setup.workspace, 'Package.swift'), 'utf8').includes('// Managed by VSXcode');
 
-/** The xcodebuild processes for the fixture's build folder. */
+/** The xcodebuild processes for the editor's build folder of the workspace. */
 function buildsRunning(setup) {
-    const folder = setup.derivedData.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const folder = setup.editorDerivedData.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     return spawnSync('pgrep', ['-f', `xcodebuild.*${folder}`], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean).length;
 }
 
@@ -743,30 +761,39 @@ async function checkInMemory(setup) {
     const first = await openWindow(setup, 'a first open, in-memory mode', {
         steps: [
             { do: 'process', name: 'process' },
-            // The background builds: the importing file, the first build held, VSXcode's own Build beside it.
+            // The editor's builds: the importing file, the first build held, VSXcode's own Build beside it.
             { do: 'open', file: USES },
             { do: 'waitForLog', name: 'firstBuild', pattern: `${STARTED}: nothing is built yet`, timeoutMs: 120000 },
-            // The Core Data classes the start left for a refresh change the graph: after it, nothing changes while the
-            // user's Build runs, so that build does all a background build would.
+            // The Core Data classes the start left for a refresh change the graph: waited for, so that the change is
+            // over before the builds that are counted below.
             { do: 'waitForLog', name: 'models', pattern: '\\[models\\]: build graph refreshed', timeoutMs: 60000 },
             { do: 'wait', ms: 1000 },
             { do: 'diagnostics', name: 'held', file: USES, lines: [], timeoutMs: 2000 },
             {
                 do: 'command', name: 'build', command: 'vsxcode.sidebar.build', meanwhile: [
-                    { do: 'waitForLog', name: 'stoppedForBuild', pattern: `${STOPPED} after [\\d.]+ s: your build or run starts`, timeoutMs: 60000 },
-                    // The request that waited is answered once the build is gone, with nothing built yet.
-                    { do: 'diagnostics', name: 'missing', file: USES, lines: [0], timeoutMs: 60000 },
-                    // The user's build waits in the same script phase until here.
+                    { do: 'waitForLog', name: 'stoppedForBuild', pattern: `${STOPPED} after [\\d.]+ s: your build starts`, timeoutMs: 60000 },
+                    // The user's Build waits in the same script phase, in a folder of its own. The request that waited
+                    // for the editor's build goes on waiting: answered now, it would show that nothing is built.
+                    { do: 'wait', ms: 4000 },
+                    { do: 'diagnostics', name: 'heldAcross', file: USES, lines: [], timeoutMs: 1000 },
+                    { do: 'logCount', name: 'duringBuild', patterns: { started: STARTED } },
                     { do: 'remove', file: setup.marker }
                 ]
             },
+            // The editor's own build starts again once the user's has ended, and runs to its end.
+            { do: 'waitForLog', name: 'editorBuilt', pattern: `${ENDED}: exit 0`, timeoutMs: 180000 },
+            { do: 'hover', name: 'resolved', file: USES, find: 'shout()', offset: 1, contains: 'func shout()', timeoutMs: 60000 },
             { do: 'diagnostics', name: 'clean', file: USES, lines: [], timeoutMs: 60000 },
+            // What that build printed: Xcode's arguments for the targets it compiled, and the package's target.
+            { do: 'waitForLog', name: 'recorded', pattern: `${RECORDED}, 6 target\\(s\\), 5 with Xcode's arguments, changed`, timeoutMs: 30000 },
             { do: 'wait', ms: 3000 },
-            { do: 'logCount', name: 'afterBuild', patterns: { started: STARTED, looked: LOOKED } },
-            // The Build printed the driver's lines: Xcode's arguments for the two targets it compiled, and the package's target.
-            { do: 'waitForLog', name: 'recorded', pattern: `${RECORDED}, 4 target\\(s\\), 3 with Xcode's arguments, changed`, timeoutMs: 30000 },
+            { do: 'logCount', name: 'afterBuild', patterns: { started: STARTED, built: `${ENDED}: exit 0` } },
+            // A test file: its import of a module that nothing but the tests use resolves, the editor's build being
+            // one for testing.
+            { do: 'open', file: TESTS_FILE },
+            { do: 'hover', name: 'testImport', file: TESTS_FILE, find: 'TestWords.name', offset: 2, contains: 'enum TestWords', timeoutMs: 60000 },
             { do: 'wait', ms: 2000 },
-            { do: 'logCount', name: 'afterRecorded', patterns: { started: STARTED } },
+            { do: 'diagnostics', name: 'testClean', file: TESTS_FILE, lines: [], timeoutMs: 30000 },
             // The probe target's files.
             { do: 'open', file: 'One/Probe.swift' },
             { do: 'diagnostics', name: 'diagnostics', file: 'One/Probe.swift', lines: [simulatorLine], timeoutMs: 120000 },
@@ -843,22 +870,34 @@ async function checkInMemory(setup) {
 
     const messages = (name) => (result(name).found || []).map((entry) => `line ${entry.line + 1} ${entry.message}`).join(' | ') || 'no diagnostics';
     report(result('firstBuild').found === true && result('held').matched === true,
-        'with nothing built the first background build starts, and the importing file has no diagnostics while it runs', messages('held'));
+        "with nothing built the editor's first build starts, and the importing file has no diagnostics while it runs", messages('held'));
     const buildTasks = result('build').tasks || [];
-    report(result('stoppedForBuild').found === true, "VSXcode's Build command stops the background build before its own starts");
-    report(result('missing').matched === true && /No such module/.test(messages('missing')),
-        'the importing file then shows that nothing is built yet', messages('missing'));
-    report(buildTasks.length === 1 && buildTasks[0].name === 'Build' && buildTasks[0].exitCode === 0,
-        'and the Build task ends with exit code 0, in the build folder the stopped build left',
+    report(result('stoppedForBuild').found === true, "VSXcode's Build command stops the editor's build before its own starts");
+    const duringBuild = result('duringBuild').counts || {};
+    report(result('heldAcross').matched === true && duringBuild.started === 1,
+        "while the user's Build runs the importing file still has no diagnostics, and no build of the editor's runs beside it: the request waits for a build that runs to its end",
+        `${messages('heldAcross')}; ${duringBuild.started} of the editor's build(s) started so far`);
+    const usersProducts = path.join(setup.derivedData, 'Build', 'Products', 'Debug-iphonesimulator');
+    const editorsProducts = path.join(setup.editorDerivedData, 'Build', 'Products', 'Debug-iphonesimulator');
+    report(buildTasks.length === 1 && buildTasks[0].name === 'Build' && buildTasks[0].exitCode === 0 && fs.existsSync(path.join(usersProducts, 'VSXcodeCheckMain.framework')),
+        "the Build task ends with exit code 0, in the user's own build folder",
         buildTasks.map((task) => `${task.name}: exit ${task.exitCode}`).join(', ') || 'no task ended');
-    report(result('clean').matched === true, 'after it the importing file is clean, with no edit', messages('clean'));
     const afterBuild = result('afterBuild').counts || {};
-    report(afterBuild.started === 1 && afterBuild.looked >= 1, "no background build follows: the user's Build did what one would do",
-        `${afterBuild.started} background build(s) started, open files asked to look ${afterBuild.looked} time(s)`);
-    const afterRecorded = result('afterRecorded').counts || {};
-    report(result('recorded').found === true, "the lines that Build printed give the two targets it compiled Xcode's own arguments and add the package's target",
-        "4 targets, 3 of them with Xcode's arguments");
-    report(afterRecorded.started === 1, 'and still no background build follows that Build', `${afterRecorded.started} background build(s) started`);
+    report(result('editorBuilt').found === true && afterBuild.started === 2 && afterBuild.built === 1 && fs.existsSync(path.join(editorsProducts, 'VSXcodeCheckMain.framework')),
+        "after it the editor's build starts again and runs to its end, in the workspace's own folder beside its index, and no other follows",
+        `${afterBuild.started} started, ${afterBuild.built} ended with exit 0; ${path.relative(path.dirname(setup.indexRoot), editorsProducts)}`);
+    report(result('resolved').contained === true && result('clean').matched === true,
+        'the importing file is then clean with no edit, and a function of the second target is known in it',
+        `${messages('clean')}; hover: ${(result('resolved').text || 'none').slice(0, 60)}`);
+    const { recordFile } = require(path.join(REPO, 'out', 'buildServer', 'xcodeArguments.js'));
+    const { workspaceKey } = require(path.join(REPO, 'out', 'utils', 'coreDataCodegen.js'));
+    report(result('recorded').found === true && fs.existsSync(recordFile(setup.editorDerivedData, workspaceKey(setup.workspace)))
+        && !fs.existsSync(recordFile(setup.derivedData, workspaceKey(setup.workspace))),
+        "the lines the editor's build printed give the targets it compiled Xcode's own arguments and add the package's target; nothing is kept of the user's Build",
+        "6 targets, 5 of them with Xcode's arguments");
+    report(result('testImport').contained === true && result('testClean').matched === true,
+        "a test file's import of a module that only the tests use resolves: the editor's build is one for testing",
+        `${messages('testClean')}; hover: ${(result('testImport').text || 'none').slice(0, 60)}`);
 
     const diagnostics = result('diagnostics');
     report(diagnostics.matched === true && (diagnostics.found || []).every((entry) => entry.source === 'SourceKit'),
@@ -931,7 +970,7 @@ async function checkInMemory(setup) {
     const builtBefore = (result('beforeAdded').counts || {}).built;
     const builtAfter = (result('afterAdded').counts || {}).built;
     report(result('added').count >= 1 && /addedLater/.test(result('added').text || '') && builtAfter > builtBefore && (result('build').tasks || []).length === 1,
-        'a function added to the second target resolves in the importing file once a background build has ended, with no build of the user\'s',
+        'a function added to the second target resolves in the importing file once a build of the editor\'s has ended, with no build of the user\'s',
         `${builtAfter - builtBefore} background build(s) ended with exit 0; hover: ${(result('added').text || '').slice(0, 60)}`);
     report(result('addedClean').matched === true, 'and the importing file is clean', messages('addedClean'));
 
@@ -943,18 +982,18 @@ async function checkInMemory(setup) {
         `${result('packageHover').count} result(s) in the window; VSXcode's: ${(packageHovers[0] || 'none').replace(/\s+/g, ' ').slice(0, 60)}`);
 
     report(result('waitingAtClose').found === true && buildsAfterClose === 0,
-        'closing the window while a background build waits leaves no xcodebuild for the build folder',
+        "closing the window while a build of the editor's waits leaves no xcodebuild for its build folder",
         result('waitingAtClose').found === true ? `${buildsAfterClose} process(es)` : 'no build was waiting');
     await reportClosed(revived ?? firstProcess, foldersBefore);
     report(fs.existsSync(path.join(setup.indexRoot, 'workspace.json')) && fs.readdirSync(setup.indexRoot).length > 1,
-        'the index is kept outside the workspace, under ~/Library/Developer/VSCode/Index', path.basename(setup.indexRoot));
+        "the index and the editor's build folder are kept outside the workspace, under ~/Library/Developer/VSCode/Index", path.basename(setup.indexRoot));
     removeSwiftExtensionBuild(setup, first);
 
     // ── A reopen: the selection is stored, so the server starts beside the workspace setup; build output exists ──
-    // A remote package's sources lie in the scheme's build folder, where no build of this project puts any: the check
+    // A remote package's sources lie in the editor's build folder, where no build of this project puts any: the check
     // lays out two files there and files a target for them with the module's own writer, as a build's lines would.
-    const checkoutOne = path.join(setup.derivedData, ...CHECKOUT, 'One.swift');
-    const elsewhere = path.join(setup.derivedData, ...ELSEWHERE);
+    const checkoutOne = path.join(setup.editorDerivedData, ...CHECKOUT, 'One.swift');
+    const elsewhere = path.join(setup.editorDerivedData, ...ELSEWHERE);
     const kept = await addCheckoutTarget(setup);
     foldersBefore = buildServerFolders();
     const reopened = await openWindow(setup, 'the same folder opened again', {
@@ -989,17 +1028,17 @@ async function checkInMemory(setup) {
     report(reopened.result('hover').count === 1, 'and hover gives exactly one result', `${reopened.result('hover').count} result(s)`);
     report(reopened.result('store').matched === true, 'the Core Data classes are there again');
     report(new RegExp(`${STARTED}: the build output is older than the workspace`).test(reopened.log) && !new RegExp(`${STARTED}: nothing is built yet`).test(reopened.log),
-        'with build output from the window before, no request waits for a build: one is owed and runs beside the editor');
+        'with the stamp a build of the window before left, no request waits for a build: one is owed and runs beside the editor');
     report(reopened.result('built').found === true && reopened.result('looked').found === true && reopened.log.indexOf(LOOKED) > reopened.log.indexOf(ENDED),
         'and open files are asked to look again when it has ended');
     report(reopened.result('uses').matched === true, 'the importing file is clean');
-    report(kept === undefined && /serves .* from VSXcode's build server: 5 target\(s\), 4 with Xcode's arguments for simulator/.test(reopened.log),
-        "the arguments kept by the window before are served from the start: Xcode's for the two targets it compiled, the package's target and the checkout's",
+    report(kept === undefined && /serves .* from VSXcode's build server: 7 target\(s\), 6 with Xcode's arguments for simulator/.test(reopened.log),
+        "the arguments kept by the window before are served from the start: Xcode's for the four targets it compiled, the package's target and the checkout's",
         kept || (/serves [^\n]* from VSXcode's build server: ([^;\n]*)/.exec(reopened.log) || [])[1]);
     const reopenedSent = reopened.trace.filter((entry) => entry.kind === 'Sending request' || entry.kind === 'Sending notification');
     const aboutElsewhere = reopenedSent.filter((entry) => entry.text.includes(ELSEWHERE.join('/')));
     report(reopened.result('elsewhere').count === 0 && reopenedSent.length > 0 && aboutElsewhere.length === 0,
-        "a Swift file in the scheme's build folder that is no checkout's gets no hover, and nothing about it is sent to the server",
+        "a Swift file in the editor's build folder that is no checkout's gets no hover, and nothing about it is sent to the server",
         reopenedSent.length === 0 ? 'no message trace' : `${reopened.result('elsewhere').count} result(s); ${[...new Set(aboutElsewhere.map((entry) => entry.method))].join(', ')}`);
     const checkoutHovers = hoversThrough(reopened.trace, path.join(...CHECKOUT, 'One.swift'));
     report(reopened.result('checkout').count >= 1 && checkoutHovers.some((text) => /struct CheckedOutOther/.test(text)),
@@ -1213,25 +1252,52 @@ async function checkInMemory(setup) {
     await reportClosed(servedProcess(alone.log), foldersBefore);
 
     // ── What would regenerate Package.swift or write the settings block in package mode: a project-file change, a device pick ──
+    // The pick is My Mac, for which nothing is built: the editor's build runs for it, unsigned, and the request waits.
     foldersBefore = buildServerFolders();
-    const picking = await openWindow(setup, 'a project-file change and a device pick', {
+    const deviceLine = lineOf(probe, 'onlyOnDevice');
+    const platform = path.join(setup.workspace, PLATFORM);
+    const picking = await openWindow(setup, 'a project-file change, and My Mac picked with nothing built for it', {
         steps: [
             { do: 'open', file: 'One/Probe.swift' },
             { do: 'diagnostics', name: 'diagnostics', file: 'One/Probe.swift', lines: [simulatorLine], timeoutMs: 120000 },
+            { do: 'open', file: PLATFORM },
+            { do: 'diagnostics', name: 'onThePhone', file: PLATFORM, lines: [lineOf(platform, 'onThePhone =')], timeoutMs: 120000 },
             { do: 'append', file: PROJECT, text: '\n' },
             { do: 'wait', ms: 5000 },
-            { do: 'pickDevice', name: 'pick', waitMs: 12000 },
+            { do: 'buildsSettled', name: 'settledBeforePick' },
+            { do: 'logCount', name: 'beforePick', patterns: { nothingBuilt: `${STARTED}: nothing is built yet`, built: `${ENDED}: exit 0` } },
+            // The picker opens on the stored simulator; its first entry is My Mac.
+            { do: 'pickDevice', name: 'pick', first: true, waitMs: 12000 },
+            { do: 'waitForLog', name: 'macBuild', pattern: `${STARTED}: nothing is built yet`, above: { name: 'beforePick', key: 'nothingBuilt' }, timeoutMs: 60000 },
+            { do: 'waitForLog', name: 'macBuilt', pattern: `${ENDED}: exit 0`, above: { name: 'beforePick', key: 'built' }, timeoutMs: 300000 },
+            { do: 'diagnostics', name: 'onTheMac', file: PLATFORM, lines: [lineOf(platform, 'onTheMac =')], timeoutMs: 60000 },
+            { do: 'open', file: USES },
+            { do: 'hover', name: 'macImport', file: USES, find: 'shout()', offset: 1, contains: 'func shout()', timeoutMs: 60000 },
+            // The probe target builds for iOS alone: under My Mac it is served for a device, the other branch.
+            { do: 'open', file: 'One/Probe.swift' },
+            { do: 'diagnostics', name: 'otherBranch', file: 'One/Probe.swift', lines: [deviceLine], timeoutMs: 60000 },
             { do: 'wait', ms: 3000 },
             { do: 'files', name: 'files' }
         ]
     });
     report(picking.result('pick').settled === 'resolved', 'a device is picked through the device picker', picking.result('pick').settled);
-    report(/\[file-watcher\]: build graph refreshed, 5 target\(s\), 4 with Xcode's arguments, unchanged/.test(picking.log),
+    report(/\[file-watcher\]: build graph refreshed, 7 target\(s\), 6 with Xcode's arguments, unchanged/.test(picking.log),
         'a project-file change that changes nothing refreshes the graph and tells the server nothing',
         (/\[file-watcher\]: build graph refreshed[^\n]*/.exec(picking.log) || [])[0]);
     report(/\[selection\]: build graph refreshed/.test(picking.log), 'the device pick refreshes the graph');
+    const macProducts = path.join(setup.editorDerivedData, 'Build', 'Products', 'Debug');
+    report(picking.result('onThePhone').matched === true && picking.result('macBuild').found === true && picking.result('macBuilt').found === true
+        && fs.existsSync(path.join(macProducts, 'VSXcodeCheckMain.framework')) && !fs.existsSync(path.join(macProducts, 'VSXcodeCheckMain.framework', 'Versions', 'A', '_CodeSignature')),
+        "My Mac picked with nothing built for it: the editor's build runs for the Mac, unsigned, into the same folder, and ends with exit 0",
+        (picking.log.match(/background build (started|ended|stopped)[^\n]*/g) || []).slice(-3).join(' | ').slice(0, 220));
+    const onTheMac = picking.result('onTheMac');
+    report(onTheMac.matched === true && picking.result('macImport').contained === true,
+        "after it a file of the main target shows the Mac branch's warning and no other, and a function of the second target is known in the importing file",
+        `${(onTheMac.found || []).map((entry) => `line ${entry.line + 1} ${entry.message}`).join(' | ').slice(0, 120) || 'no diagnostics'}; hover: ${(picking.result('macImport').text || 'none').slice(0, 50)}`);
+    report(picking.result('otherBranch').matched === true, "and the probe file, whose target builds for iOS alone, shows the device branch's error",
+        (picking.result('otherBranch').found || []).map((entry) => `line ${entry.line + 1} ${entry.message}`).join(' | ').slice(0, 160) || 'no diagnostics');
     const pickedFiles = picking.result('files').files || [];
-    report(pickedFiles.length > 0 && written(pickedFiles).length === 0, 'and neither writes a file in the workspace folder', written(pickedFiles).join(', '));
+    report(pickedFiles.length > 0 && written(pickedFiles).length === 0, 'and none of it writes a file in the workspace folder', written(pickedFiles).join(', '));
     // With the Swift extension gone from the window VS Code would refuse the settings write anyway, so the file list
     // alone no longer shows that the pick stops where the in-memory mode has it stop: past that point VSXcode logs,
     // under this prefix, that the Swift extension is missing.

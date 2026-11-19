@@ -27,10 +27,9 @@ export interface UserActivityBracket {
 }
 
 /**
- * What the user has under way that builds into the scheme's build folder or runs from it: the tasks, the test runs
- * and the run flows each bracket theirs with `begin`. The in-memory language support listens, so that a background
- * build is out of the way before the user's own thing starts and the build output is looked at again when it ends.
- * In package mode nothing listens and nothing reads the count.
+ * What the user has under way that builds into the scheme's build folder: the build tasks and the test runs each
+ * bracket theirs with `begin`. The in-memory language support listens, so that a build of the editor's is out of the
+ * way before the user's own starts and an owed one follows its end. In package mode nothing listens or reads the count.
  */
 export class UserActivity {
     private count = 0;

@@ -20,7 +20,7 @@ Open a folder containing an `.xcodeproj` — whether its project file is `projec
 4. **Follows the project** — a changed project file, a file added to a synchronized folder, a changed build setting or Core Data model reaches the editor within a moment.
 5. **Syncs project files to the Xcode project** — when `.swift` files or `.xcdatamodeld` model bundles are added or removed in a target directory, the `.xcodeproj` is updated automatically (build file, file reference, group, and Sources-phase entries — plus the XCVersionGroup for model bundles). Swift files are matched by path, so a renamed or moved file or folder keeps its project entries and target memberships, and a new folder gets its group.
 6. **Resolves Core Data codegen in IntelliSense** — models using class/category codegen get their `NSManagedObject` subclasses generated with the same tool Xcode's build uses and fed to SourceKit-LSP, so generated types resolve without touching your model, project file, or repository — and regenerate automatically when you edit entities.
-7. **Builds in the background** so that imports of other targets and of Swift packages resolve: VSXcode keeps Xcode's build output current with the Build button's own build, while nothing of yours is building, running or being debugged.
+7. **Builds for the editor in the background** so that imports of other targets and of Swift packages resolve: VSXcode builds the project unsigned into a folder of its own, alike for a simulator, a device and My Mac, and waits while a build or test run of yours is under way.
 
 **SwiftPM-generated projects** — an `.xcodeproj` made by `swift package generate-xcodeproj` (its object ids look like `OBJ_12`) sits beside the package's own `Package.swift`, so VSXcode asks when the folder opens, before changing anything. The dialog lists the exact files involved:
 
@@ -42,7 +42,7 @@ The extension adds a panel to the Activity Bar with configurable build settings:
 
 > **Note:** the suffix applies to every target the scheme builds. Projects with embedded app extensions (whose bundle ids must stay prefixed by the host app's) will be warned once, as those targets may fail to build or install. On physical devices the new id needs provisioning — automatic signing handles it via `-allowProvisioningUpdates`; manual profiles must cover the `-dev` id.
 
-Title bar actions: **Build**, **Build & Run**, **Refresh**, **Sync Project Files to Xcode Project**, **Clean DerivedData** (deletes the current scheme's build cache — or all schemes — along with the workspace's Core Data codegen when present, reports the disk space reclaimed, and regenerates the codegen immediately), and **Copy Prompt for AI Agent** (copies a prompt that points your AI agent at the [agent guide](docs/AGENT_README.md)).
+Title bar actions: **Build**, **Build & Run**, **Refresh**, **Sync Project Files to Xcode Project**, **Clean DerivedData** (deletes the current scheme's build cache, all schemes', or the editor's own build folder and index, whichever you pick, along with the workspace's Core Data codegen when present; it reports the disk space reclaimed and regenerates the codegen immediately), and **Copy Prompt for AI Agent** (copies a prompt that points your AI agent at the [agent guide](docs/AGENT_README.md)).
 
 ### Commands
 
@@ -65,7 +65,7 @@ VSXcode gives the editor its language support in one of two ways, decided when a
 
 When the workspace is served from memory:
 
-- **Other targets and Swift packages** resolve from Xcode's build output, which VSXcode keeps current in the background: the Build button's own build runs when files have changed and nothing of yours is building, running or being debugged, and stops the moment you start a build. For a simulator this begins with the first open. For My Mac and a physical device it begins once one of your own builds has signed the app; those builds never ask for provisioning updates, and for a device they run only while the device can be built for.
+- **Other targets and Swift packages** resolve from a build VSXcode runs for the editor: the project as it is, unsigned, into a folder of its own per workspace under `~/Library/Developer/VSCode/Index/`. It is the same for a simulator, a physical device (no phone has to be connected) and My Mac, needs no signing and no account, and never touches your own build folder or a debug session. It runs when files have changed, waits while a build or test run of yours is under way, and stops the moment you start one. Your own Build compiles for itself, into its own folder. A project's script phases run in the editor's builds too, with `VSXCODE_EDITOR_BUILD=YES` in their environment, so a script can skip itself there.
 - **Xcode's own compiler arguments** replace the ones read from the project file once a build has compiled a target, which covers what the project file doesn't say: `.xcconfig` values, header maps, the plugins of package macros.
 - **Beside the Swift extension** — that extension starts a language server of its own for a folder that holds a `Package.swift` (a local package, or a package at the workspace root), and every Swift file then gets its answers twice. VSXcode says so once and offers to turn that server off for the workspace, to open the extension's page, or to keep both.
 - **If VSXcode's language server can't start**, a warning says why and offers **Try Again** and **Generate Package.swift**. Nothing is generated unless you choose it.
@@ -95,7 +95,7 @@ Build tasks are integrated directly into the extension — no shell scripts, `ta
 - macOS debugging launches the built `.app` directly under LLDB DAP (`request: launch`) — no simulator boot or install step; the app's output streams to the Debug Console.
 - Build configuration is stored in VS Code's workspace state (persists across sessions).
 - Build output is colorized: errors in red, warnings in yellow.
-- Build products are isolated per scheme under `~/Library/Developer/VSCode/DerivedData/`. The **Clean DerivedData** title-bar action deletes the current scheme's tree (or all schemes) along with the workspace's Core Data codegen when present, after confirmation; it reports the reclaimed disk space and regenerates the codegen immediately.
+- Your build products are isolated per scheme under `~/Library/Developer/VSCode/DerivedData/`; the editor's own build folder and index are kept per workspace under `~/Library/Developer/VSCode/Index/`. The **Clean DerivedData** title-bar action offers the current scheme's tree, all schemes' and the editor's folder, and deletes the one you pick, along with the workspace's Core Data codegen when present, after confirmation. Cleaning a scheme leaves the editor's folder alone, so the editor keeps its answers; it reports the reclaimed disk space and regenerates the codegen immediately.
 - After a successful macOS build, the `.app` wrapper's mod date is bumped so the Dock/Finder icon cache picks up app-icon changes — incremental builds rewrite the bundle's contents without touching the wrapper, which otherwise leaves a stale icon on long-lived build trees.
 
 ### Code Format (swift-format)

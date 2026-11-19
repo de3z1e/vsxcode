@@ -1,22 +1,31 @@
 #!/usr/bin/env node
 /**
- * Prepare check: when does VSXcode build in the background, and what does a prepare request of SourceKit-LSP wait
- * for?
+ * Prepare check: when does VSXcode build for the editor, and what does a prepare request of SourceKit-LSP wait for?
  *
  * In in-memory mode the build server's `buildTarget/prepare` asks the coordinator (src/buildServer/prepare.ts), which
- * runs the Build button's own build without showing it. This runs the compiled coordinator with a build the check
- * controls: a request waits for the build only while nothing is built yet; with output of an earlier build it is
- * answered at once and open files are asked to look again when the owed build has ended; nothing is built while
- * something of the user's is under way, and a build of the user's stops a running one first; a build that changes the
- * workspace itself is not repeated without end, also when the editor reports its writes after it has ended. Then the
- * pieces around it: the runner that stops a build as a task is
- * stopped, the object that counts what the user has under way (src/utils/userActivity.ts), the task terminal that
- * waits for a background build to go before it starts its process, and the background build's command line.
+ * runs the editor's build without showing it: the project unsigned, into the workspace's own build folder. This runs
+ * the compiled coordinator with a build the check controls. A folder counts as built once a build has left its stamp,
+ * which it does when it has compiled something or succeeded: without one a request waits for a build that runs to its
+ * end, also across a build of the user's that comes in between; with one it is answered at once, an owed build brings
+ * the output up to date beside the reply, and open files are asked to look again when that has ended. Nothing is
+ * built while a build or test run of the user's is under way, and such a build stops a running one first. A build
+ * for another selection is stopped, not waited for. A scheme xcodebuild refuses for testing is built by the Build
+ * button's action, and keeps it once that got somewhere; a destination that is not there is no such refusal. Packages
+ * that could not be resolved get one more try without updating them. A build that ended with nothing compiled leaves
+ * no stamp and is not started again while nothing has changed. A build that changes the workspace itself is not
+ * repeated without end, also when the editor reports its writes after it has ended. After a build for the Mac, also
+ * a stopped one, what the build registered is taken out of the system's registry. Then the pieces around it: the
+ * runner that stops a build as a task is stopped and hands it the environment it is given, the object that counts
+ * what the user has under way (src/utils/userActivity.ts), the task terminal that waits for an editor's build to go
+ * before it starts its process, the editor's build command for a simulator, a device and the Mac with each argument
+ * reaching xcodebuild whatever characters it holds, and the folder, stamp and record paths.
  *
- * And where a build's output goes, which in-memory mode reads for the compiler arguments Xcode passes: the runner
- * hands on what a background build prints, a failed one's log line names its first error lines and a stopped one's
- * the driver lines read; a bracket of a build of the user's takes the output only while something listens, a run's
- * console never; a task's output reaches the bracket as the process printed it, and the terminal as before.
+ * And where a build's output goes: the runner hands on what a build prints, a failed one's log line names its first
+ * error lines and a stopped one's the driver lines read, and the coordinator reads the output itself for whether a
+ * compiler ran and whether xcodebuild refused the scheme, also across the pieces the output arrives in.
+ *
+ * The sections on the Build button's own background command and on the conditions for My Mac and a device check
+ * code that is no longer called and goes with it.
  *
  * Needs no Xcode.
  *
@@ -47,11 +56,12 @@ Module._resolveFilename = function (request, ...rest) {
 };
 require.cache.vscode = { id: 'vscode', filename: 'vscode', loaded: true, exports: new Proxy({ EventEmitter }, { get: (target, key) => (key in target ? target[key] : {}) }) };
 
-const { createPrepare, runBackgroundBuild } = require(path.join(OUT, 'buildServer/prepare.js'));
+const { createPrepare, runBackgroundBuild, unregisterApps } = require(path.join(OUT, 'buildServer/prepare.js'));
 const { createDriverReader } = require(path.join(OUT, 'buildServer/xcodeArguments.js'));
 const { UserActivity } = require(path.join(OUT, 'utils/userActivity.js'));
 const { TaskTerminal } = require(path.join(OUT, 'providers/taskProvider.js'));
-const { backgroundBuildAllowed, backgroundBuildCommandLine, buildCommandLine, buildForTestingCommandLine, builtAppSignaturePath } = require(path.join(OUT, 'generators/buildTasks.js'));
+const { backgroundBuildAllowed, backgroundBuildCommandLine, buildCommandLine, buildForTestingCommandLine, builtAppSignaturePath, editorBuildCommandLine } = require(path.join(OUT, 'generators/buildTasks.js'));
+const { editorBuildStampPath, editorDerivedDataPath, editorProductsRoot, indexPathForWorkspace, registeredAppsRecordPath } = require(path.join(OUT, 'utils/destination.js'));
 
 let failures = 0;
 function report(ok, label, detail) {
@@ -73,19 +83,27 @@ function watch(promise) {
 const processesNamed = (text) => spawnSync('pgrep', ['-f', text], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean).length;
 
 /**
- * A coordinator whose build the check starts and ends by hand. A change counts as reported late for `lateReportMs`
- * after a build's end: none by default, so that a change made right after a build is one made outside it.
+ * A coordinator whose build the check starts and ends by hand. Its stamps are a set the check holds, its command a
+ * stand-in whose lines say which action and which second try they are. A change counts as reported late for
+ * `lateReportMs` after a build's end: none by default, so that a change made right after a build is one made outside it.
  */
-function coordinator({ output = false, action = 'build', lateReportMs = 0, reads = false, question = false, slowFirstLaunch = false } = {}) {
-    const state = {
-        output, busy: false, firstLaunch: true, command: { commandLine: 'the build', action, productsFolder: '/products' }, builds: [], looks: 0, log: [], during: undefined, readers: [],
-        // With `question`, each asking of the destination's conditions waits here until the check answers it; with
-        // `slowFirstLaunch`, so does each first-launch check.
-        questions: [], firstLaunches: []
+function commandFor(name, extra = {}) {
+    return {
+        commandLine: `${name} build-for-testing`,
+        commandLineFor: (action, skipPackageUpdates) => `${name} ${action}${skipPackageUpdates ? ' -skipPackageUpdates' : ''}`,
+        scheme: name,
+        stamp: `/stamp of ${name}`,
+        ...extra
     };
+}
+function coordinator({ stamped = false, stamps = new Set(), lateReportMs = 0, reads = false, slowFirstLaunch = false, registeredLateMs = 3600000 } = {}) {
+    const state = {
+        stamps, busy: false, firstLaunch: true, command: commandFor('the build'), builds: [], looks: 0, log: [], during: undefined, readers: [],
+        // With `slowFirstLaunch`, each first-launch check waits here until the check answers it.
+        firstLaunches: [], unregistered: [], environment: { DEVELOPER_DIR: '/the/window/Xcode' }
+    };
+    if (stamped) { stamps.add(state.command.stamp); }
     const prepare = createPrepare({
-        allowed: question === 'rejects' ? () => Promise.reject(new Error('the question failed'))
-            : question ? () => new Promise((resolve) => { state.questions.push(resolve); }) : undefined,
         // With `reads`, each build's output goes through the reader the language support uses; `'failing'` gives one
         // that fails when it is asked for, `'failing at the end'` one that fails when told that the build has ended.
         output: reads ? () => {
@@ -107,12 +125,16 @@ function coordinator({ output = false, action = 'build', lateReportMs = 0, reads
         firstLaunchComplete: slowFirstLaunch ? () => new Promise((resolve) => { state.firstLaunches.push(resolve); }) : async () => state.firstLaunch,
         lookAgain: () => { state.looks += 1; },
         log: (message) => state.log.push(message),
-        hasOutput: () => state.output,
+        stamps: { has: (file) => state.stamps.has(file), leave: (file) => { state.stamps.add(file); } },
+        unregister: async (record) => { state.unregistered.push(record); },
+        environment: () => state.environment,
         lateReportMs,
-        run: (commandLine, cwd, signal, onOutput) => new Promise((resolve) => {
+        // The second look at what a Mac build registered: long after every case but the ones about it.
+        registeredLateMs,
+        run: (commandLine, cwd, signal, onOutput, environment) => new Promise((resolve) => {
             const build = {
+                commandLine, environment,
                 stopAsked: false,
-                takesOutput: typeof onOutput === 'function',
                 print: (text) => onOutput?.(Buffer.from(text)),
                 // Ends by itself with an exit code.
                 end: (exitCode = 0) => resolve({ exitCode, stopped: false }),
@@ -128,6 +150,14 @@ function coordinator({ output = false, action = 'build', lateReportMs = 0, reads
     return { state, prepare };
 }
 
+const DRIVER = (target) => `SwiftDriver ${target} normal arm64 com.apple.xcode.tools.swift.compiler (in target '${target}' from project 'MyApp')\n    cd /w\n    builtin-SwiftDriver -- /x/swiftc -module-name ${target}\n\n`;
+const REFUSED_FOR_TESTING = 'xcodebuild: error: Failed to build project MyApp with scheme MyApp.: Scheme "MyApp" is not configured for testing.\n';
+// A scheme with nothing in it for the action has no destination for it either: so xcodebuild says, in a second.
+const NOTHING_TO_TEST = 'xcodebuild: error: Unable to find a destination matching the provided destination specifier:\n\t\t{ id:00000000-0000-0000-0000-000000000001 }\n';
+// A simulator that is no longer there, after xcodebuild's own minute: "a device", where the line above says "a destination".
+const NO_SUCH_DESTINATION = 'xcodebuild: error: Unable to find a device matching the provided destination specifier:\n\t\t{ id:00000000-0000-0000-0000-000000000000 }\n\tThe requested device could not be found because no available devices matched the request.\n';
+const PACKAGES_UNRESOLVED = 'xcodebuild: error: Could not resolve package dependencies:\n  skipping cache due to an error: Couldn’t fetch updates from remote repositories\n';
+
 async function checkCoordinator() {
     console.log('nothing built yet');
     {
@@ -138,9 +168,12 @@ async function checkCoordinator() {
         await ticks();
         report(state.builds.length === 1 && !first.done && !second.done, 'the first request waits for a build, and one that arrives meanwhile waits for the same',
             `${state.builds.length} build(s)`);
+        report(state.builds[0].commandLine === 'the build build-for-testing', 'that build is the one for testing, with the packages as they come', state.builds[0].commandLine);
+        report(state.builds[0].environment?.DEVELOPER_DIR === '/the/window/Xcode', "it runs in the environment it is handed: the window's Xcode", JSON.stringify(state.builds[0].environment));
         state.builds[0].end();
         await ticks();
         report(first.done && second.done, 'both are answered when it ends');
+        report(state.stamps.has(state.command.stamp), 'a build that succeeded leaves the stamp');
         report(state.looks === 0, 'and open files are not asked to look again: SourceKit-LSP reopens them after its own request');
         const third = watch(prepare.prepare());
         await ticks();
@@ -148,21 +181,93 @@ async function checkCoordinator() {
         report(prepare.requests === 3, 'every request is counted', `${prepare.requests}`);
         report(/background build started: nothing is built yet/.test(state.log.join('\n')) && /background build ended: exit 0 after/.test(state.log.join('\n')),
             'the log names the start with its reason and the end with the exit code');
+        report(state.unregistered.length === 0, "nothing is taken out of the system's registry for a build that is not for the Mac");
     }
     {
         const { state, prepare } = coordinator();
         const waiting = watch(prepare.prepare());
         await ticks();
+        state.builds[0].print(DRIVER('MyKit'));
         state.builds[0].end(65);
         await ticks();
         const next = watch(prepare.prepare());
         await ticks();
-        report(waiting.done && next.done && state.builds.length === 1, 'a build that fails counts as completed: the next request builds nothing', `${state.builds.length} build(s)`);
+        report(waiting.done && next.done && state.builds.length === 1 && state.stamps.has(state.command.stamp),
+            'a build that failed after it compiled something counts as completed and leaves the stamp: the next request builds nothing', `${state.builds.length} build(s)`);
+    }
+    {
+        // A build that ends before anything is compiled: a project xcodebuild cannot load, say.
+        const stamps = new Set();
+        const { state, prepare } = coordinator({ stamps });
+        const waiting = watch(prepare.prepare());
+        await ticks();
+        state.builds[0].print('MyApp.xcodeproj:1:1: error: Unable to open base configuration reference file\n');
+        state.builds[0].end(65);
+        await ticks();
+        report(waiting.done && !stamps.has(state.command.stamp), 'a build that failed with nothing compiled answers the request at its end and leaves no stamp');
+        const next = watch(prepare.prepare());
+        await ticks();
+        report(next.done && state.builds.length === 1, 'while nothing has changed since it began, the next request starts no build', `${state.builds.length} build(s)`);
+        // A change: the build is tried again, but no request waits for it a second time in this window.
+        prepare.changed();
+        const afterChange = watch(prepare.prepare());
+        await ticks();
+        report(afterChange.done && state.builds.length === 2 && /background build started: nothing is built yet/.test(state.log[state.log.length - 1]),
+            'after a change the next request is answered at once, and the build is tried again beside the reply', `${state.builds.length} build(s)`);
+        const meanwhile = watch(prepare.prepare());
+        await ticks();
+        report(meanwhile.done && state.builds.length === 2, 'and so is a request while that build runs');
+        state.builds[1].end(65);
+        await ticks();
+        report(state.looks === 1 && !stamps.has(state.command.stamp), 'when it has ended open files are asked to look again, and there is still no stamp', `${state.looks} look(s)`);
+        // The next try compiles: from then on the stamp answers.
+        prepare.changed();
+        await prepare.prepare();
+        await ticks();
+        state.builds[2].print(DRIVER('MyApp'));
+        state.builds[2].end(0);
+        await ticks();
+        report(state.builds.length === 3 && stamps.has(state.command.stamp), 'a later try that compiles leaves the stamp', `${state.builds.length} build(s)`);
+        stamps.delete(state.command.stamp);
+        // A later window: a coordinator started anew on the same folder.
+        const later = coordinator({ stamps });
+        const again = watch(later.prepare.prepare());
+        await ticks();
+        report(!again.done && later.state.builds.length === 1, 'a coordinator started anew on a folder without a stamp waits for a build again: no stamp, no answer at once');
+        later.state.builds[0].end();
+        await ticks();
+        const window3 = coordinator({ stamps });
+        const quick = watch(window3.prepare.prepare());
+        await ticks();
+        report(again.done && quick.done && window3.state.builds.length === 1, 'once a build has left the stamp, the next window answers at once and brings the output up to date beside the reply');
     }
 
-    console.log('output of an earlier build exists');
     {
-        const { state, prepare } = coordinator({ output: true });
+        // The workspace changes while a build that compiles nothing runs: the request is answered at that build's
+        // end all the same, and does not go on to wait for the next one.
+        const { state, prepare } = coordinator();
+        const waiting = watch(prepare.prepare());
+        await ticks();
+        prepare.changed(true);
+        state.builds[0].print(NO_SUCH_DESTINATION);
+        state.builds[0].end(70);
+        await ticks();
+        report(waiting.done && state.builds.length === 2,
+            "a change while such a build runs does not hold the request: it is answered at that build's end, and the build the change brings runs beside the reply", `${state.builds.length} build(s)`);
+        const next = watch(prepare.prepare());
+        await ticks();
+        report(next.done && state.builds.length === 2, 'a request while that one runs is answered at once too', `${state.builds.length} build(s)`);
+        state.builds[1].print(NO_SUCH_DESTINATION);
+        state.builds[1].end(70);
+        await ticks();
+        const after = watch(prepare.prepare());
+        await ticks();
+        report(after.done && state.builds.length === 2, 'and with nothing changed since, no third build starts', `${state.builds.length} build(s)`);
+    }
+
+    console.log('an earlier build left its stamp');
+    {
+        const { state, prepare } = coordinator({ stamped: true });
         const first = watch(prepare.prepare());
         await ticks();
         report(first.done && state.builds.length === 1, 'a request is answered at once, and one build starts');
@@ -184,98 +289,248 @@ async function checkCoordinator() {
         report(state.looks === 2, 'with the files asked to look again at its end');
     }
 
-    console.log("something of the user's is under way");
+    console.log("a build or test run of the user's");
+    {
+        const { state, prepare } = coordinator({ stamped: true });
+        state.busy = true;
+        const request = watch(prepare.prepare());
+        await ticks();
+        report(request.done && state.builds.length === 0, 'with a stamp, a request is answered at once and nothing is built beside it');
+        const started = prepare.userStarting();
+        state.busy = false;
+        prepare.userEnded('build', started.token, true);
+        await ticks();
+        report(state.builds.length === 1 && state.looks === 0, 'when it ends the owed build starts, and the files are not asked to look for the user\'s build alone',
+            `${state.builds.length} build(s), ${state.looks} look(s)`);
+        state.builds[0].end();
+        await ticks();
+        report(state.looks === 1, 'they look again when the owed build has ended');
+        const again = prepare.userStarting();
+        prepare.userEnded('build', again.token, true);
+        await ticks();
+        report(state.builds.length === 1, "a build of the user's never makes the output older or newer: with nothing changed, nothing is owed after it", `${state.builds.length} build(s)`);
+    }
     {
         const { state, prepare } = coordinator();
         state.busy = true;
         const request = watch(prepare.prepare());
         await ticks();
-        report(request.done && state.builds.length === 0, 'a request is answered at once and nothing is built');
+        report(!request.done && state.builds.length === 0, "without a stamp, a request waits while a build of the user's is under way, and nothing is built beside it");
         state.busy = false;
-        const later = watch(prepare.prepare());
+        prepare.userEnded('build', undefined, true);
         await ticks();
-        report(!later.done && state.builds.length === 1, 'afterwards a request builds');
-        // The user's build starts while that one runs.
+        report(!request.done && state.builds.length === 1, 'when that has ended the build starts, and the request goes on waiting for it', `${state.builds.length} build(s)`);
+        state.builds[0].end();
+        await ticks();
+        report(request.done, 'and is answered at its end');
+    }
+    {
+        const { state, prepare } = coordinator();
+        const request = watch(prepare.prepare());
+        await ticks();
+        // The user's build starts while the first build runs.
         state.busy = true;
         const started = prepare.userStarting();
         const ready = watch(started.ready);
         await ticks();
-        report(state.builds[0].stopAsked && !ready.done && !later.done, "a build of the user's stops the running one, and waits while its process is still there");
+        report(state.builds[0].stopAsked && !ready.done && !request.done, "a build of the user's stops the running one, and waits while its process is still there");
         state.builds[0].gone();
         await ticks();
-        report(ready.done && later.done, 'once it is gone the user may start, and the request that waited is answered');
-        report(/background build stopped after [\d.]+ s: your build or run starts/.test(state.log.join('\n')), 'the log says why it was stopped');
-        prepare.userEnded('build', started.token, true);
+        report(ready.done && !request.done && state.builds.length === 1, 'once it is gone the user may start; the request that waited for the build still waits, for nothing is built', `${state.builds.length} build(s)`);
+        report(/background build stopped after [\d.]+ s: your build starts/.test(state.log.join('\n')), 'the log says why it was stopped');
+        report(!state.stamps.has(state.command.stamp), 'a stopped build leaves no stamp');
         state.busy = false;
+        prepare.userEnded('build', started.token, true);
         await ticks();
-        const after = watch(prepare.prepare());
+        report(!request.done && state.builds.length === 2, "after the user's build the editor's starts again", `${state.builds.length} build(s)`);
+        state.builds[1].end();
         await ticks();
-        report(after.done && state.builds.length === 1 && state.looks === 1,
-            "the Build button's build that ran to its end with no change since it began makes the output current: no build, and the files look again",
-            `${state.builds.length} build(s), ${state.looks} look(s)`);
+        report(request.done, 'and the request is answered when that one has run to its end');
     }
     {
-        // What a build of the user's leaves when it was not the build a background build would have made.
-        const cases = [
-            ['with a change while it ran', (prepare) => prepare.changed(), 'build', true],
-            ['of the other action', () => undefined, 'build-for-testing', true],
-            ['that is another build (a test run)', () => undefined, 'other-build', true],
-            ['that was stopped', () => undefined, 'build', false]
-        ];
-        for (const [label, meanwhile, kind, ranToItsEnd] of cases) {
-            const { state, prepare } = coordinator({ output: true });
-            state.busy = true;
-            const started = prepare.userStarting();
-            meanwhile(prepare);
-            state.busy = false;
-            prepare.userEnded(kind, started.token, ranToItsEnd);
-            await ticks();
-            report(state.builds.length === 1 && state.looks === 1, `a build of the user's ${label} asks the files to look again and is followed by one owed build`,
-                `${state.builds.length} build(s), ${state.looks} look(s)`);
-            state.builds[0]?.end();
-            await ticks();
-            report(state.looks === 2, 'whose end asks them again');
-        }
-    }
-    {
-        const { state, prepare } = coordinator({ output: true });
+        // Two things of the user's at once: a build ends while a test run still goes on.
+        const { state, prepare } = coordinator({ stamped: true });
         state.busy = true;
         prepare.changed();
-        const started = prepare.userStarting();
-        prepare.changed();
-        // The build task ends while the app it started still runs.
-        prepare.userEnded('build', started.token, true);
+        const build = prepare.userStarting();
+        prepare.userEnded('build', build.token, true);
         await ticks();
-        report(state.builds.length === 0 && state.looks === 1, "while more of the user's is under way no owed build starts");
-        // A use that ends asks nothing of the files.
-        const use = prepare.userStarting();
-        prepare.userEnded('use', use.token, true);
-        await ticks();
-        report(state.builds.length === 0 && state.looks === 1, 'the end of a use does not ask the files to look');
-        // The debug session is over.
+        report(state.builds.length === 0, "while more of the user's is under way no owed build starts");
         state.busy = false;
         prepare.settle();
         await ticks();
-        report(state.builds.length === 1, 'the active debug session changing to none starts the owed build');
+        report(state.builds.length === 1, 'the look once that is over starts it');
         state.builds[0].end();
         await ticks();
-        report(state.looks === 2, 'and the files look again at its end');
         prepare.settle();
         await ticks();
-        report(state.builds.length === 1, 'with the output current nothing more is owed');
+        report(state.builds.length === 1 && state.looks === 1, 'with the output current nothing more is owed');
+    }
+
+    console.log('another selection');
+    {
+        const { state, prepare } = coordinator();
+        const first = watch(prepare.prepare());
+        await ticks();
+        const other = commandFor('another scheme');
+        state.command = other;
+        prepare.changed();
+        const second = watch(prepare.prepare());
+        await ticks();
+        report(state.builds[0].stopAsked && state.builds.length === 1 && !second.done, 'a build under way for another selection is stopped, not waited for');
+        state.builds[0].gone();
+        await ticks();
+        report(state.builds.length === 2 && state.builds[1].commandLine === 'another scheme build-for-testing' && !second.done, "then the new selection's build runs, and the request waits for it",
+            state.builds[1]?.commandLine);
+        report(/background build stopped after [\d.]+ s: the selection changed/.test(state.log.join('\n')), 'the log says why the first was stopped');
+        state.builds[1].end();
+        await ticks();
+        report(second.done && first.done && state.stamps.has(other.stamp) && !state.stamps.has('/stamp of the build'), 'the stamp is the one of the selection that was built');
+    }
+
+    console.log('a scheme that cannot be built for testing');
+    {
+        const { state, prepare } = coordinator();
+        const request = watch(prepare.prepare());
+        await ticks();
+        state.builds[0].print(REFUSED_FOR_TESTING);
+        state.builds[0].end(70);
+        await ticks();
+        report(state.builds.length === 2 && state.builds[1].commandLine === 'the build build' && !request.done, "refused by xcodebuild before anything was compiled, it is built by the Build button's action, and the request goes on waiting",
+            state.builds[1]?.commandLine);
+        report(state.log.some((line) => /cannot be built for testing/.test(line)), 'the log says so');
+        state.builds[1].print(DRIVER('MyApp'));
+        state.builds[1].end(0);
+        await ticks();
+        report(request.done && state.stamps.has(state.command.stamp), 'that build answers the request and leaves the stamp');
+        prepare.changed();
+        await prepare.prepare();
+        await ticks();
+        report(state.builds.length === 3 && state.builds[2].commandLine === 'the build build', 'the scheme keeps that action: its next build starts with it', state.builds[2]?.commandLine);
+        state.builds[2].end();
+        await ticks();
     }
     {
-        // A bracket that began before this coordinator has no token.
-        const { state, prepare } = coordinator({ output: true });
-        prepare.userEnded('build', undefined, true);
+        const { state, prepare } = coordinator();
+        const request = watch(prepare.prepare());
         await ticks();
-        report(state.builds.length === 1 && state.looks === 1, 'a build that began before the coordinator never makes the output current');
+        state.builds[0].print(REFUSED_FOR_TESTING);
+        state.builds[0].end(70);
+        await ticks();
+        state.builds[1].print(REFUSED_FOR_TESTING.replace('is not configured for testing', 'is not configured for building'));
+        state.builds[1].end(70);
+        await ticks();
+        report(request.done && state.builds.length === 2 && !state.stamps.has(state.command.stamp), 'refused for both actions: the request is answered, nothing more is run, and there is no stamp', `${state.builds.length} build(s)`);
+        prepare.changed();
+        const next = watch(prepare.prepare());
+        await ticks();
+        report(next.done && state.builds.length === 3 && state.builds[2].commandLine === 'the build build-for-testing', 'and nothing is remembered: after a change the build is tried for testing again, beside the reply', state.builds[2]?.commandLine);
+        state.builds[2].end();
+        await ticks();
+    }
+    {
+        // A scheme with nothing to build for testing: xcodebuild finds no destination for that action.
+        const { state, prepare } = coordinator();
+        const request = watch(prepare.prepare());
+        await ticks();
+        state.builds[0].print(NOTHING_TO_TEST);
+        state.builds[0].end(70);
+        await ticks();
+        report(state.builds.length === 2 && state.builds[1].commandLine === 'the build build' && !request.done,
+            "a scheme with nothing to build for testing, for which xcodebuild finds no destination, is built by the Build button's action too", state.builds[1]?.commandLine);
+        state.builds[1].print(DRIVER('MyApp'));
+        state.builds[1].end(0);
+        await ticks();
+        report(request.done && state.stamps.has(state.command.stamp), 'and that build answers the request and leaves the stamp');
+    }
+    {
+        // The same line for the Build button's action too: nothing that says the scheme could be built at all.
+        const { state, prepare } = coordinator();
+        const request = watch(prepare.prepare());
+        await ticks();
+        state.builds[0].print(NOTHING_TO_TEST);
+        state.builds[0].end(70);
+        await ticks();
+        state.builds[1].print(NOTHING_TO_TEST);
+        state.builds[1].end(70);
+        await ticks();
+        report(request.done && state.builds.length === 2 && !state.stamps.has(state.command.stamp),
+            'refused by that line for both actions: the request is answered, nothing more is run, and there is no stamp', `${state.builds.length} build(s)`);
+    }
+    {
+        // A simulator that is no longer there: exit 70 too, after xcodebuild's own minute, without the line about the scheme.
+        const { state, prepare } = coordinator();
+        const request = watch(prepare.prepare());
+        await ticks();
+        state.builds[0].print(NO_SUCH_DESTINATION);
+        state.builds[0].end(70);
+        await ticks();
+        report(request.done && state.builds.length === 1 && !state.stamps.has(state.command.stamp), 'a destination that is not there is no such refusal: nothing more is run, and there is no stamp', `${state.builds.length} build(s)`);
+        const same = watch(prepare.prepare());
+        await ticks();
+        report(same.done && state.builds.length === 1, 'while nothing has changed, the next request starts no build');
+        // Another simulator is picked.
+        state.command = commandFor('the build for another simulator', { scheme: 'the build' });
+        prepare.changed();
+        const next = watch(prepare.prepare());
+        await ticks();
+        report(!next.done && state.builds.length === 2 && state.builds[1].commandLine === 'the build for another simulator build-for-testing',
+            'a changed selection makes the next request wait for a build again, for testing', state.builds[1]?.commandLine);
+        state.builds[1].end();
+        await ticks();
+    }
+
+    console.log('packages that cannot be fetched');
+    {
+        const { state, prepare } = coordinator();
+        const request = watch(prepare.prepare());
+        await ticks();
+        state.builds[0].print(PACKAGES_UNRESOLVED);
+        state.builds[0].end(74);
+        await ticks();
+        report(state.builds.length === 2 && state.builds[1].commandLine === 'the build build-for-testing -skipPackageUpdates' && !request.done,
+            'a build that ends before compiling because the packages could not be resolved runs once more without updating them', state.builds[1]?.commandLine);
+        report(state.log.some((line) => /packages could not be fetched/.test(line)), 'the log says so');
+        state.builds[1].end(0);
+        await ticks();
+        report(request.done && state.stamps.has(state.command.stamp), 'and that build answers the request and leaves the stamp');
+    }
+    {
+        const { state, prepare } = coordinator();
+        const request = watch(prepare.prepare());
+        await ticks();
+        state.builds[0].print(PACKAGES_UNRESOLVED);
+        state.builds[0].end(74);
+        await ticks();
+        state.builds[1].print(PACKAGES_UNRESOLVED);
+        state.builds[1].end(74);
+        await ticks();
+        report(request.done && state.builds.length === 2 && !state.stamps.has(state.command.stamp), 'unresolved the second time too: the request is answered, there is no third try and no stamp', `${state.builds.length} build(s)`);
+        const next = watch(prepare.prepare());
+        await ticks();
+        report(next.done && state.builds.length === 2, 'and no build for the next request while nothing has changed');
+    }
+    {
+        // Both second tries in one build: refused for testing, then the packages.
+        const { state, prepare } = coordinator();
+        const request = watch(prepare.prepare());
+        await ticks();
+        state.builds[0].print(REFUSED_FOR_TESTING);
+        state.builds[0].end(70);
+        await ticks();
+        state.builds[1].print(PACKAGES_UNRESOLVED);
+        state.builds[1].end(74);
+        await ticks();
+        report(state.builds.length === 3 && state.builds[2].commandLine === 'the build build -skipPackageUpdates', 'the two second tries follow one another where both apply', state.builds[2]?.commandLine);
+        state.builds[2].end(0);
+        await ticks();
+        report(request.done && state.stamps.has(state.command.stamp), 'and the build that got through answers the request');
     }
 
     console.log('a build that changes the workspace each time it runs');
     {
         // What the editor's watcher reports is told as such: only that can be a build's own write.
-        const { state, prepare } = coordinator({ output: true });
+        const { state, prepare } = coordinator({ stamped: true });
         state.during = () => prepare.changed(true);
         const ask = async () => { const request = watch(prepare.prepare()); await ticks(); return request.done; };
         await ask();
@@ -304,9 +559,9 @@ async function checkCoordinator() {
     }
     {
         // One change by the user while a build ran: the follow-up sees none and is simply current.
-        const { state, prepare } = coordinator({ output: true });
+        const { state, prepare } = coordinator({ stamped: true });
         await prepare.prepare();
-        // The request is answered before the owed build starts: the checks before a start run beside the reply.
+        // The request is answered before the owed build starts: the check before a start runs beside the reply.
         await ticks();
         prepare.changed(true);
         state.builds[0].end();
@@ -321,7 +576,7 @@ async function checkCoordinator() {
     }
     {
         // Another model or another selection is no file a build wrote: it is never taken for a build's doing.
-        const { state, prepare } = coordinator({ output: true });
+        const { state, prepare } = coordinator({ stamped: true });
         state.during = () => prepare.changed(true);
         const ask = async () => { const request = watch(prepare.prepare()); await ticks(); return request.done; };
         await ask();
@@ -340,7 +595,7 @@ async function checkCoordinator() {
     console.log('a change the editor reports after the build has ended');
     {
         // The editor's watcher reports a write about 150 ms late, so a short build that writes can be over first.
-        const { state, prepare } = coordinator({ output: true, lateReportMs: 150 });
+        const { state, prepare } = coordinator({ stamped: true, lateReportMs: 150 });
         const ask = async () => { const request = watch(prepare.prepare()); await ticks(); return request.done; };
         await ask();
         state.builds[0].end();
@@ -383,10 +638,10 @@ async function checkCoordinator() {
         state.command = undefined;
         const request = watch(prepare.prepare());
         await ticks();
-        report(request.done && state.builds.length === 0, 'with no background build (no selection, a test target on My Mac or a device) a request is answered at once');
+        report(request.done && state.builds.length === 0, 'with no build to run (nothing selected) a request is answered at once');
         prepare.userEnded('build', undefined, true);
         await ticks();
-        report(state.builds.length === 0 && state.looks === 1, "and a build of the user's still asks the files to look again, with nothing owed");
+        report(state.builds.length === 0 && state.looks === 0, "and a build of the user's asks nothing of the files, with nothing owed");
     }
     {
         const { state, prepare } = coordinator();
@@ -399,145 +654,66 @@ async function checkCoordinator() {
         await ticks();
         report(state.builds.length === 0, 'and nothing owed is built');
     }
-
-    console.log("a destination's conditions (My Mac, a device)");
     {
-        const { state, prepare } = coordinator({ output: true, question: true });
+        const { state, prepare } = coordinator({ stamped: true, slowFirstLaunch: true });
         const request = watch(prepare.prepare());
         await ticks();
-        report(request.done && state.questions.length === 1 && state.builds.length === 0,
-            'a request that has output to use is answered before the question is', `${state.questions.length} question(s) open, ${state.builds.length} build(s)`);
-        state.questions[0](false);
+        report(request.done && state.firstLaunches.length === 1 && state.builds.length === 0, 'with a stamp, a request does not wait for a first-launch check that takes long');
+        state.firstLaunches[0](true);
         await ticks();
-        report(state.builds.length === 0 && state.looks === 0, 'while the answer is no, nothing is built');
-        const again = watch(prepare.prepare());
-        await ticks();
-        state.questions[1](true);
-        await ticks();
-        report(again.done && state.builds.length === 1, 'with yes, the build that is owed starts', `${state.builds.length} build(s)`);
-        state.builds[0].end();
-        await ticks();
-        report(state.looks === 1, 'and open files look again when it has ended');
+        report(state.builds.length === 1, 'and the owed build starts after that check', `${state.builds.length} build(s)`);
     }
     {
-        const { state, prepare } = coordinator({ output: true, question: true });
+        const { state, prepare } = coordinator({ stamped: true });
         const first = watch(prepare.prepare());
         const second = watch(prepare.prepare());
         await ticks();
-        state.questions.forEach((answer) => answer(true));
-        await ticks();
-        report(first.done && second.done && state.questions.length === 2 && state.builds.length === 1,
-            'two requests answered while a question is open start one owed build, not two', `${state.builds.length} build(s)`);
+        report(first.done && second.done && state.builds.length === 1, 'two requests answered in one moment start one owed build, not two', `${state.builds.length} build(s)`);
     }
     {
-        const { state, prepare } = coordinator({ output: true, question: true, slowFirstLaunch: true });
-        const request = watch(prepare.prepare());
-        await ticks();
-        report(request.done && state.firstLaunches.length === 1 && state.questions.length === 0 && state.builds.length === 0,
-            'nor does that request wait for a first-launch check that takes long');
-        state.firstLaunches[0](true);
-        await ticks();
-        report(state.questions.length === 1 && state.builds.length === 0, 'the question comes after that check');
-        state.questions[0](true);
-        await ticks();
-        report(state.builds.length === 1, 'and the owed build starts after both', `${state.builds.length} build(s)`);
-    }
-    {
-        const { state, prepare } = coordinator({ output: true, question: 'rejects' });
-        const request = watch(prepare.prepare());
-        await ticks();
-        report(request.done && state.builds.length === 0 && state.log.some((line) => /could not be asked: the question failed/.test(line)),
-            'a question that fails counts as no, and the log says so');
-    }
-    {
-        const { state, prepare } = coordinator({ output: true, question: true });
+        const { state, prepare } = coordinator({ stamped: true, slowFirstLaunch: true });
         await prepare.prepare();
         await ticks();
         state.busy = true;
-        state.questions[0](true);
-        await ticks();
-        report(state.builds.length === 0, "a build of the user's that begins while the question is open keeps the background build from starting");
-    }
-    {
-        const { state, prepare } = coordinator({ output: true, question: true });
-        await prepare.prepare();
-        await ticks();
-        state.command = { ...state.command, commandLine: 'the build for another destination' };
-        state.questions[0](true);
-        await ticks();
-        report(state.builds.length === 0, 'an answer for a selection that has changed meanwhile starts nothing: the next request asks for the new one');
-    }
-    {
-        const { state, prepare } = coordinator({ output: true, question: true, slowFirstLaunch: true });
-        await prepare.prepare();
-        await ticks();
-        state.command = { ...state.command, commandLine: 'the build for another destination' };
         state.firstLaunches[0](true);
         await ticks();
-        report(state.questions.length === 0 && state.builds.length === 0,
-            'a selection that changes before the conditions are asked is not asked about: an answer belongs to the command it lets start');
+        report(state.builds.length === 0, "a build of the user's that begins while that check is open keeps the owed build from starting");
     }
     {
-        const { state, prepare } = coordinator({ output: true, question: true });
-        prepare.changed();
-        prepare.settle();
+        const { state, prepare } = coordinator({ stamped: true, slowFirstLaunch: true });
+        await prepare.prepare();
         await ticks();
-        report(state.questions.length === 1 && state.builds.length === 0, "the look after the user's activity ends asks the question too");
-        state.questions[0](false);
+        state.command = commandFor('the build for another destination');
+        state.firstLaunches[0](true);
         await ticks();
-        prepare.settle();
-        await ticks();
-        state.questions[1](true);
-        await ticks();
-        report(state.builds.length === 1, 'and starts the owed build on a yes', `${state.builds.length} build(s)`);
-    }
-    {
-        const { state, prepare } = coordinator({ question: true });
-        const request = watch(prepare.prepare());
-        await ticks();
-        report(!request.done && state.questions.length === 1, 'with nothing built, a request asks before it is answered');
-        state.questions[0](false);
-        await ticks();
-        report(request.done && state.builds.length === 0, 'and a no answers it with no build');
+        report(state.builds.length === 0, 'a selection that changed while that check was open starts nothing: the next request asks for the new one');
     }
     {
         const { state, prepare } = coordinator({ slowFirstLaunch: true });
         const request = watch(prepare.prepare());
         await ticks();
-        report(!request.done && state.builds.length === 0, 'with nothing built, a request still waits for the first-launch check');
+        report(!request.done && state.builds.length === 0, 'without a stamp, a request waits for the first-launch check');
         state.firstLaunches[0](true);
         await ticks();
-        report(!request.done && state.builds.length === 1, 'and then for the build, as before');
+        report(!request.done && state.builds.length === 1, 'and then for the build');
         state.builds[0].end();
         await ticks();
         report(request.done, 'which answers it');
     }
-    {
-        const { state, prepare } = coordinator({ output: true, question: true });
-        prepare.changed();
-        const started = prepare.userStarting();
-        prepare.userEnded('build', started.token, true);
-        await ticks();
-        const request = watch(prepare.prepare());
-        await ticks();
-        report(request.done && state.questions.length === 0 && state.builds.length === 0,
-            "the user's own Build that ran to its end makes the output current, with no question asked");
-    }
 
     console.log('what a build prints');
-    const block = (target) => `SwiftDriver ${target} normal arm64 com.apple.xcode.tools.swift.compiler (in target '${target}' from project 'MyApp')\n    cd /w\n    builtin-SwiftDriver -- /x/swiftc -module-name ${target}\n\n`;
     {
         const { state, prepare } = coordinator({ reads: true });
         prepare.prepare();
         await ticks();
-        state.builds[0].print(`${block('MyApp')}/w/A.swift:3:9: error: cannot find 'missing' in scope\n    let x = missing\n`);
+        state.builds[0].print(`${DRIVER('MyApp')}/w/A.swift:3:9: error: cannot find 'missing' in scope\n    let x = missing\n`);
         state.builds[0].print('/w/B.swift:1:1: error: second\nerror: third\nerror: fourth\n** BUILD FAILED **\n');
         state.builds[0].end(65);
         await ticks();
         const line = state.log.find((entry) => /background build ended/.test(entry)) || '';
         report(/ended: exit 65 after [\d.]+ s: \/w\/A\.swift:3:9: error: cannot find 'missing' in scope \| \/w\/B\.swift:1:1: error: second \| error: third$/.test(line),
             "a failed build's log line names the first lines of its output that name an error, three at most", line);
-        report(state.builds[0].takesOutput && state.readers.length === 1 && state.readers[0].ended === 1 && state.readers[0].reader.blocks.length === 1,
+        report(state.readers.length === 1 && state.readers[0].ended === 1 && state.readers[0].reader.blocks.length === 1,
             'the build prints into a reader of its own, which is told once that the build has ended');
     }
     {
@@ -551,29 +727,31 @@ async function checkCoordinator() {
         report(/ended: exit 0 after [\d.]+ s$/.test(line), 'a build that ends well names none', line);
     }
     {
-        const { state, prepare } = coordinator({ reads: true, output: true });
+        const { state, prepare } = coordinator({ reads: true, stamped: true });
         prepare.prepare();
         await ticks();
-        state.builds[0].print(block('MyKit'));
-        state.builds[0].print(block('MyApp').slice(0, 120));
+        state.builds[0].print(DRIVER('MyKit'));
+        state.builds[0].print(DRIVER('MyApp').slice(0, 120));
         const started = prepare.userStarting();
         state.builds[0].gone();
         await started.ready;
         await ticks();
         const line = state.log.find((entry) => /background build stopped/.test(entry)) || '';
-        report(/stopped after [\d.]+ s: your build or run starts; 1 driver line\(s\) read$/.test(line) && state.readers[0].ended === 1,
+        report(/stopped after [\d.]+ s: your build starts; 1 driver line\(s\) read$/.test(line) && state.readers[0].ended === 1,
             "a stopped build's log line counts the driver lines it had printed whole", line);
         prepare.userEnded('build', started.token, true);
         await ticks();
     }
     {
+        // A line cut in two by the pipe, and one that only looks like a compiler's.
         const { state, prepare } = coordinator();
-        prepare.prepare();
+        const request = watch(prepare.prepare());
         await ticks();
+        state.builds[0].print('note: SwiftDriver is mentioned here\nSwiftDr');
+        state.builds[0].print("iver MyKit normal arm64 com.apple.xcode.tools.swift.compiler (in target 'MyKit' from project 'MyApp')\n");
         state.builds[0].end(65);
         await ticks();
-        report(!state.builds[0].takesOutput && /ended: exit 65 after [\d.]+ s$/.test(state.log.find((entry) => /background build ended/.test(entry)) || ''),
-            'with nothing to read the output, the build is run without and the log line is as before');
+        report(request.done && state.stamps.has(state.command.stamp), 'the coordinator reads the output itself for whether a compiler ran, also across the pieces it arrives in');
     }
     for (const [reads, label] of [
         ['failing', 'a reader that cannot be made keeps no build from running: the request is answered at its end and the next one builds nothing'],
@@ -590,6 +768,53 @@ async function checkCoordinator() {
         await ticks();
         report(ran === 1 && waiting.done && next.done && state.builds.length === 1 && /ended: exit 0 after [\d.]+ s$/.test(state.log.find((entry) => /background build ended/.test(entry)) || ''),
             label, `${state.builds.length} build(s)`);
+    }
+
+    console.log('the Mac');
+    {
+        const { state, prepare } = coordinator();
+        state.command = commandFor('the build', { registeredApps: '/folder/registered-launchservices.txt' });
+        const request = watch(prepare.prepare());
+        await ticks();
+        report(state.unregistered.length === 0, 'nothing is taken out of the registry while the build runs');
+        state.builds[0].end();
+        await ticks();
+        report(request.done && state.unregistered.join() === '/folder/registered-launchservices.txt', "after a build for the Mac, what its record names is taken out of the system's registry", state.unregistered.join());
+        prepare.changed();
+        await prepare.prepare();
+        await ticks();
+        const started = prepare.userStarting();
+        state.builds[1].gone();
+        await started.ready;
+        report(state.unregistered.length === 2, 'and after one that was stopped as well', `${state.unregistered.length}`);
+        prepare.userEnded('build', started.token, true);
+        await ticks();
+    }
+    {
+        // The system can finish registering an app after the build has exited: what is taken out is taken out once more a little later.
+        const { state, prepare } = coordinator({ registeredLateMs: 30 });
+        state.command = commandFor('the build', { registeredApps: '/folder/registered-launchservices.txt' });
+        const request = watch(prepare.prepare());
+        await ticks();
+        state.builds[0].end();
+        await ticks();
+        report(request.done && state.unregistered.length === 1, 'the request is answered once the apps are taken out the first time', `${state.unregistered.length}`);
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        report(state.unregistered.length === 2 && state.unregistered[1] === '/folder/registered-launchservices.txt', 'a little later they are taken out once more', `${state.unregistered.length}`);
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        report(state.unregistered.length === 2, 'and no third time');
+    }
+    {
+        // A stop before that second look: it is taken then, and no timer is left behind.
+        const { state, prepare } = coordinator({ registeredLateMs: 60000 });
+        state.command = commandFor('the build', { registeredApps: '/folder/registered-launchservices.txt' });
+        const request = watch(prepare.prepare());
+        await ticks();
+        state.builds[0].end();
+        await ticks();
+        report(request.done && state.unregistered.length === 1, 'with the second look still to come', `${state.unregistered.length}`);
+        await prepare.dispose();
+        report(state.unregistered.length === 2, 'a coordinator that is disposed takes it then', `${state.unregistered.length}`);
     }
 
     console.log('the end');
@@ -609,6 +834,15 @@ async function checkCoordinator() {
         prepare.userEnded('build', undefined, true);
         await ticks();
         report(later.done && state.builds.length === 1 && state.looks === 0, 'afterwards requests are answered at once and nothing is built or asked');
+    }
+    {
+        const { state, prepare } = coordinator();
+        state.busy = true;
+        const waiting = watch(prepare.prepare());
+        await ticks();
+        await prepare.dispose();
+        await ticks();
+        report(waiting.done && state.builds.length === 0, "a request that waited for a build of the user's to end is answered when the coordinator is disposed");
     }
 }
 
@@ -866,6 +1100,46 @@ function checkCommandLine() {
     report(/&& touch -c ".*\/Debug\/MyApp\.app"$/.test(backgroundBuildCommandLine(mac, false)?.commandLine || ''), "My Mac's keeps the touch of the built app");
 }
 
+async function checkEditorBuild() {
+    console.log("the editor's build");
+    const base = { projectFile: "My App's.xcodeproj", schemeName: 'My App $x "q"', targetName: 'MyApp', productName: 'MyApp' };
+    const simulator = { ...base, simulatorDevice: 'iPhone', simulatorUdid: '00000000-0000-0000-0000-000000000001', destinationType: 'simulator' };
+    const device = { ...base, simulatorDevice: 'My iPhone', simulatorUdid: '00000000-0000000000000002', destinationType: 'device', isPhysicalDevice: true, deviceIdentifier: 'A0000000-0000-0000-0000-000000000002' };
+    const mac = { ...base, simulatorDevice: 'My Mac', simulatorUdid: '', destinationType: 'mac' };
+    const workspace = "/Users/me/work [a]{b}*c $x 'q' \"r\"";
+    const folder = editorDerivedDataPath(workspace);
+    report(folder === path.join(indexPathForWorkspace(workspace), 'DerivedData') && editorProductsRoot(workspace) === path.join(folder, 'Build', 'Products'),
+        "its folder is the workspace's own, inside the folder VSXcode keeps the workspace's index in", folder);
+    // What zsh makes of a command line: its words, one a line.
+    const words = (line) => spawnSync('/bin/zsh', ['-c', `print -rl -- ${line.replace(/^set -eo pipefail; /, '').replace(/ 2>&1$/, '')}`], { encoding: 'utf8' }).stdout.replace(/\n$/, '').split('\n');
+    for (const [label, config, destination] of [['a simulator', simulator, 'id=00000000-0000-0000-0000-000000000001'], ['a device', device, 'generic/platform=iOS'], ['My Mac', mac, 'platform=macOS']]) {
+        const line = editorBuildCommandLine(config, folder, 'build-for-testing');
+        const expected = ['xcodebuild', '-project', config.projectFile, '-scheme', config.schemeName, '-configuration', 'Debug', '-destination', destination, '-derivedDataPath', folder,
+            'CODE_SIGNING_ALLOWED=NO', 'VSXCODE_EDITOR_BUILD=YES', '-IDEBuildingContinueBuildingAfterErrors=YES', 'build-for-testing'];
+        report(JSON.stringify(words(line)) === JSON.stringify(expected) && line.startsWith('set -eo pipefail; xcodebuild ') && line.endsWith(' build-for-testing 2>&1'),
+            `for ${label}: one shape, unsigned, into that folder, each argument reaching xcodebuild as it is whatever characters it holds`, JSON.stringify(words(line)));
+        report(!/allowProvisioningUpdates|-sdk |PRODUCT_BUNDLE_IDENTIFIER|touch /.test(line), 'with no provisioning flag, no SDK, no bundle id override and nothing touched');
+    }
+    report(/ -destination 'generic\/platform=iOS' /.test(editorBuildCommandLine(device, folder, 'build-for-testing')), 'a device is any iOS device: no phone is named');
+    const plain = words(editorBuildCommandLine(simulator, folder, 'build'));
+    const skipping = words(editorBuildCommandLine(simulator, folder, 'build', true));
+    report(plain[plain.length - 1] === 'build' && !plain.includes('-skipPackageUpdates'), "the Build button's action is the same line with `build`");
+    report(skipping[skipping.length - 1] === 'build' && skipping[skipping.length - 2] === '-skipPackageUpdates' && skipping.length === plain.length + 1, 'and the second try for the packages adds one switch to either');
+    report(editorBuildStampPath(workspace, 'My/App', 'simulator') === path.join(indexPathForWorkspace(workspace), 'Built', 'My%2FApp.Debug-iphonesimulator')
+        && editorBuildStampPath(workspace, 'MyApp', 'mac') !== editorBuildStampPath(workspace, 'MyApp', 'device'),
+        'the stamp is a file beside the build folder, one per scheme and kind of destination', editorBuildStampPath(workspace, 'My/App', 'simulator'));
+    report(registeredAppsRecordPath(folder) === path.join(folder, 'Build', 'Intermediates.noindex', 'XCBuildData', 'registered-launchservices.txt'), "a Mac build's record of what it registered is read where Xcode writes it");
+
+    // The runner hands the build its environment.
+    const seen = [];
+    const result = await runBackgroundBuild('print -r -- "[$DEVELOPER_DIR]"', os.tmpdir(), new AbortController().signal, (bytes) => seen.push(bytes.toString()), { ...process.env, DEVELOPER_DIR: '/the/window/Xcode' });
+    report(result.exitCode === 0 && seen.join('') === '[/the/window/Xcode]\n', 'the runner starts the build in the environment it is given', JSON.stringify(seen.join('')));
+    // With no record there is nothing to take out of the registry, and nothing fails.
+    const none = watch(unregisterApps(path.join(os.tmpdir(), 'vsxcode-prepare-check-no-such-record.txt')));
+    await sleep(50);
+    report(none.done, 'where a build left no record, taking its apps out of the registry does nothing');
+}
+
 async function checkConditions() {
     console.log('whether a build may start for My Mac or a device');
     const base = { projectFile: 'MyApp.xcodeproj', schemeName: 'MyApp', targetName: 'MyApp', productName: 'MyApp' };
@@ -911,6 +1185,7 @@ async function checkConditions() {
     await checkActivity();
     await checkTerminal();
     checkCommandLine();
+    await checkEditorBuild();
     await checkConditions();
     if (failures > 0) {
         console.log(`\n${failures} prepare check failure(s).`);

@@ -17,7 +17,7 @@ The extension activates on `workspaceContains:**/*.pbxproj`, `workspaceContains:
 ### Language support: two modes
 - **Which mode a workspace is in** is decided when its window opens. If the workspace root holds a `Package.swift` with the "Managed by VSXcode — changes will be overwritten" header, or the selected Xcode is 26 or earlier, the workspace is in **package mode**: the sections "Package.swift generation" and "SourceKit-LSP arguments" below apply. Otherwise (Xcode 27 or later, Swift 6.4) it is **served from memory**: VSXcode runs Xcode's SourceKit-LSP itself and tells it each file's target and compiler arguments from the project file. Code completion, diagnostics, hover and go-to-definition then work with **no `Package.swift`, no SourceKit-LSP settings and no `.build` folder** in the workspace, and without the Swift extension.
 - **Served from memory, don't create a `Package.swift`** for the Xcode project, and don't run the Generate Package.swift command to "fix" or "refresh" language support: that command writes the generated manifest and moves the workspace into package mode for good. A `Package.swift` of the user's own in the root (a real Swift package beside the project) is theirs: VSXcode leaves it alone, so you may edit it as part of the package's own work.
-- **Other targets and Swift packages** resolve from Xcode's build output, which VSXcode keeps current with background builds (the Build button's own build, never while a build, a run or a debug session of the user's is under way; for My Mac and a physical device only after one of the user's builds has signed the app). "No such module" in the editor right after a change in another target usually clears by itself once that build has ended; a build through `vsxcode.sidebar.build` settles it at once.
+- **Other targets and Swift packages** resolve from a build VSXcode runs for the editor in the background: the project unsigned, into a folder of its own per workspace (`~/Library/Developer/VSCode/Index/<workspace>/DerivedData`), alike for a simulator, a physical device and My Mac, never while a build or test run of the user's is under way. "No such module" in the editor right after a change in another target usually clears by itself once that build has ended (VSXcode's output channel logs `background build started` and `ended`). A build through `vsxcode.sidebar.build` goes into the user's own build folder and changes nothing the editor reads.
 - **To restart the language server**, run `vsxcode.restartLanguageServer`: it restarts VSXcode's own SourceKit-LSP, or in package mode the Swift extension's. If VSXcode's server could not start, VSXcode shows a warning with the reason; nothing is generated in its place.
 
 ### Package.swift generation
@@ -119,7 +119,7 @@ User-facing commands (palette and programmatic):
 | `vsxcode.sidebar.build` | Build (same as `Cmd+Shift+B`) |
 | `vsxcode.sidebar.buildAndRun` | Build & run with debugger (same as `Cmd+R`) |
 | `vsxcode.sidebar.refresh` | Refresh sidebar UI |
-| `vsxcode.sidebar.cleanDerivedData` | Delete the current scheme's DerivedData tree (or all schemes) after confirmation; refuses while a build/test/debug is active |
+| `vsxcode.sidebar.cleanDerivedData` | Delete the current scheme's DerivedData tree, all schemes', or the editor's own build folder and index, whichever is picked, after confirmation; refuses while a build/test/debug is active |
 
 Invoke programmatically with:
 ```ts
@@ -199,7 +199,7 @@ Before doing one of these manually, check the table:
 | Configure swift-format rules | Open the **Code Format** sidebar panel |
 | Refresh SourceKit-LSP after Xcode version switch | Served from memory: reload the window. Package mode: run command `vsxcode.createFromXcodeproj` to regenerate Package.swift and the SourceKit-LSP arguments |
 | Language server misbehaves (stale or missing diagnostics) | Run command `vsxcode.restartLanguageServer` |
-| Clean the build cache (stale build state, disk space) | Run command `vsxcode.sidebar.cleanDerivedData` — do not `rm -rf` DerivedData by hand |
+| Clean the build cache (stale build state, disk space) | Run command `vsxcode.sidebar.cleanDerivedData` and pick the scheme; pick the editor's build folder and index instead when the editor's own answers look stale — do not `rm -rf` DerivedData by hand |
 
 ---
 

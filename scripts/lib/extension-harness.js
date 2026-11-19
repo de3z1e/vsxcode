@@ -11,10 +11,17 @@
  * `languageClient` gives the stand-in its options. A step can
  * also start or end a debug session (`debug`), write or remove a file anywhere (`file`; with `exists` it records
  * whether each named path is there, with `untilNewer` it waits until one of the named files is newer than another),
- * count the processes whose command line holds a text (`processes`) and run the extension's `deactivate`; `untilLog`
- * on a step waits for a log line before the step is taken for done; `languageClient.debugSession` starts with a debug
- * session active,
+ * count the processes whose command line holds a text (`processes`), make the stand-in ask the build server to
+ * prepare as SourceKit-LSP does before it type-checks a file (`prepare`), let a time pass (`wait`) and run the
+ * extension's `deactivate`; `untilLog` on a step waits for a log line before the step is taken for done;
+ * `languageClient.debugSession` starts with a debug session active,
  * `activeDocument` puts a Swift file of the workspace in front, and `watchGone` records when a path disappears.
+ *
+ * A run has a time limit (`timeoutMs`, four minutes unless given). Ten seconds before it the child ends the run
+ * itself: it deactivates the extension, so that no build the extension started outlives the run, and hands over
+ * the steps done and the unfinished one with what it had seen, which says where the run stood. The results are
+ * written whole before the child exits: stdout is a pipe, which takes 64 KB at once, and a process that exits
+ * right after a longer write loses the rest of it.
  *
  * Extensions other than VSXcode: `missingExtensions` names the ones `vscode.extensions.getExtension` finds nothing
  * for (every other id is there), and an `extensions` step makes some of them appear and tells the listeners of
@@ -35,8 +42,8 @@
  * open: whoever awaits its answer keeps waiting, until a `releaseNotices` step answers every open notice with its
  * `releaseWith` (or closes it without a choice). An `extensions` step can also make extensions go (`disappear`).
  *
- * What the extension runs through the shell (`/bin/zsh -c`, as its background builds are run) is recorded with its
- * command line, as `shell` events.
+ * What the extension runs through the shell (`/bin/zsh -c`, as the editor's builds are run) is recorded with its
+ * command line and the `DEVELOPER_DIR` of its environment, as `shell` events.
  *
  * `onState: { key, fire }` on a step delivers the watcher event `fire` at the moment the extension stores that key of
  * the workspace state during the step, once: an event that arrives between a stored value and what follows it.
@@ -104,7 +111,7 @@ function changedFiles(before, after) {
 
 // ── Child: one activation against the stub ───────────────────────────────────────────
 
-function runChild({ root, statePath, steps, languageClient, missingExtensions, globalStatePath, swiftExtension, failingSettings }) {
+function runChild({ root, statePath, steps, languageClient, missingExtensions, globalStatePath, swiftExtension, failingSettings, limitMs }) {
     const events = [];
     let lastActivity = Date.now();
     const record = (type, detail) => {
@@ -323,11 +330,13 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                 return answer === null ? undefined : answer;
             },
             showErrorMessage: async (message) => { record('error', { message: String(message) }); return undefined; },
+            // Records the item labels in their order (never a description or a detail, which can hold a path); answered from `inputs` by label.
             showQuickPick: async (items, options) => {
-                record('quickPick', { placeHolder: options && options.placeHolder });
-                const answer = inputs.shift();
                 const labelOf = (item) => (typeof item === 'string' ? item : item && item.label);
-                return answer === undefined ? undefined : (await items).find((item) => labelOf(item) === answer);
+                const offered = await items;
+                record('quickPick', { placeHolder: options && options.placeHolder, labels: offered.map(labelOf) });
+                const answer = inputs.shift();
+                return answer === undefined ? undefined : offered.find((item) => labelOf(item) === answer);
             },
             // Records only item labels (My Mac's description holds this Mac's name); answered from `inputs` by label, else closed.
             createQuickPick: () => {
@@ -439,7 +448,11 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
     const childProcess = require('child_process');
     const spawnProcess = childProcess.spawn;
     childProcess.spawn = function (command, args, ...rest) {
-        if (command === '/bin/zsh' && Array.isArray(args) && args[0] === '-c') { record('shell', { commandLine: String(args[1]) }); }
+        if (command === '/bin/zsh' && Array.isArray(args) && args[0] === '-c') {
+            // With the Xcode it is to run under, when its environment names one.
+            const environment = rest[0] && typeof rest[0] === 'object' ? rest[0].env : undefined;
+            record('shell', { commandLine: String(args[1]), developerDir: environment ? environment.DEVELOPER_DIR : undefined });
+        }
         return spawnProcess.call(this, command, args, ...rest);
     };
 
@@ -453,10 +466,12 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
         asAbsolutePath: (p) => path.join(REPO, p)
     };
 
+    let languageStandIn;
     if (languageClient) {
         // The in-memory mode's own client library, replaced the way `vscode` is: the stand-in talks to the build
         // server as SourceKit-LSP would and records what it is told.
         const standIn = require('./language-client-stand-in.js')({ record, options: languageClient, repo: REPO, root });
+        languageStandIn = standIn;
         const resolveBeforeStandIn = Module._resolveFilename;
         Module._resolveFilename = function (request, ...rest) {
             return request === 'vscode-languageclient/node' ? request : resolveBeforeStandIn.call(this, request, ...rest);
@@ -471,11 +486,59 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
         }
     };
 
+    const results = [];
+    /**
+     * Writes the run's results and ends the process once they are written: stdout is a pipe, which takes 64 KB at
+     * once, and a process that exits right after a longer write loses the rest of it (measured: 65,535 of 200,000 bytes).
+     */
+    let handedOver = false;
+    const handOver = (what) => {
+        if (handedOver) { return; }
+        handedOver = true;
+        process.stdout.write(`${JSON.stringify(what)}\n`, () => process.exit(0));
+    };
+    /** The step under way: where a run stood when it was stopped at its time limit. */
+    let underWay;
+    const resultOf = (step, firstEvent) => {
+        const stepEvents = events.slice(firstEvent);
+        return {
+            kind: step.kind,
+            events: stepEvents.filter((event) => event.type !== 'log'),
+            log: stepEvents.filter((event) => event.type === 'log').map((event) => event.line),
+            // Log lines and the other events in the one order they came in.
+            sequence: stepEvents.map((event) => (event.type === 'log' ? `log: ${event.line}` : event.type === 'language' ? `language: ${event.what}` : event.type)),
+            changed: changedFiles(stepStart, hashFiles(root)),
+            hashes: hashFiles(root),
+            times: fileTimes(root)
+        };
+    };
+    // A run that takes longer than its limit is stopped by the parent, which then takes nothing more from it. So the
+    // run ends itself a little earlier: it hands over the steps done, with the unfinished one's events and log, which
+    // is what says why, and deactivates the extension, so that no build the extension started outlives the run.
+    let stoppedAtLimit = false;
+    if (limitMs) {
+        setTimeout(() => {
+            stoppedAtLimit = true;
+            if (underWay) {
+                record('threw', { error: `the run was stopped at its time limit during step ${results.length} (${underWay.step.kind})` });
+                results.push(resultOf(underWay.step, underWay.firstEvent));
+            } else {
+                results.push({ kind: 'harness', events: [{ type: 'threw', error: 'the run was stopped at its time limit' }] });
+            }
+            let extension;
+            try { extension = require(path.join(OUT, 'extension.js')); } catch { extension = undefined; }
+            Promise.race([
+                Promise.resolve().then(() => extension && extension.deactivate()).catch(() => undefined),
+                new Promise((resolve) => setTimeout(resolve, 4000))
+            ]).then(() => handOver(results));
+        }, limitMs);
+    }
+
     (async () => {
-        const results = [];
         const extension = require(path.join(OUT, 'extension.js'));
         for (const step of steps) {
             const firstEvent = events.length;
+            underWay = { step, firstEvent };
             stepStart = hashFiles(root);
             onState = step.onState;
             answers = [...(step.answers || [])];
@@ -518,6 +581,9 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                     record('released', { count: released.length });
                 } else if (step.kind === 'debug') {
                     setDebugSession(step.active);
+                } else if (step.kind === 'prepare') {
+                    // SourceKit-LSP asks to prepare, as it does before it type-checks a file.
+                    record('prepare', { sent: Boolean(languageStandIn && languageStandIn.prepareNow()) });
                 } else if (step.kind === 'file') {
                     if (step.write) {
                         fs.mkdirSync(path.dirname(joined(step.write)), { recursive: true });
@@ -547,6 +613,9 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                     record('processes', { count: found.length });
                 } else if (step.kind === 'deactivate') {
                     await extension.deactivate();
+                } else if (step.kind === 'wait') {
+                    // For what the extension does by a timer of its own.
+                    await new Promise((resolve) => setTimeout(resolve, step.ms));
                 }
                 if (step.untilLog) {
                     // The step is done once the line is there: what it started may take longer than the quiet that ends a step.
@@ -561,26 +630,17 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
             }
             lastActivity = Date.now();
             await waitForQuiet();
-            const stepEvents = events.slice(firstEvent);
-            results.push({
-                kind: step.kind,
-                events: stepEvents.filter((event) => event.type !== 'log'),
-                log: stepEvents.filter((event) => event.type === 'log').map((event) => event.line),
-                // Log lines and the other events in the one order they came in.
-                sequence: stepEvents.map((event) => (event.type === 'log' ? `log: ${event.line}` : event.type === 'language' ? `language: ${event.what}` : event.type)),
-                changed: changedFiles(stepStart, hashFiles(root)),
-                hashes: hashFiles(root),
-                times: fileTimes(root)
-            });
+            if (stoppedAtLimit) { return; }
+            results.push(resultOf(step, firstEvent));
+            underWay = undefined;
         }
+        if (stoppedAtLimit) { return; }
         for (const subscription of context.subscriptions) {
             try { if (subscription && typeof subscription.dispose === 'function') { subscription.dispose(); } } catch { /* ignore */ }
         }
-        process.stdout.write(`${JSON.stringify(results)}\n`);
-        process.exit(0);
+        handOver(results);
     })().catch((error) => {
-        process.stdout.write(`${JSON.stringify([{ kind: 'harness', events: [{ type: 'threw', error: String(error.stack || error) }] }])}\n`);
-        process.exit(0);
+        handOver([{ kind: 'harness', events: [{ type: 'threw', error: String(error.stack || error) }] }]);
     });
 }
 
@@ -594,15 +654,18 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
 function runSteps(workspace, steps, options = {}) {
     const child = spawnSync(process.execPath, [__filename, '--child', JSON.stringify({
         ...workspace, steps, languageClient: options.languageClient || {}, missingExtensions: options.missingExtensions, globalStatePath: options.globalStatePath,
-        swiftExtension: options.swiftExtension, failingSettings: options.failingSettings
+        swiftExtension: options.swiftExtension, failingSettings: options.failingSettings,
+        // The run ends itself before the limit below, which only holds for a run that can't.
+        limitMs: (options.timeoutMs || 240000) - 10000
     })], {
-        encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: options.timeoutMs || 240000, env: { ...process.env, ...options.environment }
+        encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: options.timeoutMs || 240000, env: { ...process.env, ...options.environment }
     });
     const lines = (child.stdout || '').trim().split('\n');
     try {
         return JSON.parse(lines[lines.length - 1]);
     } catch {
-        return [{ kind: 'harness', events: [{ type: 'threw', error: `child produced no result: ${(child.stderr || '').slice(0, 400)}` }] }];
+        const how = child.error ? `${child.error.code || child.error.message}` : `exit ${child.status}${child.signal ? `, ${child.signal}` : ''}`;
+        return [{ kind: 'harness', events: [{ type: 'threw', error: `child produced no result (${how}): ${(child.stderr || '').slice(0, 400)}` }] }];
     }
 }
 

@@ -254,6 +254,19 @@ async function checkRecord(firstText, secondText) {
         'a target whose translation changed since keeps the translation');
     const otherPlace = applyRecord([translatedTarget(root, 'App', 'Debug-iphoneos', 'arm64-apple-ios17.0', app.sources)], record, packages, options).targets[0];
     report(!otherPlace.compilerArguments.includes('-working-directory'), 'and so does one translated for another products folder');
+    // The same lines as a build for a device prints them: under the device's products folder, with its triple.
+    const deviceRoot = temp('record-device');
+    cleanups.push(deviceRoot);
+    fs.mkdirSync(path.join(deviceRoot, 'dd'), { recursive: true });
+    const deviceBlocks = read([firstText.replace(/__ROOT__/g, printed(deviceRoot)).split('Debug-iphonesimulator').join('Debug-iphoneos').split('-simulator').join('')]).blocks;
+    const deviceApp = translatedTarget(deviceRoot, 'App', 'Debug-iphoneos', 'arm64-apple-ios17.0', app.sources);
+    const deviceStore = createArgumentsStore(deviceRoot, 'Device-0123456789ab', () => undefined);
+    await deviceStore.file(deviceBlocks, new Map([['App', translationFingerprint(deviceApp)]]), 'Graph');
+    const deviceRecord = deviceStore.record(path.join(deviceRoot, 'dd'));
+    const forDevice = applyRecord([deviceApp], deviceRecord || emptyRecord(), [], { ...options, productsRoot: path.join(deviceRoot, 'dd', 'Build', 'Products'), destinationFolder: 'Debug-iphoneos' });
+    report(deviceRecord !== undefined && Object.keys(deviceRecord.folders).includes('Debug-iphoneos') && forDevice.fromXcode === 1 && forDevice.targets[0].compilerArguments.includes('-working-directory'),
+        "the lines of a build for a device are filed under the device's products folder and serve a target translated for it", deviceRecord ? Object.keys(deviceRecord.folders).join(', ') : 'no record');
+    await deviceStore.stop();
     // The same line under another architecture, with the fingerprint of the translation as it is.
     const intel = emptyRecord();
     fileBlock(() => intel, { ...first.find((block) => block.target === 'App'), architecture: 'x86_64' }, translationFingerprint(app));
