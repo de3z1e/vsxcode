@@ -61,7 +61,9 @@ const { createStandIns, responseFileArgument, triedTargets, withStandIns } = req
 const { createDriverReader } = require(path.join(OUT, 'buildServer/xcodeArguments.js'));
 const { UserActivity } = require(path.join(OUT, 'utils/userActivity.js'));
 const { TaskTerminal } = require(path.join(OUT, 'providers/taskProvider.js'));
-const { editorBuildCommandLine } = require(path.join(OUT, 'generators/buildTasks.js'));
+const { editorBuildCommandLine, editorListingCommandLine } = require(path.join(OUT, 'generators/buildTasks.js'));
+const { createFrontScheme, hasDwelt, DWELL_MS } = require(path.join(OUT, 'buildServer/frontScheme.js'));
+const { changesSchemes, listedTargets, readSchemeFiles, schemeFileNames, testPlanTargets } = require(path.join(OUT, 'parsers/schemes.js'));
 const { editorBuildStampPath, editorDerivedDataPath, editorProductsRoot, indexPathForWorkspace, registeredAppsRecordPath } = require(path.join(OUT, 'utils/destination.js'));
 
 let failures = 0;
@@ -882,6 +884,115 @@ async function checkCoordinator() {
         report(waiting.done && state.builds.length === 0, "a request that waited for a build of the user's to end is answered when the coordinator is disposed");
     }
 
+    console.log('two commands: the selected scheme and one for the file in front');
+    {
+        const { state, prepare } = coordinator();
+        const selected = commandFor('the build');
+        const forFront = commandFor('the build of another scheme', { scheme: 'another scheme' });
+        const request = watch(prepare.prepare());
+        await ticks();
+        report(prepare.building && state.builds.length === 1, 'while a build runs the coordinator says so');
+        state.builds[0].end();
+        await ticks();
+        report(request.done && !prepare.building, 'and not once it has ended');
+        state.command = forFront;
+        prepare.settle();
+        await ticks();
+        report(state.builds.length === 2 && state.builds[1].commandLine === forFront.commandLine, 'the other command, settled, gets its build', `${state.builds.length} build(s)`);
+        state.builds[1].end();
+        await ticks();
+        state.command = selected;
+        prepare.settle();
+        await ticks();
+        state.command = forFront;
+        prepare.settle();
+        await ticks();
+        report(state.builds.length === 2 && prepare.current, 'going from one command to the other and back with nothing changed builds nothing', `${state.builds.length} build(s)`);
+        prepare.changed();
+        prepare.settle();
+        await ticks();
+        report(state.builds.length === 3 && state.builds[2].commandLine === forFront.commandLine, 'after a change the command a build would run now is built', state.builds[2]?.commandLine);
+        state.builds[2].end();
+        await ticks();
+        state.command = selected;
+        prepare.settle();
+        await ticks();
+        report(state.builds.length === 4 && state.builds[3].commandLine === selected.commandLine, 'and the other when it is the command again, once', `${state.builds.length} build(s)`);
+        state.builds[3].end();
+        await ticks();
+        prepare.settle();
+        await ticks();
+        report(state.builds.length === 4 && prepare.current, 'after which nothing more is built');
+    }
+    {
+        // A build completes after the command changed, with no request in between: the build owed to the new one follows.
+        const { state, prepare } = coordinator({ stamped: true });
+        const forFront = commandFor('the build of another scheme', { scheme: 'another scheme', stamp: '/stamp of another scheme' });
+        state.stamps.add(forFront.stamp);
+        await prepare.prepare();
+        await ticks();
+        report(state.builds.length === 1, 'an owed build runs');
+        state.command = forFront;
+        state.builds[0].end();
+        await ticks();
+        report(state.builds.length === 2 && state.builds[1].commandLine === forFront.commandLine && state.looks === 1,
+            'a build that completes after the command changed, with no request between, is followed by the build owed to the new command', `${state.builds.length} build(s), ${state.looks} look(s)`);
+        state.builds[1].end();
+        await ticks();
+        report(state.looks === 2 && prepare.current, 'whose end asks open files to look again, as after every owed build', `${state.looks} look(s)`);
+    }
+    {
+        // A stopped build owes nothing at its end: whatever stopped it takes over.
+        const { state, prepare } = coordinator();
+        const forFront = commandFor('the build of another scheme', { scheme: 'another scheme' });
+        const first = watch(prepare.prepare());
+        await ticks();
+        state.builds[0].end();
+        await ticks();
+        state.command = forFront;
+        const second = watch(prepare.prepare());
+        await ticks();
+        state.command = commandFor('the build');
+        const third = watch(prepare.prepare());
+        await ticks();
+        report(first.done && state.builds[1].stopAsked, "a request for the command a build would run now stops a build under way for another command, as before");
+        state.builds[1].gone();
+        await ticks();
+        report(third.done && second.done && state.builds.length === 3 && state.builds[2].commandLine === 'the build build-for-testing' && state.builds.every((build) => build.commandLine !== 'the build of another scheme build-for-testing' || build.stopAsked),
+            "the stopped build owes nothing at its end: the request that stopped it starts the one build that follows", state.builds.map((build) => build.commandLine).join(' | '));
+        state.builds[2].end();
+        await ticks();
+    }
+    {
+        // A change reported just after a follow-up build moves that build's command's count, and no other's.
+        const { state, prepare } = coordinator({ lateReportMs: 1000 });
+        const selected = commandFor('the build');
+        const forFront = commandFor('the build of another scheme', { scheme: 'another scheme' });
+        state.command = forFront;
+        const first = watch(prepare.prepare());
+        await ticks();
+        state.builds[0].end();
+        await ticks();
+        state.command = selected;
+        prepare.settle();
+        await ticks();
+        // A file saved while the selected command's first build runs: that build is no follow-up (the other command's completed before it).
+        prepare.changed(true);
+        state.builds[1].end();
+        await ticks();
+        prepare.settle();
+        await ticks();
+        report(first.done && state.builds.length === 3 && state.builds[2].commandLine === selected.commandLine,
+            "a file saved while the selected command's build ran brings one more build of it, its follow-up", `${state.builds.length} build(s)`);
+        state.builds[2].end();
+        await ticks();
+        // Reported just after the follow-up ended: taken for that build's own doing, for its command alone.
+        prepare.changed(true);
+        report(prepare.current && state.builds.length === 3, "a change reported just after that follow-up is taken for its own doing: the selected command's output is current", `${state.builds.length} build(s)`);
+        state.command = forFront;
+        report(!prepare.current, "while the other command's output is older than those changes");
+    }
+
     console.log('the stored selection is checked before the first build');
     {
         const checked = word();
@@ -1031,7 +1142,14 @@ async function checkCoordinator() {
         await ticks();
         report(forOther.done && prepare.current, 'which makes the output current for it');
         state.command = first;
-        report(!prepare.current, 'and no longer for the first');
+        report(prepare.current, "and the first command's output is current still: each command keeps how new its output is");
+        prepare.changed();
+        state.command = other;
+        report(!prepare.current, 'a change makes it not current for the other');
+        state.command = first;
+        report(!prepare.current, 'nor for the first');
+        state.command = commandFor('a command that never built');
+        report(!prepare.current, 'and a command that never completed a build never finds it current, whatever was built');
     }
     {
         const { state, prepare } = coordinator();
@@ -1076,6 +1194,253 @@ async function checkCoordinator() {
         state.builds[2].end();
         await ticks();
         report(prepare.current && state.builds.length === 3, 'and the build after it makes the output current');
+    }
+}
+
+/** The decision of which scheme the editor builds for the file in front (src/buildServer/frontScheme.ts), with a listing the check stands in for. */
+function frontFixture({ files = new Map(), dependencies = new Map() } = {}) {
+    const state = { calls: [], learnt: [], log: [], mayList: true };
+    const front = createFrontScheme({
+        list: (scheme, action, signal) => new Promise((resolve) => {
+            const call = { scheme, action, aborted: false, answer: (run) => resolve(run) };
+            signal.addEventListener('abort', () => { call.aborted = true; resolve({ exitCode: null, output: '', stopped: true }); });
+            state.calls.push(call);
+        }),
+        mayList: () => state.mayList,
+        schemeFiles: () => files,
+        dependencies: () => dependencies,
+        learnt: (scheme) => state.learnt.push(scheme),
+        log: (message) => state.log.push(message)
+    });
+    const asked = () => state.calls.map((call) => `${call.scheme} ${call.action}`);
+    return { state, front, asked };
+}
+const listingOf = (targets) => ({ exitCode: 0, output: JSON.stringify(targets.map((target) => ({ target, action: 'build-for-testing', buildSettings: { TARGET_NAME: target } }))), stopped: false });
+const nothingListed = (exitCode) => ({ exitCode, output: '', stopped: false });
+
+async function checkFrontScheme() {
+    console.log('the scheme for the file in front');
+    const dependencies = new Map([['Main', ['Kit']], ['Tests', ['Main', 'Kit', 'Support']], ['Kit', []], ['Support', []], ['Far', ['FarKit']], ['FarKit', []], ['Mac', []], ['Probe', []]]);
+    {
+        const { state, front, asked } = frontFixture({ dependencies, files: new Map([['Elsewhere', new Set(['FarKit'])], ['Archive', new Set(['Probe'])]]) });
+        report(front.schemeFor('Far', 'Main') === undefined && same(asked(), ['Main build-for-testing']) && front.selectedTargets('Main') === undefined,
+            "while the selected scheme's targets are not known the selected scheme stays, and its listing is asked", asked().join(' | '));
+        report(front.listing === true && front.schemeFor('Far', 'Main') === undefined && state.calls.length === 1, 'one listing at a time');
+        let idled = false;
+        void front.idle().then(() => { idled = true; });
+        state.calls[0].answer(listingOf(['Tests', 'Main']));
+        await ticks();
+        report(idled && !front.listing && same([...front.selectedTargets('Main')].sort(), ['Kit', 'Main', 'Support', 'Tests']) && same(state.learnt, ['Main']),
+            'its answer comes with the end of the listing: the targets it lists and what they depend on in the graph', [...(front.selectedTargets('Main') || [])].sort().join(', '));
+        report(front.schemeFor('Kit', 'Main') === undefined && state.calls.length === 1, "a target the selected scheme builds, also as a dependency, asks for none and asks nothing");
+        report(front.schemeFor('Far', 'Main') === undefined && same(asked().slice(1), ['Far build-for-testing']), 'a target outside: the scheme of its name is asked about, the selected scheme meanwhile', asked().join(' | '));
+        state.calls[1].answer(listingOf(['Far']));
+        await ticks();
+        report(front.schemeFor('Far', 'Main') === 'Far' && state.calls.length === 2, 'once it lists the target, it is the scheme for that target, asked once');
+        // A target only a target of another scheme depends on: a scheme whose file names it, listing a target that depends on it.
+        report(front.schemeFor('FarKit', 'Main') === undefined && asked()[2] === 'FarKit build-for-testing', 'a target whose name is no scheme: that is asked first');
+        state.calls[2].answer(nothingListed(65));
+        await ticks();
+        report(front.schemeFor('FarKit', 'Main') === undefined && asked()[3] === 'FarKit build', 'a scheme that lists nothing for testing is asked for the Build action', asked().join(' | '));
+        state.calls[3].answer(nothingListed(65));
+        await ticks();
+        report(front.schemeFor('FarKit', 'Main') === undefined && asked()[4] === 'Elsewhere build-for-testing', 'one that lists nothing for either is passed by: the next is a scheme whose file names the target', asked().join(' | '));
+        state.calls[4].answer(listingOf(['Far']));
+        await ticks();
+        report(front.schemeFor('FarKit', 'Main') === 'Elsewhere' && state.calls.length === 5, 'a scheme that lists a target depending on it counts');
+        // A scheme refused for both actions (a file that names the target for archiving alone).
+        report(front.schemeFor('Probe', 'Main') === undefined && asked()[5] === 'Probe build-for-testing', 'another target outside');
+        state.calls[5].answer(nothingListed(65));
+        await ticks();
+        front.schemeFor('Probe', 'Main');
+        state.calls[6].answer(nothingListed(65));
+        await ticks();
+        front.schemeFor('Probe', 'Main');
+        state.calls[7].answer(nothingListed(64));
+        await ticks();
+        front.schemeFor('Probe', 'Main');
+        state.calls[8].answer(nothingListed(64));
+        await ticks();
+        const decided = front.schemeFor('Probe', 'Main');
+        const none = state.log.filter((line) => /no scheme builds Probe/.test(line));
+        report(decided === undefined && none.length === 1 && state.calls.length === 9, 'with none found, the target is named once, and nothing more is asked', `${none.length} line(s), ${state.calls.length} listing(s)`);
+        front.schemeFor('Probe', 'Main');
+        report(state.log.filter((line) => /no scheme builds Probe/.test(line)).length === 1, 'and not named again however often it is looked at');
+        // A scheme that built well and left no lines for the target.
+        front.dropped('Far', 'Far');
+        report(front.schemeFor('Far', 'Main') === undefined && state.log.some((line) => /Far built and left no lines for Far/.test(line)), 'a scheme that built and left no lines for its target is not taken for it again');
+        // What is known is asked anew after a change: the old answers decide meanwhile.
+        front.askAnew();
+        report(front.schemeFor('FarKit', 'Main') === 'Elsewhere' && same(asked().slice(9), ['Main build-for-testing']) && same([...front.selectedTargets('Main')].sort(), ['Kit', 'Main', 'Support', 'Tests']),
+            'after a change everything is asked anew, and until the new answer has come the old ones decide', asked().slice(9).join(' | '));
+        state.calls[9].answer(listingOf(['Tests', 'Main', 'Far']));
+        await ticks();
+        report(front.schemeFor('FarKit', 'Main') === undefined && front.selectedTargets('Main').has('FarKit'), "the new answer replaces the old: a target the selected scheme now builds asks for none");
+        report(front.schemeFor('Probe', 'Main') === undefined && asked()[10] === 'Probe build-for-testing', 'a scheme that listed nothing is asked again too', asked()[10]);
+        const learntBefore = state.learnt.length;
+        front.forget();
+        state.calls[10].answer(listingOf(['Probe']));
+        await ticks();
+        report(front.selectedTargets('Main') === undefined && state.learnt.length === learntBefore && front.schemeFor('Probe', 'Main') === undefined,
+            'another selected scheme forgets everything, and an answer that comes from before it is not taken', `${state.learnt.length - learntBefore} answer(s) taken`);
+        await front.stop();
+    }
+    {
+        // Failures: asked once more, then passed by until a build ends well.
+        const { state, front, asked } = frontFixture({ dependencies });
+        front.want('Main');
+        state.calls[0].answer(listingOf(['Main']));
+        await ticks();
+        front.schemeFor('Mac', 'Main');
+        state.calls[1].answer({ exitCode: 74, output: '', stopped: false });
+        await ticks();
+        report(front.schemeFor('Mac', 'Main') === undefined && asked()[2] === 'Mac build-for-testing', 'a listing that failed (exit 74) is asked once more at the next look', asked().join(' | '));
+        state.calls[2].answer({ exitCode: null, output: '', stopped: false });
+        await ticks();
+        front.schemeFor('Mac', 'Main');
+        report(state.calls.length === 3 && state.log.some((line) => /not asked again until something changes/.test(line)), 'after a second failure (here no exit code) it is passed by, not asked a third time', `${state.calls.length} listing(s)`);
+        front.buildSucceeded();
+        front.schemeFor('Mac', 'Main');
+        report(state.calls.length === 4 && asked()[3] === 'Mac build-for-testing', 'a build of the editor\'s that ends well lets it be asked again (packages that could not be fetched may be now)');
+        state.calls[3].answer({ exitCode: 0, output: 'not a list', stopped: false });
+        await ticks();
+        front.schemeFor('Mac', 'Main');
+        state.calls[4].answer(listingOf(['Mac']));
+        await ticks();
+        report(front.schemeFor('Mac', 'Main') === 'Mac', 'an output that is no list is a failure, and the next answer is taken');
+        await front.stop();
+    }
+    {
+        // The selected scheme's answer that lists nothing: not known.
+        const { state, front } = frontFixture({ dependencies });
+        front.schemeFor('Kit', 'Main');
+        state.calls[0].answer(nothingListed(64));
+        await ticks();
+        front.schemeFor('Kit', 'Main');
+        state.calls[1].answer(nothingListed(64));
+        await ticks();
+        report(front.selectedTargets('Main') === undefined && front.schemeFor('Kit', 'Main') === undefined && state.calls.length === 2 && !state.log.some((line) => /no scheme builds/.test(line)),
+            "the selected scheme's answer that lists no target for either action counts as not known: its own targets never count as outside, and nothing is named", `${state.calls.length} listing(s)`);
+        await front.stop();
+    }
+    {
+        // The gate, the yield and the stop.
+        const { state, front } = frontFixture({ dependencies });
+        state.mayList = false;
+        front.want('Main');
+        report(state.calls.length === 0 && !front.listing, 'no listing starts where none may (a build runs, something of the user\'s is under way, no stamp)');
+        state.mayList = true;
+        front.want('Main');
+        report(state.calls.length === 1, 'and one starts at the next look once one may');
+        const yielded = front.yield();
+        await yielded;
+        report(state.calls[0].aborted && !front.listing && state.learnt.length === 0, 'a yield stops the listing under way and resolves once it is over; nothing is taken from it');
+        front.want('Main');
+        report(state.calls.length === 2, 'it is asked again at the next look');
+        await front.stop();
+        report(state.calls[1].aborted, 'the stop ends a listing under way');
+        front.want('Main');
+        front.schemeFor('Far', 'Main');
+        report(state.calls.length === 2, 'and nothing is listed after it');
+    }
+    {
+        // Candidates: the scheme of the target's name first, then the files' in the order of their names, the selected one never.
+        const files = new Map([['Zed', new Set(['Far'])], ['Alpha', new Set(['Far'])], ['Far', new Set(['Far'])], ['Main', new Set(['Far'])]]);
+        const { state, front, asked } = frontFixture({ dependencies, files });
+        front.want('Main');
+        state.calls[0].answer(listingOf(['Main']));
+        await ticks();
+        for (let turn = 1; turn <= 6; turn += 1) {
+            front.schemeFor('Far', 'Main');
+            const call = state.calls[turn];
+            if (!call) { break; }
+            call.answer(nothingListed(65));
+            await ticks();
+        }
+        report(same(asked().slice(1).filter((line) => line.endsWith('build-for-testing')).map((line) => line.split(' ')[0]), ['Far', 'Alpha', 'Zed']),
+            "the candidates: the scheme of the target's name, then those whose file names it in the order of their names, the selected one not among them", asked().slice(1).join(' | '));
+        await front.stop();
+    }
+    {
+        // What a decision comes to: the selected scheme, another, or pending while a listing it needs is to come.
+        const { state, front } = frontFixture({ dependencies });
+        report(front.decide('Kit', 'Main').kind === 'selected', 'with nothing known: the selected scheme');
+        state.calls[0].answer(listingOf(['Main']));
+        await ticks();
+        report(front.decide('Kit', 'Main').kind === 'selected', "a target the selected scheme builds: the selected scheme");
+        const pending = front.decide('Far', 'Main');
+        report(pending.kind === 'pending' && state.calls.length === 2, "a target outside whose candidate's listing is to come: pending, which keeps the command as it is", JSON.stringify(pending));
+        state.calls[1].answer(listingOf(['Far']));
+        await ticks();
+        const other = front.decide('Far', 'Main');
+        report(other.kind === 'other' && other.scheme === 'Far', 'once it has come: that scheme', JSON.stringify(other));
+        await front.stop();
+    }
+    {
+        // The dwell.
+        report(DWELL_MS === 2000 && !hasDwelt(1000, 2999) && hasDwelt(1000, 3000), 'a file is in front for the dwell after 2 s, not before');
+    }
+
+    console.log("the project's scheme files");
+    {
+        const scheme = `<?xml version="1.0" encoding="UTF-8"?>
+<Scheme LastUpgradeVersion = "2720" version = "1.7">
+   <BuildAction>
+      <BuildActionEntries>
+         <BuildActionEntry buildForTesting = "YES">
+            <BuildableReference BuildableIdentifier = "primary" BlueprintIdentifier = "A1" BuildableName = "My App.app" BlueprintName = "My &amp; App" ReferencedContainer = "container:My.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
+         <BuildActionEntry buildForTesting = "YES">
+            <BuildableReference BuildableIdentifier = "primary" BlueprintIdentifier = "B1" BuildableName = "Lib.framework" BlueprintName = "Lib" ReferencedContainer = "container:Other.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
+      </BuildActionEntries>
+   </BuildAction>
+   <TestAction>
+      <TestPlans>
+         <TestPlanReference reference = "container:Test Plans/All.xctestplan" default = "YES">
+         </TestPlanReference>
+      </TestPlans>
+      <Testables>
+         <TestableReference skipped = "NO">
+            <BuildableReference BuildableIdentifier = "primary" BlueprintIdentifier = "C1" BuildableName = "Tests.xctest" BlueprintName = "Tests" ReferencedContainer = "container:My.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
+      </Testables>
+   </TestAction>
+</Scheme>
+`;
+        const named = schemeFileNames(scheme, 'My.xcodeproj');
+        report(same(schemeFileNames('<BuildableReference BlueprintName = "A&#x110000;B&#65;" ReferencedContainer = "container:My.xcodeproj">', 'My.xcodeproj').targets, ['A&#x110000;BA']),
+            'a numeric entity no character has stays as written, and nothing throws');
+        report(same(named.targets, ['My & App', 'Tests']) && same(named.testPlans, ['Test Plans/All.xctestplan']),
+            "a scheme file names the project's own targets, in build entries and testables, its entities read, another container's left out, and its test plans", JSON.stringify(named));
+        const plan = JSON.stringify({ testTargets: [{ target: { containerPath: 'container:My.xcodeproj', identifier: 'D1', name: 'UITests' } }, { target: { containerPath: 'container:Other.xcodeproj', name: 'Elsewhere' } }] });
+        report(same(testPlanTargets(plan, 'My.xcodeproj'), ['UITests']) && same(testPlanTargets('not json', 'My.xcodeproj'), []), "a test plan names the project's own targets; a file that is no plan names none");
+        const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-prepare-schemes-')));
+        try {
+            const bundle = path.join(root, 'My.xcodeproj');
+            const write = (relative, contents) => { fs.mkdirSync(path.dirname(path.join(root, relative)), { recursive: true }); fs.writeFileSync(path.join(root, relative), contents); };
+            write('My.xcodeproj/xcshareddata/xcschemes/Shared.xcscheme', scheme);
+            write('Test Plans/All.xctestplan', plan);
+            write('My.xcodeproj/xcuserdata/me.xcuserdatad/xcschemes/Mine.xcscheme', scheme.replace(/My &amp; App/g, 'Mine'));
+            write('My.xcodeproj/xcuserdata/me.xcuserdatad/xcschemes/xcschememanagement.plist', '<plist/>');
+            write('My.xcodeproj/xcuserdata/someone.xcuserdatad/xcschemes/Theirs.xcscheme', scheme);
+            const files = readSchemeFiles(bundle, 'me');
+            report(same([...files.keys()].sort(), ['Mine', 'Shared']) && same([...files.get('Shared')].sort(), ['My & App', 'Tests', 'UITests']),
+                "the shared scheme files and the user's own are read, another user's are not, and a test plan's targets join its scheme's", JSON.stringify([...files].map(([name, targets]) => [name, [...targets].sort()])));
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true });
+        }
+        report(same(listedTargets(listingOf(['A', 'B', 'A']).output), ['A', 'B']) && listedTargets('warning: not json') === undefined && listedTargets('{}') === undefined
+            && listedTargets('[{"action":"build"}]') === undefined && same(listedTargets('[]'), []),
+            "xcodebuild's listing is read for its targets, each once; an output that is no such list is none");
+        report(changesSchemes('/w/My.xcodeproj/xcshareddata/xcschemes/A.xcscheme') && changesSchemes('/w/My.xcodeproj/xcuserdata/me.xcuserdatad/xcschemes/B.xcscheme')
+            && changesSchemes('/w/Test Plans/All.xctestplan') && changesSchemes('/w/My.xcodeproj/project.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings')
+            && changesSchemes('/w/My.xcodeproj/project.pbxproj') && changesSchemes('/w/My.xcodeproj/project.xcproj')
+            && !changesSchemes('/w/My.xcodeproj/xcuserdata/me.xcuserdatad/xcschemes/xcschememanagement.plist') && !changesSchemes('/w/Main/App.swift'),
+            "what makes the schemes be asked anew: a scheme file (also a user's own), a test plan, the shared settings, the project file; not xcschememanagement.plist, not a source");
     }
 }
 
@@ -1280,7 +1645,8 @@ async function checkEditorBuild() {
     for (const [label, config, destination] of [['a simulator', simulator, 'id=00000000-0000-0000-0000-000000000001'], ['a device', device, 'generic/platform=iOS'], ['My Mac', mac, 'platform=macOS']]) {
         const line = editorBuildCommandLine(config, folder, 'build-for-testing');
         const expected = ['xcodebuild', '-project', config.projectFile, '-scheme', config.schemeName, '-configuration', 'Debug', '-destination', destination, '-derivedDataPath', folder,
-            'CODE_SIGNING_ALLOWED=NO', 'VSXCODE_EDITOR_BUILD=YES', '-IDEBuildingContinueBuildingAfterErrors=YES', 'build-for-testing'];
+            'CODE_SIGNING_ALLOWED=NO', 'VSXCODE_EDITOR_BUILD=YES', '-IDEBuildingContinueBuildingAfterErrors=YES',
+            '-enableCodeCoverage', 'NO', 'ENABLE_ADDRESS_SANITIZER=NO', 'ENABLE_THREAD_SANITIZER=NO', 'ENABLE_UNDEFINED_BEHAVIOR_SANITIZER=NO', 'build-for-testing'];
         report(JSON.stringify(words(line)) === JSON.stringify(expected) && line.startsWith('set -eo pipefail; xcodebuild ') && line.endsWith(' build-for-testing 2>&1'),
             `for ${label}: one shape, unsigned, into that folder, each argument reaching xcodebuild as it is whatever characters it holds`, JSON.stringify(words(line)));
         report(!/allowProvisioningUpdates|-sdk |PRODUCT_BUNDLE_IDENTIFIER|touch /.test(line), 'with no provisioning flag, no SDK, no bundle id override and nothing touched');
@@ -1288,7 +1654,13 @@ async function checkEditorBuild() {
     report(/ -destination 'generic\/platform=iOS' /.test(editorBuildCommandLine(device, folder, 'build-for-testing')), 'a device is any iOS device: no phone is named');
     const plain = words(editorBuildCommandLine(simulator, folder, 'build'));
     const skipping = words(editorBuildCommandLine(simulator, folder, 'build', true));
-    report(plain[plain.length - 1] === 'build' && !plain.includes('-skipPackageUpdates'), "the Build button's action is the same line with `build`");
+    report(plain[plain.length - 1] === 'build' && !plain.includes('-skipPackageUpdates') && !plain.includes('-enableCodeCoverage')
+        && plain.slice(-4, -1).join(' ') === 'ENABLE_ADDRESS_SANITIZER=NO ENABLE_THREAD_SANITIZER=NO ENABLE_UNDEFINED_BEHAVIOR_SANITIZER=NO',
+        "the Build button's action is the same line with `build`, without the coverage switch, which it refuses, and with the sanitizers off", plain.slice(-5).join(' '));
+    const listing = editorListingCommandLine(simulator.projectFile, 'Other $x "q"', folder, 'build');
+    report(JSON.stringify(words(listing.replace(/ 2>\/dev\/null$/, ''))) === JSON.stringify(['xcodebuild', '-project', simulator.projectFile, '-scheme', 'Other $x "q"', '-configuration', 'Debug', '-derivedDataPath', folder, '-showBuildSettings', '-json', 'build'])
+        && listing.endsWith(' build 2>/dev/null') && !/-destination|set -eo/.test(listing),
+        "xcodebuild's listing of a scheme's targets: no destination, into the editor's folder, its standard error sent away", listing.replace(folder, '<folder>'));
     report(skipping[skipping.length - 1] === 'build' && skipping[skipping.length - 2] === '-skipPackageUpdates' && skipping.length === plain.length + 1, 'and the second try for the packages adds one switch to either');
     report(editorBuildStampPath(workspace, 'My/App', 'simulator') === path.join(indexPathForWorkspace(workspace), 'Built', 'My%2FApp.Debug-iphonesimulator')
         && editorBuildStampPath(workspace, 'MyApp', 'mac') !== editorBuildStampPath(workspace, 'MyApp', 'device'),
@@ -1916,6 +2288,84 @@ async function checkStandIns() {
             report(same(f.made('Debug'), ['Kit']), 'the folder of another products folder is left as it is');
             report(same(f.staging(), [`staging-${process.pid}-abcdef`]), 'a staging folder of a process that is gone is removed, one of a live process stays', f.staging().join(', '));
         }
+        {
+            // Per scheme: one scheme's good build leaves what another's failed build left missing, and its modules.
+            const f = fixture();
+            const kit = f.target('Kit');
+            const main = f.target('Main', ['Kit']);
+            const far = f.target('Far');
+            const all = [kit, main, far];
+            f.standIns.buildEnded({ ...compiled(['Kit', 'Main']), scheme: 'Main' }, all);
+            await f.standIns.prepare(['Main'], () => all);
+            report(same(f.made(), ['Kit']), "the selected scheme's failed build leaves a target without a module, which is made", f.made().join(', '));
+            f.standIns.buildEnded({ ...compiled(['Far'], 0), scheme: 'Far' }, all);
+            report(same(f.made(), ['Kit']), "another scheme's build that ended well leaves it, and its module, where today it would remove both", f.made().join(', '));
+            f.saved(kit.sources[0]);
+            await f.standIns.prepare(['Main'], () => all);
+            report(f.state.emits.length === 2, 'and the target is still taken for missing: a saved source makes its module again', `${f.state.emits.length} emit(s)`);
+            f.standIns.buildEnded({ ...compiled(['Kit', 'Main'], 0), scheme: 'Main' }, all);
+            report(same(f.made(), []), "the selected scheme's own build that ends well removes it: missing for no scheme any more", f.made().join(', '));
+        }
+        {
+            // "Builds compile nothing", per scheme.
+            const f = fixture();
+            const kit = f.target('Kit');
+            const main = f.target('Main', ['Kit']);
+            const all = [kit, main];
+            f.standIns.buildEnded({ ...nothingCompiled, scheme: 'Main' }, all);
+            await f.standIns.prepare(['Main'], () => all);
+            report(same(f.made(), ['Kit']), "where the selected scheme's builds compile nothing, a module is made for what its target depends on", f.made().join(', '));
+            f.standIns.buildEnded({ ...compiled(['Other'], 0), scheme: 'Other' }, all);
+            report(same(f.made(), ['Kit']), "another scheme's build that compiles leaves that state on, and the module made under it", f.made().join(', '));
+            f.standIns.buildEnded({ compiled: false, exitCode: 70, tried: [], scheme: 'Other' }, all);
+            f.standIns.buildEnded({ ...compiled(['Kit', 'Main'], 0), scheme: 'Main' }, all);
+            report(same(f.made(), ['Kit']), "while another scheme's builds compile nothing, a good build of the selected one removes no module either", f.made().join(', '));
+            f.standIns.buildEnded({ ...compiled(['Other'], 0), scheme: 'Other' }, all);
+            f.standIns.buildEnded({ ...compiled(['Kit', 'Main'], 0), scheme: 'Main' }, all);
+            report(same(f.made(), []), 'once each scheme has compiled again, the module goes', f.made().join(', '));
+        }
+        {
+            // Another selected scheme: the other schemes' state is forgotten, and the new scheme's next build decides.
+            const f = fixture();
+            const kit = f.target('Kit');
+            const main = f.target('Main', ['Kit']);
+            const all = [kit, main];
+            f.standIns.buildEnded({ ...nothingCompiled, scheme: 'Old' }, all);
+            await f.standIns.prepare(['Main'], () => all);
+            report(same(f.made(), ['Kit']), "where the scheme selected before builds nothing, a module is made", f.made().join(', '));
+            f.standIns.keepSchemes(new Set(['New']));
+            f.standIns.buildEnded({ ...compiled(['Kit', 'Main'], 0), scheme: 'New' }, all);
+            report(same(f.made(), []), "another scheme selected: what the old one's builds left is forgotten, and the new one's good build removes the module", f.made().join(', '));
+        }
+        {
+            // A build of the scheme selected before that ends after the switch: it puts nothing back.
+            const f = fixture();
+            const kit = f.target('Kit');
+            const main = f.target('Main', ['Kit']);
+            const all = [kit, main];
+            const startedBefore = f.standIns.buildStarting();
+            f.standIns.keepSchemes(new Set(['New']));
+            f.standIns.buildEnded({ ...nothingCompiled, scheme: 'Old', epoch: startedBefore }, all);
+            const left = await f.standIns.prepare(['Main'], () => all);
+            report(left === false && f.state.emits.length === 0 && f.state.servedAsked === 0 && f.standIns.epoch === startedBefore + 1,
+                "a build that started before another scheme was selected and ends after it says nothing: no state is put back, and a look answers from memory",
+                `${f.state.emits.length} emit(s), served asked ${f.state.servedAsked} time(s)`);
+            const startedAfter = f.standIns.buildStarting();
+            f.standIns.buildEnded({ ...nothingCompiled, scheme: 'New', epoch: startedAfter }, all);
+            await f.standIns.prepare(['Main'], () => all);
+            report(same(f.made(), ['Kit']), "while one that started after it is taken in", f.made().join(', '));
+        }
+        {
+            // Without a scheme, as every build was told before: one scheme, as today.
+            const f = fixture();
+            const kit = f.target('Kit');
+            const main = f.target('Main', ['Kit']);
+            const all = [kit, main];
+            f.standIns.buildEnded(compiled(['Kit', 'Main']), all);
+            await f.standIns.prepare(['Main'], () => all);
+            f.standIns.buildEnded(compiled(['Kit', 'Main'], 0), all);
+            report(same(f.made(), []), 'a build that names no scheme is one scheme, as before');
+        }
     } finally {
         for (const made of fixtures) { made.remove(); }
     }
@@ -1925,6 +2375,7 @@ async function checkStandIns() {
     await checkCoordinator();
     await checkWhatABuildSays();
     await checkStandIns();
+    await checkFrontScheme();
     await checkRunner();
     await checkActivity();
     await checkTerminal();

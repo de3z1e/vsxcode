@@ -687,7 +687,10 @@ function fixtureWorkspace() {
 const FIXTURE_PROJECT_FILE = 'VSXcodeCheck.xcodeproj/project.xcproj';
 const FIXTURE_SCHEME = 'VSXcodeCheckMain';
 const FIXTURE_SCHEME_FILE = `VSXcodeCheck.xcodeproj/xcshareddata/xcschemes/${FIXTURE_SCHEME}.xcscheme`;
-const shells = (result) => typed(result || {}, 'shell').map((event) => event.commandLine);
+/** The editor's builds a step ran, by their command lines; xcodebuild's listings of a scheme's targets are apart. */
+const isListing = (commandLine) => / -showBuildSettings -json /.test(commandLine);
+const shells = (result) => typed(result || {}, 'shell').map((event) => event.commandLine).filter((commandLine) => !isListing(commandLine));
+const listings = (result) => typed(result || {}, 'shell').map((event) => event.commandLine).filter(isListing);
 const quoted = (text) => `'${text.replace(/'/g, `'\\''`)}'`;
 
 function editorBuilds() {
@@ -775,7 +778,7 @@ function editorBuilds() {
         const first = shells(results[0]);
         report(has(0, /background build started: nothing is built yet/) && count(1) > 0,
             'with nothing built, a prepare request starts a build, a debug session being active or not', `${count(1)} xcodebuild process(es) for the workspace's folder`);
-        report(first.length === 1 && first[0].includes(`-derivedDataPath ${quoted(folder)}`) && / CODE_SIGNING_ALLOWED=NO VSXCODE_EDITOR_BUILD=YES -IDEBuildingContinueBuildingAfterErrors=YES build-for-testing 2>&1$/.test(first[0])
+        report(first.length === 1 && first[0].includes(`-derivedDataPath ${quoted(folder)}`) && / CODE_SIGNING_ALLOWED=NO VSXCODE_EDITOR_BUILD=YES -IDEBuildingContinueBuildingAfterErrors=YES -enableCodeCoverage NO ENABLE_ADDRESS_SANITIZER=NO ENABLE_THREAD_SANITIZER=NO ENABLE_UNDEFINED_BEHAVIOR_SANITIZER=NO build-for-testing 2>&1$/.test(first[0])
             && !/allowProvisioningUpdates/.test(first[0]),
             "its command line is the editor's: unsigned, for testing, into the workspace's own folder", (first[0] || '').split(folder).join('<folder>').slice(0, 260));
         const selectedXcode = spawnSync('xcode-select', ['-p'], { encoding: 'utf8' }).stdout.trim();
@@ -835,6 +838,20 @@ function editorBuilds() {
             'a name that arrives before its notice prepares nothing, the next one brings the prepare request, and it is not named a third time',
             `${named2.length} time(s), +${gap} ms, ${answers(results[6]).length} request(s) answered`);
         report(!has(3, /build graph refreshed/) && events(results[3], 'notice').length === 0, 'the saved file itself brought no refresh and no notice');
+        // xcodebuild's listing of the selected scheme's targets: once its stamp is there, and again after the project-file change.
+        const ordered = results.flatMap((result) => {
+            let next = 0;
+            const all = result.events || [];
+            return (result.sequence || []).map((entry) => (entry.startsWith('log: ') ? { type: 'log', line: entry.slice(5) } : all[next++]));
+        });
+        const listed = ordered.map((entry, index) => ({ entry, index })).filter(({ entry }) => entry && entry.type === 'shell' && isListing(entry.commandLine));
+        const besideListing = listed.some(({ index }) => {
+            const end = ordered.findIndex((entry, at) => at > index && entry && entry.type === 'log' && /\[schemes\] (listing of|the listing of)/.test(entry.line));
+            return end < 0 || ordered.slice(index + 1, end).some((entry) => entry && entry.type === 'shell' && !isListing(entry.commandLine));
+        });
+        report(listed.length === 2 && !results.some((result) => (result.log || []).some((line) => /\[scheme\]: build graph refreshed/.test(line))) && !besideListing,
+            "with a file of the selected scheme in front, its targets are listed once its stamp is there and again after a project-file change; no file is held twice, so no refresh follows; no build's process starts while a listing runs",
+            `${listed.length} listing(s)${besideListing ? ', a build beside one' : ''}`);
 
         // The project file changes what VSXcode translates for the main target.
         const translatedAgain = lastTargets(results[7]);
@@ -969,7 +986,7 @@ function schemeNotBuiltForTesting() {
     const commands = shells(open);
     const log = open.log || [];
     report(/<Testables>/.test(scheme) && !/<Testables>/.test(withoutTests), "the fixture's scheme names its tests, and the variant none");
-    report(commands.length === 2 && / build-for-testing 2>&1$/.test(commands[0]) && / build 2>&1$/.test(commands[1]) && commands[0].replace(' build-for-testing 2>&1', '') === commands[1].replace(' build 2>&1', ''),
+    report(commands.length === 2 && / build-for-testing 2>&1$/.test(commands[0]) && / build 2>&1$/.test(commands[1]) && commands[0].replace(' -enableCodeCoverage NO', '').replace(' build-for-testing 2>&1', '') === commands[1].replace(' build 2>&1', ''),
         "refused for testing, the same command runs with the Build button's action", commands.map((line) => line.split(' ').slice(-2).join(' ')).join(' | '));
     report(log.some((line) => /cannot be built for testing/.test(line)) && log.some((line) => /background build ended: exit 0/.test(line)) && events(open, 'prepare answered').length >= 1,
         'the log says so, that build succeeds, and the request is answered', log.filter((line) => /background build|cannot be built/.test(line)).map((line) => line.replace(/^.*\[language\] /, '')).join(' | ').slice(0, 240));
@@ -1480,6 +1497,226 @@ function fileSeveralTargetsHold() {
     report(left.length === 0, 'nothing is written in the workspace but the project file the check changed', left.join(', '));
 }
 
+// ── The scheme that builds the file in front ──
+
+function schemeInFront() {
+    console.log('the scheme that builds the file in front');
+    const { workspace, root, project } = fixtureWorkspace();
+    const MAIN = 'VSXcodeCheckMain';
+    const KIT = 'VSXcodeCheckKit';
+    const FAR = 'VSXcodeCheckFar';
+    const FAR_TESTS = 'VSXcodeCheckFarTests';
+    const MAC = 'VSXcodeCheckMac';
+    const USES = 'Main/UsesKit.swift';
+    const FAR_FILE = 'Far/UsesFarKit.swift';
+    const TESTS_FILE = 'FarTests/FarTests.swift';
+    const MAC_FILE = 'MacApp/CheckMac.swift';
+    const KIT_FILE = 'Kit/Kit.swift';
+    // The first added target's build waits in a script phase while this exists: the requests made meanwhile are the point.
+    const farMarker = path.join(root, '..', `${path.basename(root)}-far-wait`);
+    // The check's project with three more targets no scheme file names: a framework that also holds the second target's
+    // folder, a framework only it uses and imports, a test bundle for it, and an app for the Mac alone.
+    let edited = replaceOnce(project, '{ "kind": "folder", "path": "Kit", "target-membership": [ "VSXcodeCheckKit" ] },',
+        '{ "kind": "folder", "path": "Kit", "target-membership": [ "VSXcodeCheckKit", "VSXcodeCheckFar" ] },\n'
+        + '    { "kind": "folder", "path": "Far", "target-membership": [ "VSXcodeCheckFar" ] },\n'
+        + '    { "kind": "folder", "path": "FarKit", "target-membership": [ "VSXcodeCheckFarKit" ] },\n'
+        + '    { "kind": "folder", "path": "FarTests", "target-membership": [ "VSXcodeCheckFarTests" ] },\n'
+        + '    { "kind": "folder", "path": "MacApp", "target-membership": [ "VSXcodeCheckMac" ] },');
+    edited = replaceOnce(edited, '{ "path": "<PRODUCTS>/VSXcodeCheckMain.framework", "id": "AA00000000000000000000A1", "type": "wrapper.framework", "index": false },',
+        '{ "path": "<PRODUCTS>/VSXcodeCheckMain.framework", "id": "AA00000000000000000000A1", "type": "wrapper.framework", "index": false },\n'
+        + '        { "path": "<PRODUCTS>/VSXcodeCheckFar.framework", "id": "AA00000000000000000000A6", "type": "wrapper.framework", "index": false },\n'
+        + '        { "path": "<PRODUCTS>/VSXcodeCheckFarKit.framework", "id": "AA00000000000000000000A7", "type": "wrapper.framework", "index": false },\n'
+        + '        { "path": "<PRODUCTS>/VSXcodeCheckMac.app", "id": "AA00000000000000000000A8", "type": "wrapper.application", "index": false },\n'
+        + '        { "path": "<PRODUCTS>/VSXcodeCheckFarTests.xctest", "id": "AA0000000000000000000AA9", "type": "wrapper.cfbundle", "index": false },');
+    const settings = (bundle, more = '') => `      "build-settings": {\n        "DEFINES_MODULE": "YES",\n        "GENERATE_INFOPLIST_FILE": "YES",\n        "PRODUCT_BUNDLE_IDENTIFIER": "${bundle}",\n        "PRODUCT_NAME": "$(TARGET_NAME)",\n${more}        "SWIFT_VERSION": "5.0",\n      },\n`;
+    const phases = (script) => `      "build-phases": [\n${script ? `        {\n          "kind": "script",\n          "name": "Wait while the check says so",\n          "shell": "/bin/sh",\n          "script": "i=0; while [ -e \\"${script}\\" ] && [ $i -lt 300 ]; do sleep 0.2; i=$((i+1)); done",\n        },\n` : ''}        "compile-sources",\n        "frameworks",\n        "resources",\n      ],\n`;
+    edited = replaceOnce(edited, '    }, {\n      "name": "VSXcodeCheckKit",', `    }, {
+      "name": "VSXcodeCheckFar",
+      "id": "AA00000000000000000000B6",
+      "product": "Products/VSXcodeCheckFar.framework",
+      "product-type": "framework",
+      "dependencies": [
+        "VSXcodeCheckFarKit",
+      ],
+${phases(farMarker)}${settings('com.example.check.far')}    }, {
+      "name": "VSXcodeCheckFarKit",
+      "id": "AA00000000000000000000B7",
+      "product": "Products/VSXcodeCheckFarKit.framework",
+      "product-type": "framework",
+${phases()}${settings('com.example.check.farkit')}    }, {
+      "name": "VSXcodeCheckFarTests",
+      "id": "AA0000000000000000000BB9",
+      "product": "Products/VSXcodeCheckFarTests.xctest",
+      "product-type": "bundle.unit-test",
+      "dependencies": [
+        "VSXcodeCheckFar",
+      ],
+${phases()}${settings('com.example.check.fartests')}    }, {
+      "name": "VSXcodeCheckMac",
+      "id": "AA00000000000000000000B8",
+      "product": "Products/VSXcodeCheckMac.app",
+      "product-type": "application",
+${phases()}${settings('com.example.check.mac', '        "SDKROOT": "macosx",\n        "SUPPORTED_PLATFORMS": "macosx",\n')}    }, {
+      "name": "VSXcodeCheckKit",`);
+    workspace.write(FIXTURE_PROJECT_FILE, edited);
+    workspace.write(FAR_FILE, 'import VSXcodeCheckFarKit\n\npublic func farGreeting() -> String {\n    FarKitThing().word\n}\n');
+    workspace.write('FarKit/FarKit.swift', 'public struct FarKitThing {\n    public init() {}\n\n    public var word: String { "far" }\n}\n');
+    workspace.write(TESTS_FILE, 'import XCTest\nimport VSXcodeCheckFar\n\nfinal class FarTests: XCTestCase {\n    func testGreeting() {\n        XCTAssertEqual(farGreeting(), "far")\n    }\n}\n');
+    workspace.write(MAC_FILE, '@main\nstruct CheckMac {\n    static func main() {}\n}\n');
+    const folder = editorDerivedDataPath(root);
+    const ENDED = 'background build ended';
+    const RECORDED = '\\[xcode-arguments\\]: build graph refreshed';
+    const stored = () => JSON.parse(fs.readFileSync(workspace.statePath, 'utf8'));
+    const select = () => {
+        const state = stored();
+        state.buildTaskConfig = { ...state.buildTaskConfig, targetName: MAIN, schemeName: FIXTURE_SCHEME };
+        fs.writeFileSync(workspace.statePath, JSON.stringify(state));
+    };
+    const lastView = (results) => results.flatMap((result) => events(result || {}, 'view')).map((event) => event.targets).pop() || [];
+    const viewsOf = (results) => results.flatMap((result) => events(result || {}, 'view')).map((event) => event.targets);
+    const of = (view, name) => view.find((entry) => entry.name === name) || { sources: [], arguments: [] };
+    const builds = (results) => results.flatMap(shells);
+    const listingsIn = (results) => results.flatMap(listings);
+    const lines = (results, pattern) => results.flatMap((result) => (result.log || []).filter((line) => pattern.test(line)));
+    const typecheck = (list) => (Array.isArray(list) && list.length > 0
+        ? spawnSync('xcrun', ['swiftc', '-typecheck', ...list], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 300000 })
+        : { status: null, stderr: 'no arguments were served for the target' });
+    const firstError = (checked) => (checked.status === 0 ? '' : `: ${(checked.stderr || '').split('\n').filter((line) => /error/.test(line)).slice(0, 1).join('').split(root).join('<workspace>').slice(0, 160)}`);
+    const all = [];
+    try {
+        // A window to have a selection stored; then the selection the check needs. Nothing is built in it, so the first
+        // added target's file is type-checked here with its translated arguments, before anything of its own is built.
+        const plain = runSteps(workspace, [{ kind: 'activate', untilLog: "serves .* from VSXcode's build server", timeoutMs: 120000 }], { languageClient: { fullArguments: true } });
+        all.push(...plain);
+        const before = typecheck(of(lastView(plain), FAR).arguments);
+        select();
+        const steps = [
+            /*  0 */ { kind: 'activate', untilLog: RECORDED, timeoutMs: 300000 },
+            /*  1 */ { kind: 'wait', ms: 10, untilLog: `\\[schemes\\] listing of ${FIXTURE_SCHEME} took`, timeoutMs: 60000 },
+            // A file of the first added target passed by: back to the main target's file within the dwell.
+            /*  2 */ { kind: 'front', file: FAR_FILE, quietMs: 100 },
+            /*  3 */ { kind: 'front', file: USES, quietMs: 3500 },
+            // Now it stays in front: its scheme is listed and built, and the build waits in its script phase.
+            /*  4 */ { kind: 'file', write: farMarker, contents: '' },
+            /*  5 */ { kind: 'front', file: FAR_FILE, untilLog: `background build started: .*for the scheme ${FAR}, which builds the file in front`, timeoutMs: 60000 },
+            /*  6 */ { kind: 'prepare', targets: [MAIN] },
+            /*  7 */ { kind: 'prepare', targets: [FAR] },
+            /*  8 */ { kind: 'file', remove: farMarker, untilLog: RECORDED, timeoutMs: 180000 },
+            // Back and forth with nothing changed: nothing is built.
+            /*  9 */ { kind: 'front', file: USES, quietMs: 3500 },
+            /* 10 */ { kind: 'front', file: FAR_FILE, quietMs: 3500 },
+            // A saved file: with the main target's file in front the selected scheme is built, with the other file its scheme.
+            /* 11 */ { kind: 'fire', glob: '**/*', event: 'change', relative: KIT_FILE, write: { relative: KIT_FILE, contents: `${fs.readFileSync(path.join(root, KIT_FILE), 'utf8')}// saved\n` } },
+            /* 12 */ { kind: 'front', file: USES, untilLog: ENDED, timeoutMs: 180000 },
+            /* 13 */ { kind: 'front', file: FAR_FILE, untilLog: ENDED, timeoutMs: 180000 },
+            // A project-file change that alters the translation, and the build it brings: the shared file stays where it was.
+            /* 14 */ { kind: 'fire', glob: '**/*.xcproj', event: 'change', relative: FIXTURE_PROJECT_FILE, untilLog: 'build graph refreshed', timeoutMs: 60000,
+                write: { relative: FIXTURE_PROJECT_FILE, contents: replaceOnce(edited, '"PRODUCT_BUNDLE_IDENTIFIER": "com.example.check.main",', '"PRODUCT_BUNDLE_IDENTIFIER": "com.example.check.main",\n        "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "EXTRA $(inherited)",') } },
+            /* 15 */ { kind: 'prepare', targets: [FAR], untilLog: ENDED, timeoutMs: 180000 },
+            // The app for the Mac alone: its scheme is built with the Mac as its destination.
+            /* 16 */ { kind: 'front', file: MAC_FILE, untilLog: ENDED, timeoutMs: 300000 },
+            // The second look at what a Mac build registered comes 3 s after its end.
+            /* 17 */ { kind: 'wait', ms: 4000 },
+            /* 18 */ { kind: 'deactivate' }
+        ];
+        const results = runSteps(workspace, steps, { timeoutMs: 1200000, languageClient: { prepareAtStart: 1, activeDocument: USES, fullArguments: true } });
+        all.push(...results);
+        noCrash(results, 'the scheme in front');
+        report(of(lastView(results.slice(0, 1)), MAIN).fromXcode === true && listingsIn(results.slice(0, 2)).length === 1,
+            "after the selected scheme's build its targets are listed, once", `${listingsIn(results.slice(0, 2)).length} listing(s)`);
+        report(listingsIn(results.slice(2, 4)).length === 0 && builds(results.slice(2, 4)).length === 0,
+            "a file of a target outside passed by, back to a file of the selected scheme within 2 s: no listing, no build", `${listingsIn(results.slice(2, 4)).length} listing(s), ${builds(results.slice(2, 4)).length} build(s)`);
+        const farBuilds = builds(results.slice(5, 9));
+        report(listingsIn(results.slice(5, 6)).some((line) => line.includes(`-scheme ${quoted(FAR)}`)) && farBuilds.length === 1 && farBuilds[0].includes(`-scheme ${quoted(FAR)}`)
+            && farBuilds[0].includes(`-derivedDataPath ${quoted(folder)}`) && / CODE_SIGNING_ALLOWED=NO /.test(farBuilds[0]) && / -enableCodeCoverage NO ENABLE_ADDRESS_SANITIZER=NO /.test(farBuilds[0]),
+            "the file in front for the dwell: the scheme of its target's name is listed and built once, by the editor's command, unsigned, into the same folder, with the same test settings",
+            (farBuilds[0] || '').split(folder).join('<folder>').slice(0, 240));
+        const answered = (result, names) => events(result || {}, 'prepare answered').filter((event) => same(event.names, names));
+        report(answered(results[6], [MAIN]).length === 1 && answered(results[6], [MAIN])[0].ms < 1000 && answered(results[7], [FAR]).length === 0 && answered(results[8], [FAR]).length === 1,
+            "while that build runs, a request for the selected scheme's target is answered at once, and one for the target in front at the build's end",
+            `${(answered(results[6], [MAIN])[0] || {}).ms} ms; the other answered ${answered(results[8], [FAR]).length === 1 ? 'at the end' : 'otherwise'}`);
+        const after = typecheck(of(lastView(results.slice(0, 9)), FAR).arguments);
+        report(before.status !== 0 && /no such module 'VSXcodeCheckFarKit'/.test(before.stderr || '') && of(lastView(results.slice(0, 9)), FAR).fromXcode === true && after.status === 0,
+            "the target in front then has Xcode's arguments, and its file type-checks with them, which before failed on the framework only it uses",
+            `before${firstError(before) || `: exit ${before.status}`}; after${firstError(after) || ': clean'}`);
+        report(lines(results.slice(5, 9), /open files asked to look at the build output again/).length === 1, 'and open files are asked to look again once');
+        report(builds(results.slice(9, 11)).length === 0, 'back to the main target\'s file and to the other again, with nothing changed: no build', `${builds(results.slice(9, 11)).length} build(s)`);
+        const afterSave = builds(results.slice(11, 14));
+        report(afterSave.length === 2 && afterSave[0].includes(`-scheme ${quoted(FIXTURE_SCHEME)}`) && afterSave[1].includes(`-scheme ${quoted(FAR)}`),
+            "a saved file: the main target's file in front brings the selected scheme's build, once, and the other file its scheme's, once", afterSave.map((line) => (/-scheme '([^']*)'/.exec(line) || [])[1]).join(' | '));
+        const kitKeeps = viewsOf(results.slice(1, 16)).every((view) => same(of(view, KIT).sources, [KIT_FILE]) && !of(view, FAR).sources.includes(KIT_FILE));
+        report(kitKeeps && of(lastView(results.slice(0, 15)), MAIN).fromXcode === false,
+            "a file the first added target holds with the second target, a target of the selected scheme that is not the selected one, stays with the second in every model served: also after the other's build and through a project-file change and the build it brings",
+            `${viewsOf(results.slice(1, 16)).length} model(s) served`);
+        const macBuilds = builds(results.slice(16, 17));
+        const app = path.join(folder, 'Build', 'Products', 'Debug', `${MAC}.app`);
+        const record = registeredAppsRecordPath(folder);
+        const registered = fs.existsSync(record) ? fs.readFileSync(record, 'utf8').split('\n').filter(Boolean) : [];
+        const lookedUp = spawnSync('osascript', ['-l', 'JavaScript', '-e',
+            `ObjC.import('AppKit'); const urls = $.NSWorkspace.sharedWorkspace.URLsForApplicationsWithBundleIdentifier(${JSON.stringify('com.example.check.mac')}); const found = []; for (let n = 0; n < urls.count; n++) { found.push(ObjC.unwrap(urls.objectAtIndex(n).path)); } JSON.stringify(found)`],
+            { encoding: 'utf8' });
+        let namedCopies;
+        try { namedCopies = JSON.parse(lookedUp.stdout); } catch { namedCopies = undefined; }
+        report(macBuilds.length === 1 && macBuilds[0].includes(`-scheme ${quoted(MAC)}`) && macBuilds[0].includes(`-destination 'platform=macOS'`) && fs.existsSync(app)
+            && fs.existsSync(editorBuildStampPath(root, MAC, 'mac')) && registered.some((file) => path.basename(file) === `${MAC}.app`) && Array.isArray(namedCopies) && !namedCopies.includes(app),
+            "the app for the Mac alone in front: its scheme is built with the Mac as its destination, the build's record names the app, and the system does not name that copy for its bundle id",
+            `${macBuilds.map((line) => `${(/-scheme '([^']*)'/.exec(line) || [])[1]} ${(/-destination '([^']*)'/.exec(line) || [])[1]}`.replace(/id=[0-9A-F-]{36}/, 'id=<simulator>')).join(' | ')}; ${registered.length} path(s) in the record; ${Array.isArray(namedCopies) ? `${namedCopies.length} copy(ies) named` : 'no answer'}; the app ${fs.existsSync(app) ? 'is' : 'is not'} there, the stamp ${fs.existsSync(editorBuildStampPath(root, MAC, 'mac')) ? 'is' : 'is not'}`);
+
+        // A second window: the made-up schemes turned off in the project's shared settings.
+        const bundle = path.join(root, 'VSXcodeCheck.xcodeproj');
+        workspace.write('VSXcodeCheck.xcodeproj/project.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings', '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n\t<key>IDEWorkspaceSharedSettings_AutocreateContextsIfNeeded</key>\n\t<false/>\n</dict>\n</plist>\n');
+        const reference = (name, id, product) => `<BuildableReference BuildableIdentifier = "primary" BlueprintIdentifier = "${id}" BuildableName = "${product}" BlueprintName = "${name}" ReferencedContainer = "container:VSXcodeCheck.xcodeproj"></BuildableReference>`;
+        const schemeFile = (entries, plans = '') => `<?xml version="1.0" encoding="UTF-8"?>\n<Scheme LastUpgradeVersion = "2720" version = "1.7">\n   <BuildAction parallelizeBuildables = "YES" buildImplicitDependencies = "YES">\n      <BuildActionEntries>\n${entries}\n      </BuildActionEntries>\n   </BuildAction>\n   <TestAction buildConfiguration = "Debug" selectedDebuggerIdentifier = "Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB" shouldUseLaunchSchemeArgsEnv = "YES">\n${plans}\n   </TestAction>\n</Scheme>\n`;
+        const entry = (name, id, product) => `         <BuildActionEntry buildForTesting = "YES" buildForRunning = "YES" buildForProfiling = "NO" buildForArchiving = "YES" buildForAnalyzing = "NO">\n            ${reference(name, id, product)}\n         </BuildActionEntry>`;
+        let user;
+        try { user = os.userInfo().username; } catch { user = process.env.USER; }
+        const MINE = `VSXcodeCheck.xcodeproj/xcuserdata/${user}.xcuserdatad/xcschemes/Mine.xcscheme`;
+        const PLANNED = 'VSXcodeCheck.xcodeproj/xcshareddata/xcschemes/Planned.xcscheme';
+        const PLAN = 'Plans/Far.xctestplan';
+        const plan = JSON.stringify({ configurations: [{ id: 'A0000000-0000-4000-8000-0000000000C0', name: 'Configuration 1', options: {} }], defaultOptions: {},
+            testTargets: [{ target: { containerPath: 'container:VSXcodeCheck.xcodeproj', identifier: 'AA0000000000000000000BB9', name: FAR_TESTS } }], version: 1 }, null, 2);
+        const second = runSteps(workspace, [
+            /* 0 */ { kind: 'activate', untilLog: "serves .* from VSXcode's build server", timeoutMs: 120000 },
+            /* 1 */ { kind: 'wait', ms: 10, untilLog: `\\[schemes\\] listing of ${FIXTURE_SCHEME} took`, timeoutMs: 120000 },
+            /* 2 */ { kind: 'front', file: FAR_FILE, untilLog: `no scheme builds ${FAR}`, timeoutMs: 60000 },
+            /* 3 */ { kind: 'fire', glob: '**/*', event: 'create', relative: MINE, write: { relative: MINE, contents: schemeFile(entry(FAR, 'AA00000000000000000000B6', `${FAR}.framework`)) },
+                untilLog: ENDED, timeoutMs: 120000 },
+            /* 4 */ { kind: 'wait', ms: 100 },
+            /* 5 */ { kind: 'front', file: TESTS_FILE, untilLog: `no scheme builds ${FAR_TESTS}`, timeoutMs: 60000 },
+            /* 6 */ { kind: 'fire', glob: '**/*', event: 'create', relative: PLANNED, write: { relative: PLANNED, contents: schemeFile(entry('VSXcodeCheckFarKit', 'AA00000000000000000000B7', 'VSXcodeCheckFarKit.framework'), `      <TestPlans>\n         <TestPlanReference reference = "container:${PLAN}" default = "YES">\n         </TestPlanReference>\n      </TestPlans>`) }, quietMs: 4000 },
+            /* 7 */ { kind: 'fire', glob: '**/*', event: 'create', relative: PLAN, write: { relative: PLAN, contents: plan }, untilLog: ENDED, timeoutMs: 120000 },
+            /* 8 */ { kind: 'wait', ms: 100 },
+            /* 9 */ { kind: 'fire', glob: '**/*.xcproj', event: 'change', relative: FIXTURE_PROJECT_FILE, quietMs: 6000 },
+            /* 10 */ { kind: 'deactivate' }
+        ], { timeoutMs: 900000, languageClient: { activeDocument: USES, fullArguments: true } });
+        all.push(...second);
+        noCrash(second, 'the scheme in front, the made-up schemes off');
+        report(lines(second.slice(2, 3), new RegExp(`no scheme builds ${FAR}`)).length === 1 && builds(second.slice(2, 3)).length === 0,
+            "with xcodebuild's made-up schemes turned off, the first added target's file in front, which no scheme file names: named once as built by no scheme, and nothing is built");
+        report(lines(second.slice(3, 4), /the editor builds Mine for it/).length === 1 && builds(second.slice(3, 5)).length === 1 && builds(second.slice(3, 5))[0].includes(`-scheme 'Mine'`),
+            "a scheme file of the user's own that names it, reported as the watcher reports a new file: what was known is asked anew, and that scheme is found and built", (builds(second.slice(3, 5))[0] || '').split(folder).join('<folder>').slice(0, 200));
+        const others = (results) => builds(results).filter((line) => !line.includes(`-scheme ${quoted(FIXTURE_SCHEME)}`));
+        report(lines(second.slice(5, 7), new RegExp(`no scheme builds ${FAR_TESTS}`)).length === 1 && others(second.slice(5, 7)).length === 0,
+            "the test bundle's file in front: named once, also after a scheme file appears that names a test plan which is not there yet, and built by no other scheme (the selected one follows, as for a file of its own)",
+            `${others(second.slice(5, 7)).length} build(s) of another scheme`);
+        report(lines(second.slice(7, 8), /the editor builds Planned for it/).length === 1 && builds(second.slice(7, 9)).length === 1 && builds(second.slice(7, 9))[0].includes(`-scheme 'Planned'`),
+            'once the plan is written, the scheme is found through it and built', (builds(second.slice(7, 9))[0] || '').split(folder).join('<folder>').slice(0, 200));
+        report(listingsIn(second.slice(9, 10)).length > 0 && builds(second.slice(9, 10)).length === 0,
+            "a project-file change that adds nothing asks the listings anew, and with the same answers nothing is built", `${listingsIn(second.slice(9, 10)).length} listing(s), ${builds(second.slice(9, 10)).length} build(s)`);
+        const left = written(all, [FIXTURE_PROJECT_FILE, 'VSXcodeCheck.xcodeproj/project.xcworkspace', MINE, PLANNED, PLAN, KIT_FILE, 'VSXcodeCheck.xcodeproj/xcuserdata']);
+        report(left.length === 0, 'nothing is written in the workspace but what the check wrote', left.join(', '));
+    } finally {
+        fs.rmSync(farMarker, { force: true });
+        // What the Mac build registered is not to stay registered with the system.
+        const record = registeredAppsRecordPath(folder);
+        if (fs.existsSync(record)) {
+            for (const app of fs.readFileSync(record, 'utf8').split('\n').filter(Boolean)) {
+                spawnSync('/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister', ['-u', app], { encoding: 'utf8' });
+            }
+        }
+    }
+}
+
 // ── A stored simulator that is gone ──
 
 /** The available iOS simulators' identifiers, as simctl lists them. Never printed. */
@@ -1703,6 +1940,7 @@ function main() {
         editorBuildsForMacAndDevice();
         storedSimulatorGone();
         fileSeveralTargetsHold();
+        schemeInFront();
         packageMode();
         unusedTrees();
     } finally {

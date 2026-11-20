@@ -72,15 +72,26 @@ export interface StandIns {
     folderFor(productsFolder: string): string;
     /** The language support has started: what an earlier window left in these targets' folders is looked at once. */
     started(targets: readonly StandInTarget[]): void;
-    /** A build of the editor's begins: an emit under way is stopped, and its module not moved into place. */
-    buildStarting(): void;
+    /**
+     * A build of the editor's begins: an emit under way is stopped, and its module not moved into place. Gives the
+     * selection's number, which the build hands back at its end (`epoch`).
+     */
+    buildStarting(): number;
+    /** The selection's number: `keepSchemes` counts it up. */
+    readonly epoch: number;
     /**
      * A build of the editor's that was not stopped has ended. `tried` holds the targets it printed a driver block for.
-     * One that failed before any compiler ran could not start: nothing is removed, and builds compile nothing from
-     * then on. After any other, the targets it tried and left without a module are the missing ones from now on, none
-     * where it ended well, and every other module of VSXcode's in their folders is removed, in this step.
+     * One that failed before any compiler ran could not start: nothing is removed, and its scheme's builds compile
+     * nothing from then on. After any other, the targets it tried and left without a module are its scheme's missing
+     * ones from now on, none where it ended well, and every module of VSXcode's in their folders that no scheme left
+     * missing is removed, in this step, unless some scheme's builds compile nothing.
      */
-    buildEnded(build: { compiled: boolean; exitCode: number | null; tried: readonly TriedTarget[] }, targets: readonly StandInTarget[]): void;
+    buildEnded(build: { compiled: boolean; exitCode: number | null; tried: readonly TriedTarget[]; scheme?: string; epoch?: number }, targets: readonly StandInTarget[]): void;
+    /**
+     * Another scheme is selected: what the builds of every scheme but these left (missing targets, builds that
+     * compile nothing) is forgotten, so that the new scheme's next build decides, as one build always did.
+     */
+    keepSchemes(schemes: ReadonlySet<string>): void;
     /**
      * Makes the modules the asked targets' dependencies need, dependencies first. `targets` is asked once the last
      * build's lines are served. Resolves with whether something was left because nothing could be made then. Never
@@ -260,10 +271,20 @@ export function triedTargets(blocks: readonly DriverBlock[], projectName: string
 
 export function createStandIns(options: StandInOptions): StandIns {
     const limitMs = options.limitMs ?? LIMIT_MS;
-    /** Per products folder: the targets the last build in which a compiler ran tried and left without a module. */
-    const missing = new Map<string, Set<string>>();
-    /** Whether the last build that ended failed before any compiler ran: then no build says what is missing. */
-    let compilesNothing = false;
+    /**
+     * Per scheme and products folder: the targets that scheme's last build in which a compiler ran tried and left
+     * without a module, with their module names. Per scheme, so that a good build of one (the selected scheme, or one
+     * built for the file in front) does not clear what a failed build of another left missing.
+     */
+    const missingBy = new Map<string, Map<string, Map<string, string>>>();
+    /** The schemes whose last build that ended failed before any compiler ran: while one does, no build says what is missing. */
+    const compilesNothingFor = new Set<string>();
+    const isMissing = (productsFolder: string, name: string): boolean =>
+        [...missingBy.values()].some((folders) => folders.get(productsFolder)?.has(name) === true);
+    const anyMissing = (): boolean => [...missingBy.values()].some((folders) => [...folders.values()].some((names) => names.size > 0));
+    const compilesNothing = (): boolean => compilesNothingFor.size > 0;
+    /** Counted up when another scheme is selected: a build that started before says nothing at its end. */
+    let epoch = 0;
     /** Emits that gave no module, by folder and target, with what they were made from: not run again while that holds. */
     const inVain = new Map<string, string>();
     let leftUnmade = false;
@@ -447,7 +468,7 @@ export function createStandIns(options: StandInOptions): StandIns {
 
     const look = async (asked: readonly string[], targets: () => readonly StandInTarget[]): Promise<boolean> => {
         // From what the window holds: after a build that delivered its modules nothing is waited for or looked up.
-        if (stopped || (!compilesNothing && ![...missing.values()].some((names) => names.size > 0))) {
+        if (stopped || (!compilesNothing() && !anyMissing())) {
             leftUnmade = false;
             return false;
         }
@@ -494,7 +515,7 @@ export function createStandIns(options: StandInOptions): StandIns {
             if (target.sources.length === 0 || target.compilerArguments.includes(OBJECTIVE_C_SIDE)) {
                 return false;
             }
-            if (missing.get(target.productsFolder)?.has(target.name) !== true && !compilesNothing) {
+            if (!isMissing(target.productsFolder, target.name) && !compilesNothing()) {
                 return false;
             }
             // Only where the products folder holds none, as it is now: a build that was stopped, or one that still
@@ -549,7 +570,7 @@ export function createStandIns(options: StandInOptions): StandIns {
                 left = true;
                 continue;
             }
-            await make(target, from, missing.get(target.productsFolder)?.has(target.name) === true
+            await make(target, from, isMissing(target.productsFolder, target.name)
                 ? 'the build tried the target and delivered no module'
                 : 'builds compile nothing, and the products folder holds no module of it');
         }
@@ -593,26 +614,40 @@ export function createStandIns(options: StandInOptions): StandIns {
                 }
             }
         },
-        buildStarting(): void {
+        buildStarting(): number {
             emitting?.controller.abort();
+            return epoch;
         },
-        buildEnded(build: { compiled: boolean; exitCode: number | null; tried: readonly TriedTarget[] }, targets: readonly StandInTarget[]): void {
+        get epoch(): number {
+            return epoch;
+        },
+        buildEnded(build: { compiled: boolean; exitCode: number | null; tried: readonly TriedTarget[]; scheme?: string; epoch?: number }, targets: readonly StandInTarget[]): void {
             if (stopped) {
                 return;
             }
-            if (!build.compiled && build.exitCode !== 0) {
-                // It could not start: it delivered nothing, and says nothing of what is missing.
-                compilesNothing = true;
+            if (build.epoch !== undefined && build.epoch !== epoch) {
+                // It started before another scheme was selected: what it says is of a scheme forgotten since.
                 return;
             }
-            compilesNothing = false;
+            const scheme = build.scheme ?? '';
+            if (!build.compiled && build.exitCode !== 0) {
+                // It could not start: it delivered nothing, and says nothing of what is missing.
+                compilesNothingFor.add(scheme);
+                return;
+            }
+            compilesNothingFor.delete(scheme);
             const listings = new Map<string, string[]>();
             const folders = new Set([...targets.map((target) => target.productsFolder), ...build.tried.map((target) => target.productsFolder)]);
+            let own = missingBy.get(scheme);
+            if (!own) {
+                own = new Map();
+                missingBy.set(scheme, own);
+            }
             // What a build for another destination left missing in a folder of its own is said anew by the first build
             // there, as at the start; kept, it would only hold every request off the answer from memory.
-            for (const productsFolder of [...missing.keys()]) {
+            for (const productsFolder of [...own.keys()]) {
                 if (!folders.has(productsFolder)) {
-                    missing.delete(productsFolder);
+                    own.delete(productsFolder);
                 }
             }
             for (const productsFolder of folders) {
@@ -621,12 +656,31 @@ export function createStandIns(options: StandInOptions): StandIns {
                 // package's executable target and a macro's own are.
                 const now = build.exitCode === 0 ? [] : build.tried.filter((target) => target.productsFolder === productsFolder
                     && deliveredFiles(path.join(options.productsRoot, productsFolder), target.moduleName, listings).length === 0);
-                missing.set(productsFolder, new Set(now.map((target) => target.name)));
-                const kept = new Set(now.map((target) => target.moduleName));
+                own.set(productsFolder, new Map(now.map((target) => [target.name, target.moduleName])));
+                if (compilesNothing()) {
+                    // Some scheme's builds compile nothing: a module made for that stays, also where this build's
+                    // target is not missing.
+                    continue;
+                }
+                // A module goes only where no scheme's build left its target missing.
+                const kept = new Set([...missingBy.values()].flatMap((byFolder) => [...(byFolder.get(productsFolder)?.values() ?? [])]));
                 for (const [moduleName, files] of made(productsFolder)) {
                     if (!kept.has(moduleName)) {
                         remove(productsFolder, moduleName, files, "the build delivered the target's own, or did not try the target");
                     }
+                }
+            }
+        },
+        keepSchemes(schemes: ReadonlySet<string>): void {
+            epoch += 1;
+            for (const scheme of [...missingBy.keys()]) {
+                if (!schemes.has(scheme)) {
+                    missingBy.delete(scheme);
+                }
+            }
+            for (const scheme of [...compilesNothingFor]) {
+                if (!schemes.has(scheme)) {
+                    compilesNothingFor.delete(scheme);
                 }
             }
         },

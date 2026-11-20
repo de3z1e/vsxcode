@@ -89,13 +89,15 @@ module.exports = function standIn({ record, options, repo, root }) {
             return Promise.resolve();
         }
 
-        /** Asks the build server to prepare every target, as SourceKit-LSP does before it type-checks. */
-        prepare() {
+        /** Asks the build server to prepare every target, as SourceKit-LSP does before it type-checks, or those named. */
+        prepare(names) {
             const asked = Date.now();
-            record('language', { what: 'prepare asked' });
+            record('language', { what: 'prepare asked', names });
             this.connection.sendRequest('workspace/buildTargets', {})
-                .then(({ targets }) => this.connection.sendRequest('buildTarget/prepare', { targets: targets.map((target) => target.id) }))
-                .then(() => record('language', { what: 'prepare answered', ms: Date.now() - asked }),
+                .then(({ targets }) => this.connection.sendRequest('buildTarget/prepare', {
+                    targets: targets.filter((target) => !names || names.includes(target.displayName)).map((target) => target.id)
+                }))
+                .then(() => record('language', { what: 'prepare answered', ms: Date.now() - asked, names }),
                     (error) => record('language', { what: 'prepare failed', error: String(error) }));
         }
         onDidChangeState() { return { dispose() {} }; }
@@ -184,9 +186,9 @@ module.exports = function standIn({ record, options, repo, root }) {
     return {
         LanguageClient,
         /** A prepare request now, as SourceKit-LSP sends one before it type-checks a file; false when no client runs. */
-        prepareNow: () => {
+        prepareNow: (names) => {
             if (!current || !current.running) { return false; }
-            current.prepare();
+            current.prepare(names);
             return true;
         },
         RevealOutputChannelOn: { Never: 4 },

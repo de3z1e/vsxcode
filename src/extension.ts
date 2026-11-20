@@ -58,7 +58,7 @@ import {
 } from './utils/coreDataCodegen';
 import { removeUnusedWorkspaceTrees } from './utils/workspaceTrees';
 import { XcodeBuildTaskProvider, TASK_TYPE } from './providers/taskProvider';
-import { editorBuildCommandLine } from './generators/buildTasks';
+import { editorBuildCommandLine, editorListingCommandLine } from './generators/buildTasks';
 import { UserActivity } from './utils/userActivity';
 import { resolveProductName } from './utils/productName';
 import { SWIFT_EXTENSION_ID, restoreSwiftExtensionServer, swiftExtensionWatchWanted, watchSwiftExtension } from './providers/swiftExtensionWatch';
@@ -1837,11 +1837,18 @@ export function activate(context: vscode.ExtensionContext): void {
             toolchain,
             extensionVersion: (context.extension.packageJSON as { version: string }).version,
             userActivity,
-            // Read when a build is about to start, as the selection is.
-            editorBuild: () => {
+            // Read when a build is about to start, as the selection is. Another scheme, for the file in front, keeps the
+            // selection's project and simulator and takes its own kind of destination.
+            editorBuild: (other) => {
                 const config = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
-                return config && {
-                    commandLineFor: (action, skipPackageUpdates) => editorBuildCommandLine(config, editorDerivedDataPath(workspaceFolder.uri.fsPath), action, skipPackageUpdates)
+                if (!config) { return undefined; }
+                const used: BuildTaskConfig = other
+                    ? { ...config, schemeName: other.schemeName, destinationType: other.destination, isPhysicalDevice: other.destination === 'device' }
+                    : config;
+                const derivedData = editorDerivedDataPath(workspaceFolder.uri.fsPath);
+                return {
+                    commandLineFor: (action, skipPackageUpdates) => editorBuildCommandLine(used, derivedData, action, skipPackageUpdates),
+                    listingFor: (scheme, action) => editorListingCommandLine(config.projectFile, scheme, derivedData, action)
                 };
             },
             selectionChecked: checked && (() => checked),

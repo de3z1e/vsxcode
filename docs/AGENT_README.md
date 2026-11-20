@@ -55,6 +55,10 @@ The extension activates on `workspaceContains:**/*.pbxproj`, `workspaceContains:
 - **Don't suggest the user install a separate swift-format extension.** It's already wired up.
 - The Code Format sidebar panel is a webview that lets the user toggle individual swift-format rules. Configuration ends up in `.vscode/.swift-format` (JSON).
 
+### Background builds for the editor
+- **What**: VSXcode builds the selected scheme in the background, unsigned, into a folder of its own (`~/Library/Developer/VSCode/Index/<workspace key>/DerivedData`), for the editor's language support. When a file of a target the selected scheme does not build stays in front for 2 s, it builds a scheme that does (the one named like the target, or a scheme file that names it), found by asking `xcodebuild -showBuildSettings -json` which targets a scheme lists; its log says so (`[schemes] … the editor builds <scheme> for it`, or `no scheme builds <target>`).
+- **Don't tell the user to change the selected scheme to get language support for another target's files**: that happens by itself. The user's Build and Run still use the selected scheme.
+
 ### Workspace-state persistence
 - **What**: Selected project, target, scheme, simulator/device, Swift version, and strict-concurrency setting are persisted in VS Code workspace state (not in any file the user can edit). Auto-detected on first activation. A stored simulator that the selected Xcode no longer lists as available (an Xcode update removes the simulators of old iOS versions) is replaced when the folder opens, by one of the same name or else an iPhone; VSXcode's log then holds a line that begins `[build-tasks] the simulator`.
 - **Bundle id is NOT cached.** It's read live from the project file on every read, and from the freshly-built `.app/Info.plist` on every install/launch/terminate. Edits to `PRODUCT_BUNDLE_IDENTIFIER` take effect immediately with no resync step.

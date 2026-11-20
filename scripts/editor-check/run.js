@@ -11,7 +11,8 @@
  * imports the second target and a local package, unit tests with a module only they use, all of which build for iOS
  * and the Mac, and a probe target for iOS alone with the files of the one-target fixture
  * (scripts/fixtures/build-server/), an Objective-C file and a file using a macro, whose deliberate errors no scheme
- * the check builds compiles. The second target's build waits in a script phase while a marker file outside the
+ * the check builds compiles: the workspace's shared settings turn xcodebuild's made-up schemes off, so that no scheme
+ * builds that target, and VSXcode, which builds the scheme that builds a file in front, builds none for those files. The second target's build waits in a script phase while a marker file outside the
  * workspace exists, so the check decides when a build ends.
  *
  * A run launches VS Code once, which is the one time it takes the focus: a new window comes to the front, and so
@@ -192,10 +193,14 @@ const SERVER_SCHEME = 'sourcekit-lsp';
 /** A folder name with the characters a glob gives meaning to: the client's selector must take it literally. */
 const WORKSPACE_NAME = 'work [a]{b}*c';
 const GENERATED = ['Package.swift', 'Package.resolved', '.build', '.vscode'];
-/** What only the in-memory mode needs: the client module, the build server and graph, and the two libraries. */
+/** The project's shared settings with xcodebuild's made-up schemes turned off. */
+const WORKSPACE_SETTINGS = '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n\t<key>IDEWorkspaceSharedSettings_AutocreateContextsIfNeeded</key>\n\t<false/>\n</dict>\n</plist>\n';
+
+/** What only the in-memory mode needs: the client module, the build server and graph, the scheme files' reader, and the two libraries. */
 const IN_MEMORY_MODULES = [
     path.join(REPO, 'out', 'providers', 'languageClient.js'),
     path.join(REPO, 'out', 'buildServer') + path.sep,
+    path.join(REPO, 'out', 'parsers', 'schemes.js'),
     path.join(REPO, 'node_modules', 'vscode-jsonrpc') + path.sep,
     path.join(REPO, 'node_modules', 'vscode-languageclient') + path.sep
 ];
@@ -412,6 +417,10 @@ function prepare(installed) {
         fs.mkdirSync(path.dirname(path.join(setup.workspace, relative)), { recursive: true });
         fs.writeFileSync(path.join(setup.workspace, relative), text);
     }
+    // No scheme builds the probe target, whose errors are deliberate: xcodebuild would make up one named like it.
+    const workspaceSettings = path.join(setup.workspace, BUNDLE, 'project.xcworkspace', 'xcshareddata', 'WorkspaceSettings.xcsettings');
+    fs.mkdirSync(path.dirname(workspaceSettings), { recursive: true });
+    fs.writeFileSync(workspaceSettings, WORKSPACE_SETTINGS);
     fs.mkdirSync(path.dirname(setup.outside), { recursive: true });
     fs.writeFileSync(setup.outside, OUTSIDE_FILE);
     setup.filesBefore = filesUnder(setup.workspace);
@@ -867,6 +876,11 @@ async function checkInMemory(setup) {
         (/\[language\] (in-memory|package) mode: [^\n]*/.exec(log) || [])[0]);
     report((result('loaded').loaded || []).length === IN_MEMORY_MODULES.length, "and the host loads the mode's own modules",
         `${(result('loaded').loaded || []).length} of ${IN_MEMORY_MODULES.length}`);
+    const noScheme = (log.match(/\[schemes\] no scheme builds VSXcodeCheckProbe/g) || []).length;
+    const forFront = (log.match(/background build started: [^\n]*which builds the file in front/g) || []).length;
+    report(noScheme === 1 && forFront === 0,
+        "the probe target's files in front, which no scheme builds: VSXcode's log says so once, and every build of the editor's in the window is the selected scheme's",
+        `${noScheme} line(s) about the probe target, ${forFront} build(s) of another scheme`);
 
     const messages = (name) => (result(name).found || []).map((entry) => `line ${entry.line + 1} ${entry.message}`).join(' | ') || 'no diagnostics';
     report(result('firstBuild').found === true && result('held').matched === true,

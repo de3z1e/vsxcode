@@ -128,6 +128,8 @@ export interface BackgroundBuild {
     stamp: string;
     /** For the Mac: where the build records the apps it registered with the system. */
     registeredApps?: string;
+    /** What the log line of its start says beyond why: the scheme it is for, where that is not the selected one. */
+    describe?: string;
 }
 
 export interface PrepareOptions {
@@ -142,8 +144,8 @@ export interface PrepareOptions {
     /** A build no request waited for ended: open files are to look at the output again. */
     lookAgain(): void;
     log(message: string): void;
-    /** Asked when a build starts: reads what that build prints. */
-    output?: () => BuildOutput;
+    /** Asked when a build starts, with the build it is for: reads what that build prints. */
+    output?: (command: BackgroundBuild) => BuildOutput;
     /** What the build runs in: the Xcode the window's language server came from. The host's own environment without it. */
     environment?: () => NodeJS.ProcessEnv | undefined;
     /** In place of `runBackgroundBuild`, for the check. */
@@ -182,6 +184,8 @@ export interface Prepare {
      * in sight. Not so before a window's first build has ended.
      */
     readonly current: boolean;
+    /** Whether a build of the editor's is under way, its process started or about to be. */
+    readonly building: boolean;
     /**
      * Something a build reads changed. `watched` says the editor's file watcher reported it: such a report comes
      * about 150 ms after the write, and a write can be the build's own. A change that is not watched (another translation)
@@ -301,14 +305,18 @@ export function createPrepare(options: PrepareOptions): Prepare {
     const selectionCheckLimitMs = options.selectionCheckLimitMs ?? SELECTION_CHECK_LIMIT_MS;
 
     let changes = 0;
-    /** The count of changes the output is as new as; undefined before anything made it current. */
-    let builtAt: number | undefined;
-    /** The command of the last build that completed: the output is that command's, and current for no other. */
-    let builtFor: string | undefined;
+    /**
+     * For each command that completed a build, the count of changes its output is as new as. The output is current
+     * for the command a build would run now when that command's count is the count of changes: going from one command
+     * to another and back with nothing changed builds nothing (two schemes, the selected one and one for the file in front).
+     */
+    const builtAt = new Map<string, number>();
+    /** The command of the last build that completed: a follow-up build is one of the same command. */
+    let lastCompleted: string | undefined;
     /** Whether, since the last build started, a change came that no build can have made: one while none ran, or one not watched. */
     let changedOutside = false;
-    /** The last build that completed: when, and whether it was a follow-up. A change reported just after it is its own. */
-    let lastEnded: { at: number; followUp: boolean } | undefined;
+    /** The last build that completed: when, whether it was a follow-up, and its command. A change reported just after it is its own. */
+    let lastEnded: { at: number; followUp: boolean; command: string } | undefined;
     let running: Running | undefined;
     let requests = 0;
     let disposed = false;
@@ -350,8 +358,6 @@ export function createPrepare(options: PrepareOptions): Prepare {
         registeredLater = { timer, record };
     };
 
-    /** No change was counted since the last completed build started. What a disk event compares: two counts. */
-    const nothingChanged = (): boolean => builtAt === changes;
     /** The command a build would run now, asked only to compare: a failing answer is said where a build is due. */
     const commandNow = (): string | undefined => {
         try {
@@ -361,11 +367,14 @@ export function createPrepare(options: PrepareOptions): Prepare {
         }
     };
     /**
-     * Nothing changed, and the output is that of the command a build would run now. A changed selection makes the
+     * The output of the command a build would run now is as new as the count of changes. A changed selection makes the
      * output not current by itself, at once: a change counted for it later, at the owner's refresh, could land after
      * the build for the new selection has started and leave that build's output looking old.
      */
-    const isCurrent = (): boolean => nothingChanged() && builtFor !== undefined && builtFor === commandNow();
+    const isCurrent = (): boolean => {
+        const command = commandNow();
+        return command !== undefined && builtAt.get(command) === changes;
+    };
     /** The build under way, read anew: after an await it may be another than before. */
     const runningNow = (): Running | undefined => running;
     const build = (): BackgroundBuild | undefined => {
@@ -425,18 +434,18 @@ export function createPrepare(options: PrepareOptions): Prepare {
         const since = changes;
         // A build made only for files that changed while the build before it ran: when this one sees such changes
         // only while it runs as well, the build itself is what changes the workspace, and building again would never end.
-        const followUp = builtAt !== undefined && !changedOutside && builtFor === command.commandLine;
+        const followUp = lastCompleted !== undefined && !changedOutside && lastCompleted === command.commandLine;
         changedOutside = false;
         const controller = new AbortController();
         const startedAt = Date.now();
-        options.log(`[language] background build started: ${why}`);
+        options.log(`[language] background build started: ${why}${command.describe ? `; ${command.describe}` : ''}`);
         const entry: Running = { owed, key: command.commandLine, controller, done: Promise.resolve() };
         // Before the build starts: whatever changes from here on changes while it runs.
         running = entry;
         // What reads the output never keeps a build from starting or its end from being taken in.
         let output: BuildOutput | undefined;
         try {
-            output = options.output?.();
+            output = options.output?.(command);
         } catch {
             output = undefined;
         }
@@ -508,7 +517,7 @@ export function createPrepare(options: PrepareOptions): Prepare {
             if (result.stopped) {
                 // What it was started for is still to do.
                 changedOutside = true;
-                if (builtFor !== command.commandLine) {
+                if (lastCompleted !== command.commandLine) {
                     // It left the folder between two commands' outputs, current for neither.
                     changes += 1;
                 }
@@ -528,14 +537,21 @@ export function createPrepare(options: PrepareOptions): Prepare {
                 triedInVain.add(command.commandLine);
             }
             const ownDoing = followUp && changes !== since && !changedOutside;
-            builtAt = ownDoing ? changes : since;
-            builtFor = command.commandLine;
-            lastEnded = { at: Date.now(), followUp };
+            builtAt.set(command.commandLine, ownDoing ? changes : since);
+            lastCompleted = command.commandLine;
+            lastEnded = { at: Date.now(), followUp, command: command.commandLine };
             // Its output is shown nowhere: a build that failed says why here.
             const failed = result.exitCode !== 0 && read && read.errors.length > 0 ? `: ${read.errors.join(' | ')}` : '';
             options.log(`[language] background build ended: exit ${result.exitCode ?? 'unknown'} after ${took}${failed}${ownDoing ? '; the workspace changed only while it ran, which is taken for the build\'s own doing' : ''}`);
             if (owed && !disposed) {
                 options.lookAgain();
+            }
+            // The command changed while it ran with no request in between (the file in front is another scheme's):
+            // the build owed to the command as it is now starts, as after a build of the user's. A stopped build
+            // owes nothing here: whatever stopped it takes over.
+            const now = disposed ? undefined : commandNow();
+            if (now !== undefined && now !== command.commandLine) {
+                owe();
             }
         }).then(undefined, (error) => {
             // Whatever went wrong in taking the build's end in: no build is held for running, and nobody waits for good.
@@ -668,8 +684,12 @@ export function createPrepare(options: PrepareOptions): Prepare {
         get current(): boolean {
             return isCurrent() && !running;
         },
+        get building(): boolean {
+            return running !== undefined;
+        },
         changed(watched = false): void {
-            const wasCurrent = nothingChanged();
+            // Whether the last completed build's output was as new as the changes, before this one is counted.
+            const wasCurrent = lastEnded !== undefined && builtAt.get(lastEnded.command) === changes;
             changes += 1;
             if (!watched) {
                 changedOutside = true;
@@ -683,7 +703,7 @@ export function createPrepare(options: PrepareOptions): Prepare {
                 // Reported late: the file changed while the build that just ended ran, and counts as that. After a
                 // follow-up build it is the build's own doing, like the changes that build saw while it ran.
                 if (lastEnded.followUp && wasCurrent) {
-                    builtAt = changes;
+                    builtAt.set(lastEnded.command, changes);
                 }
                 return;
             }

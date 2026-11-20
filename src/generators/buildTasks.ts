@@ -56,7 +56,9 @@ export type EditorBuildAction = 'build-for-testing' | 'build';
  * provisioning flag nor the Dev Bundle ID override of the user's commands. `VSXCODE_EDITOR_BUILD` reaches the
  * project's script phases, which may skip themselves by it; continuing after errors keeps a target that fails from
  * holding back the modules of the others. `skipPackageUpdates` takes the packages from the cache, for a second try
- * where they could not be fetched.
+ * where they could not be fetched. Coverage and the sanitizers are off whatever the scheme says, so that two schemes
+ * built into the one folder compile a target both build alike (a scheme that gathers coverage or runs a sanitizer
+ * compiles it otherwise); the Build action refuses the coverage switch, which is for testing alone.
  */
 export function editorBuildCommandLine(config: BuildTaskConfig, derivedData: string, action: EditorBuildAction, skipPackageUpdates: boolean = false): string {
     return [
@@ -69,8 +71,30 @@ export function editorBuildCommandLine(config: BuildTaskConfig, derivedData: str
         'CODE_SIGNING_ALLOWED=NO',
         'VSXCODE_EDITOR_BUILD=YES',
         '-IDEBuildingContinueBuildingAfterErrors=YES',
+        ...(action === 'build-for-testing' ? ['-enableCodeCoverage NO'] : []),
+        ...UNIFORM_SETTINGS,
         ...(skipPackageUpdates ? ['-skipPackageUpdates'] : []),
         `${action} 2>&1`
+    ].join(' ');
+}
+
+/** The sanitizers a scheme can turn on, off for every editor build (the `-enable…Sanitizer NO` switches leave them on). */
+const UNIFORM_SETTINGS = ['ENABLE_ADDRESS_SANITIZER=NO', 'ENABLE_THREAD_SANITIZER=NO', 'ENABLE_UNDEFINED_BEHAVIOR_SANITIZER=NO'];
+
+/**
+ * xcodebuild's own list of the targets a scheme lists for an action, as JSON on its standard output: in the editor's
+ * folder, where the packages are resolved, and with its standard error sent away, since the runner hands on both
+ * streams together and xcodebuild warns there. Nothing is built.
+ */
+export function editorListingCommandLine(projectFile: string, scheme: string, derivedData: string, action: EditorBuildAction): string {
+    return [
+        'xcodebuild',
+        `-project ${shellQuoted(projectFile)}`,
+        `-scheme ${shellQuoted(scheme)}`,
+        '-configuration Debug',
+        `-derivedDataPath ${shellQuoted(derivedData)}`,
+        '-showBuildSettings -json',
+        `${action} 2>/dev/null`
     ].join(' ');
 }
 

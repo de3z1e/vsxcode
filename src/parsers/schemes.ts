@@ -1,0 +1,160 @@
+/**
+ * The project's schemes as files say them: which targets a scheme file names, directly or through a test plan it
+ * names, and what xcodebuild's own listing of a scheme's targets says. The files are only where to look: what a
+ * scheme builds is xcodebuild's answer, which the language support asks before it uses a scheme.
+ */
+
+import * as fs from 'fs';
+import * as path from 'path';
+
+const ENTITIES: Readonly<Record<string, string>> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+
+/** An XML attribute's value as written: its entities read. */
+function decoded(value: string): string {
+    return value.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[a-z]+);/g, (whole, entity: string) => {
+        if (entity.startsWith('#')) {
+            const code = entity.startsWith('#x') ? parseInt(entity.slice(2), 16) : parseInt(entity.slice(1), 10);
+            // A code point no character has stays as written: a scheme file is read, never refused.
+            return Number.isInteger(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+        }
+        return ENTITIES[entity] ?? whole;
+    });
+}
+
+/** The attributes of each element of a name in an XML text, in order. */
+function elements(text: string, name: string): Array<Record<string, string>> {
+    const found: Array<Record<string, string>> = [];
+    const pattern = new RegExp(`<${name}\\b([^>]*)>`, 'g');
+    for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
+        const attributes: Record<string, string> = {};
+        const attribute = /([A-Za-z_][\w.-]*)\s*=\s*"([^"]*)"/g;
+        for (let pair = attribute.exec(match[1]); pair; pair = attribute.exec(match[1])) {
+            attributes[pair[1]] = decoded(pair[2]);
+        }
+        found.push(attributes);
+    }
+    return found;
+}
+
+/**
+ * What a scheme file names: the targets of the project's own container (`container:<bundle name>`) among its
+ * buildable references, wherever in the file they stand, and the test plans it names, as paths relative to the
+ * project's folder.
+ */
+export function schemeFileNames(text: string, bundleName: string): { targets: string[]; testPlans: string[] } {
+    const container = `container:${bundleName}`;
+    const targets = new Set<string>();
+    for (const reference of elements(text, 'BuildableReference')) {
+        if (reference.ReferencedContainer === container && reference.BlueprintName) {
+            targets.add(reference.BlueprintName);
+        }
+    }
+    const testPlans = new Set<string>();
+    for (const plan of elements(text, 'TestPlanReference')) {
+        if (plan.reference?.startsWith('container:')) {
+            testPlans.add(plan.reference.slice('container:'.length));
+        }
+    }
+    return { targets: [...targets], testPlans: [...testPlans] };
+}
+
+/** The targets of the project's own container that a test plan names; none for a text that is no test plan. */
+export function testPlanTargets(text: string, bundleName: string): string[] {
+    let plan: unknown;
+    try {
+        plan = JSON.parse(text);
+    } catch {
+        return [];
+    }
+    const entries = (plan as { testTargets?: unknown }).testTargets;
+    if (!Array.isArray(entries)) {
+        return [];
+    }
+    const container = `container:${bundleName}`;
+    const targets = new Set<string>();
+    for (const entry of entries) {
+        const target = (entry as { target?: { name?: unknown; containerPath?: unknown } } | null)?.target;
+        if (target && typeof target.name === 'string' && target.containerPath === container) {
+            targets.add(target.name);
+        }
+    }
+    return [...targets];
+}
+
+/**
+ * The project's scheme files that xcodebuild reads, the shared ones and the given user's own, each by its scheme's
+ * name with the targets it names directly or through a test plan. A file that cannot be read names nothing; a
+ * shared scheme and a user's of the same name are one, as for xcodebuild.
+ */
+export function readSchemeFiles(bundle: string, user: string): Map<string, Set<string>> {
+    const bundleName = path.basename(bundle);
+    const projectFolder = path.dirname(bundle);
+    const folders = [path.join(bundle, 'xcshareddata', 'xcschemes'), path.join(bundle, 'xcuserdata', `${user}.xcuserdatad`, 'xcschemes')];
+    const schemes = new Map<string, Set<string>>();
+    for (const folder of folders) {
+        let names: string[];
+        try {
+            names = fs.readdirSync(folder);
+        } catch {
+            continue;
+        }
+        for (const name of names.filter((entry) => entry.endsWith('.xcscheme')).sort()) {
+            let text: string;
+            try {
+                text = fs.readFileSync(path.join(folder, name), 'utf8');
+            } catch {
+                continue;
+            }
+            const named = schemeFileNames(text, bundleName);
+            const targets = schemes.get(name.slice(0, -'.xcscheme'.length)) ?? new Set<string>();
+            for (const target of named.targets) {
+                targets.add(target);
+            }
+            for (const plan of named.testPlans) {
+                try {
+                    for (const target of testPlanTargets(fs.readFileSync(path.join(projectFolder, plan), 'utf8'), bundleName)) {
+                        targets.add(target);
+                    }
+                } catch {
+                    // A plan that is not there names nothing.
+                }
+            }
+            schemes.set(name.slice(0, -'.xcscheme'.length), targets);
+        }
+    }
+    return schemes;
+}
+
+/**
+ * xcodebuild's list of a scheme's targets (`-showBuildSettings -json`) read: the targets in order, each once;
+ * undefined for an output that is no such list.
+ */
+export function listedTargets(output: string): string[] | undefined {
+    let entries: unknown;
+    try {
+        entries = JSON.parse(output);
+    } catch {
+        return undefined;
+    }
+    if (!Array.isArray(entries)) {
+        return undefined;
+    }
+    const targets: string[] = [];
+    for (const entry of entries) {
+        const target = (entry as { target?: unknown } | null)?.target;
+        if (typeof target !== 'string') {
+            return undefined;
+        }
+        if (!targets.includes(target)) {
+            targets.push(target);
+        }
+    }
+    return targets;
+}
+
+/** Whether a path is one whose change makes what the schemes list be asked anew. */
+export function changesSchemes(file: string): boolean {
+    const name = path.basename(file);
+    return name.endsWith('.xcscheme') || name.endsWith('.xctestplan') || name === 'WorkspaceSettings.xcsettings'
+        || name === 'project.pbxproj' || name === 'project.xcproj';
+}

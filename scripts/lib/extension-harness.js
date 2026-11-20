@@ -407,6 +407,8 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
         },
         ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 }
     };
+    /** Brings a file of the workspace to the front; set where the window's API is made. */
+    let bringToFront = () => undefined;
     const debugListeners = [];
     /** Starts or ends the debug session the in-memory mode sees, and tells its listeners. */
     const setDebugSession = (active) => {
@@ -422,6 +424,18 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
             onDidChangeActiveDebugSession: (listener) => { debugListeners.push(listener); return disposable; }
         };
         api.window.withProgress = (options, task) => task({ report() {} }, { isCancellationRequested: false, onCancellationRequested: () => disposable });
+        // The editor in front, and its event: a `front` step brings another file to the front.
+        const editorListeners = [];
+        api.window.onDidChangeActiveTextEditor = (listener) => {
+            editorListeners.push(listener);
+            return { dispose() { const at = editorListeners.indexOf(listener); if (at >= 0) { editorListeners.splice(at, 1); } } };
+        };
+        bringToFront = (relative) => {
+            const file = path.join(root, relative);
+            api.window.activeTextEditor = { document: { uri: api.Uri.file(file), fileName: file, languageId: 'swift' } };
+            api.languages = { match: (selector, document) => (document && document.languageId === 'swift' ? 10 : 0) };
+            for (const listener of [...editorListeners]) { listener(api.window.activeTextEditor); }
+        };
         if (languageClient.activeDocument) {
             // A Swift file of the workspace in front, which the client names to the server.
             const file = path.join(root, languageClient.activeDocument);
@@ -593,8 +607,12 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                 } else if (step.kind === 'debug') {
                     setDebugSession(step.active);
                 } else if (step.kind === 'prepare') {
-                    // SourceKit-LSP asks to prepare, as it does before it type-checks a file.
-                    record('prepare', { sent: Boolean(languageStandIn && languageStandIn.prepareNow()) });
+                    // SourceKit-LSP asks to prepare, as it does before it type-checks a file: every target, or those named.
+                    record('prepare', { sent: Boolean(languageStandIn && languageStandIn.prepareNow(step.targets)) });
+                } else if (step.kind === 'front') {
+                    // Another file comes to the front, as when the user opens it.
+                    bringToFront(step.file);
+                    record('front', { file: step.file });
                 } else if (step.kind === 'file') {
                     if (step.write) {
                         fs.mkdirSync(path.dirname(joined(step.write)), { recursive: true });

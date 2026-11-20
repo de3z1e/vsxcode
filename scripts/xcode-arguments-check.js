@@ -231,6 +231,16 @@ function checkSharedSources() {
     const after = rule(before, ['Beta'], 'Alpha');
     report(same(before, shared()) && after.every((entry, index) => same(entry.compilerArguments, before[index].compilerArguments)) && after[1] === before[1],
         "nothing is changed in place, every target keeps its arguments, and a target that loses nothing is the same object");
+    // The selected scheme's targets first: a file shared with a target outside stays with the scheme's target.
+    const outside = (compiled, selected, inScheme) => oneHolderPerSource(shared(), { compiled: new Set(compiled), selected, inScheme: inScheme && new Set(inScheme) });
+    report(listed(outside(['Alpha'], 'Gamma', ['Beta', 'Gamma'])) === 'Alpha: /w/a.swift /w/z.swift | Beta: /w/shared.swift /w/b.swift',
+        "a holder the selected scheme builds keeps the file before one a build has compiled, and before the first by name", listed(outside(['Alpha'], 'Gamma', ['Beta', 'Gamma'])));
+    report(listed(outside(['Alpha'], 'Alpha', ['Beta'])) === 'Alpha: /w/a.swift /w/z.swift | Beta: /w/shared.swift /w/b.swift',
+        'also before the selected target, where that is outside the scheme', listed(outside(['Alpha'], 'Alpha', ['Beta'])));
+    report(listed(outside(['Beta'], 'Alpha', ['Alpha', 'Beta'])) === 'Alpha: /w/a.swift /w/z.swift | Beta: /w/shared.swift /w/b.swift',
+        'among holders the scheme builds, the rule goes on as before: the compiled one first', listed(outside(['Beta'], 'Alpha', ['Alpha', 'Beta'])));
+    report(listed(outside(['Beta'], 'Alpha', ['Gamma'])) === listed(rule(shared(), ['Beta'], 'Alpha')) && listed(outside(['Beta'], 'Alpha', undefined)) === listed(rule(shared(), ['Beta'], 'Alpha')),
+        "where the scheme builds no holder, or its targets are not known, as before");
 }
 
 async function checkRecord(firstText, secondText) {
