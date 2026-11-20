@@ -260,8 +260,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   `scripts/fixtures/build-graph/swift-settings.json`; so must those of a derived project, the SwiftUI fixture's with
   definitions that have values (plain, with an equals sign, with a quote, with a backslash, with a nested reference),
   which no fixture holds. `npm run test:build-graph -- --update`
-  rewrites that file and stops — review that diff. Requires a full Xcode 27.2 or later and a simulator on iOS 27 or
-  later; **re-run after every Xcode upgrade**. The checks share `scripts/lib/xcodebuild.js`: how a Swift driver
+  rewrites that file and stops — review that diff. Setting `VSXCODE_BUILD_GRAPH_CORPUS=<file>`, whose lines each name
+  a project bundle's absolute path, a tab and a scheme, also compares the graph with Xcode on those local projects:
+  each is copied without `.git` into the temp folder and built there for testing (with `build` where xcodebuild
+  refuses the scheme for testing), every project target Xcode compiled must be the graph's on module name, sources,
+  semantic flags, SDK, triple and main file, and SwiftPM must load the package package mode generates for the copy;
+  only counts and line numbers are printed, since such projects are private. Requires a full Xcode 27.2 or later and
+  a simulator on iOS 27 or later; **re-run after every Xcode upgrade**. The checks share `scripts/lib/xcodebuild.js`: how a Swift driver
   line is split and which flags count as semantic, the simulator pick, and the reader of Xcode's file-type specs.
 - `npm run test:build-server` — Check that the build server (`src/buildServer/server.ts`) serves the real
   SourceKit-LSP from memory. The one-target fixture in `scripts/fixtures/build-server/` is laid out in a temp

@@ -28,9 +28,22 @@
  *  - Package.swift's settings. `generateTargetSettings`' Swift and C entries and log lines for every fixture target,
  *    and for a derived project that holds definitions with values, must equal
  *    scripts/fixtures/build-graph/swift-settings.json.
+ *  - Local projects, when asked for. With VSXCODE_BUILD_GRAPH_CORPUS naming a file whose lines each hold a project
+ *    bundle's absolute path, a tab and a scheme (blank and `#` lines skipped), each project is copied without `.git`
+ *    into the check's temp folder, so that what the build and the generation write stays out of the project (a link
+ *    to a place outside the bundle's folder still leads there), and built there for testing (with `build` where
+ *    xcodebuild refuses the scheme for testing, as the editor's builds do), unsigned, for the simulator. Every project
+ *    target Xcode compiled must be the graph's on module name, sources, semantic flags, SDK, triple and main file: the
+ *    file a module runs from, in place of `-parse-as-library` itself, since Xcode counts the files it generates (asset
+ *    symbols beside a lone source make two files and no main file, which the graph gives the one file it serves by
+ *    passing `-parse-as-library`). SwiftPM must load the Package.swift package mode generates for the copy. The copy,
+ *    its DerivedData and its Core Data classes go when the line is done; a failed build's output stays in the temp
+ *    folder. Such projects are private: only counts and line numbers are printed. A project whose packages or sources
+ *    lie above the bundle's folder, or whose script phase runs git, fails to build in the copy.
  *
  * Usage: npm run test:build-graph          needs a full Xcode 27.2 or later and a simulator on iOS 27 or later
  *        npm run test:build-graph -- --update    rewrites swift-settings.json and stops; review that diff
+ *        VSXCODE_BUILD_GRAPH_CORPUS=<file> npm run test:build-graph    also checks the local projects the file lists
  */
 'use strict';
 
@@ -735,6 +748,168 @@ function checkModuleNames(environment) {
         wrong.slice(0, 4).join(' ;; ') || (asked <= texts.length * 0.95 ? 'too few values survived the command line' : undefined));
 }
 
+// ── Local projects (VSXCODE_BUILD_GRAPH_CORPUS) ──────────────────────────────────────
+// Such projects are private: what is printed is counts and line numbers, never a name, a path or a message.
+
+/** The lines of the list: a project bundle's absolute path, a tab and a scheme; blank lines and `#` lines skipped. */
+function corpusLines(listFile) {
+    return fs.readFileSync(listFile, 'utf8').split(/\r?\n/).map((raw, index) => ({ raw, line: index + 1 }))
+        .filter(({ raw }) => raw.trim() !== '' && !raw.trimStart().startsWith('#'))
+        .map(({ raw, line }) => {
+            const tab = raw.indexOf('\t');
+            const bundle = tab < 0 ? '' : raw.slice(0, tab).trim();
+            const scheme = tab < 0 ? '' : raw.slice(tab + 1).trim();
+            if (!bundle || !scheme || !path.isAbsolute(bundle) || !bundle.endsWith('.xcodeproj')) {
+                return { line, problem: "is not a project bundle's absolute path, a tab and a scheme" };
+            }
+            let isBundle = false;
+            try { isBundle = fs.statSync(bundle).isDirectory(); } catch { /* not there */ }
+            return isBundle ? { line, bundle, scheme } : { line, problem: 'names a project bundle that does not exist' };
+        });
+}
+
+/** The file a module runs from: its one file unless parsed as a library, else `main.swift` among several, else none. */
+function mainFileOf(files, parsedAsLibrary) {
+    if (parsedAsLibrary) { return ''; }
+    if (files.length === 1) { return files[0]; }
+    return files.find((file) => path.basename(file) === 'main.swift') || '';
+}
+
+/** Xcode's Swift driver block for each target of the named project: its words and the files of its list, as real paths. */
+function compiledTargets(log, projectName) {
+    const lines = log.split('\n');
+    const found = new Map();
+    for (let index = 0; index < lines.length; index += 1) {
+        const header = /^SwiftDriver (.+) normal (\S+) com\.apple\.xcode\.tools\.swift\.compiler \(in target '(.+)' from project '(.+)'\)$/.exec(lines[index]);
+        if (!header || header[4] !== projectName) { continue; }
+        const command = lines.slice(index + 1, index + 5).find((line) => /^\s+builtin-SwiftDriver -- /.test(line));
+        if (!command) { continue; }
+        const words = shellWords(command.trim().replace(/^builtin-SwiftDriver -- /, '')).slice(1);
+        const fileList = (words.find((word) => word.startsWith('@') && word.endsWith('.SwiftFileList')) || '').slice(1);
+        let files = [];
+        try { files = fs.readFileSync(fileList, 'utf8').split('\n').filter(Boolean).map((entry) => real(shellWords(entry).join(' '))); } catch { /* the list is gone */ }
+        found.set(header[3], [...(found.get(header[3]) || []), { words, fileList, files }]);
+    }
+    return found;
+}
+
+/** Compares the graph with Xcode on a copy of each listed project; the copy, its DerivedData and its Core Data classes go whatever happens. */
+function checkCorpus(environment, listFile) {
+    console.log('local projects (VSXCODE_BUILD_GRAPH_CORPUS)');
+    let entries;
+    try {
+        entries = corpusLines(listFile);
+    } catch {
+        report(false, 'the list of local projects can be read');
+        return;
+    }
+    report(entries.length > 0, 'the list names local projects', `${entries.length} line(s)`);
+    const { buildGraph } = compiled('buildServer/buildGraph.js');
+    const { REFUSED_SCHEME } = compiled('buildServer/prepare.js');
+    const { derivedSourcesPathForWorkspace } = compiled('utils/coreDataCodegen.js');
+    const { runSteps } = require('./lib/extension-harness.js');
+    const { writeXcrunShim, shimEnvironment } = require('./lib/xcrun-shim.js');
+    for (const entry of entries) {
+        const label = `local project on line ${entry.line}`;
+        if (entry.problem) {
+            report(false, `${label} ${entry.problem}`);
+            continue;
+        }
+        const copyRoot = path.join(environment.root, `corpus-${entry.line}`);
+        const work = path.join(copyRoot, 'work');
+        const derivedData = path.join(copyRoot, 'DerivedData');
+        let step = 'the copy';
+        try {
+            fs.cpSync(path.dirname(entry.bundle), work, { recursive: true, verbatimSymlinks: true, filter: (source) => path.basename(source) !== '.git' });
+            const bundle = path.join(work, path.basename(entry.bundle));
+
+            step = 'the build';
+            const build = (action) => {
+                const result = spawnSync('xcodebuild', ['-project', bundle, '-scheme', entry.scheme, '-configuration', 'Debug',
+                    '-destination', `id=${environment.simulator.udid}`, '-derivedDataPath', derivedData, 'CODE_SIGNING_ALLOWED=NO', action],
+                { cwd: work, encoding: 'utf8', maxBuffer: 1024 * 1024 * 1024, timeout: 30 * 60 * 1000 });
+                return { action, status: result.status, log: `${result.stdout || ''}\n${result.stderr || ''}` };
+            };
+            let built = build('build-for-testing');
+            const refused = built.status === 70 && built.log.split('\n').some((line) => REFUSED_SCHEME.test(line));
+            if (refused) { built = build('build'); }
+            if (built.status !== 0) {
+                const kept = path.join(environment.root, `corpus-${entry.line}.log`);
+                fs.writeFileSync(kept, built.log);
+                report(false, `${label}: Xcode builds it`, `exit ${built.status}, ${built.log.split('\n').filter((line) => /error:/.test(line)).length} error line(s); its output is in ${kept}`);
+                continue;
+            }
+            report(true, `${label}: Xcode builds it`, refused ? 'with build: the scheme is refused for testing' : 'for testing');
+
+            step = 'the build graph';
+            const definition = ['project.pbxproj', 'project.xcproj'].map((name) => path.join(bundle, name)).find((file) => fs.existsSync(file));
+            const graph = buildGraph({
+                contents: fs.readFileSync(definition, 'utf8'), projectDir: work, configurationName: 'Debug', destination: 'simulator',
+                developerDir: environment.developerDir, productsRoot: path.join(derivedData, 'Build', 'Products'),
+                moduleCachePath: path.join(derivedData, 'ModuleCache.noindex'), toolchainSwiftVersion: environment.swiftVersion,
+                hostArchitecture: environment.architecture
+            });
+            if (typeof graph === 'string') {
+                report(false, `${label}: the build graph reads the project`);
+                continue;
+            }
+            const xcode = compiledTargets(built.log, path.basename(entry.bundle, '.xcodeproj'));
+            let exact = 0;
+            let missing = 0;
+            for (const [name, blocks] of xcode) {
+                const index = graph.findIndex((target) => target.name === name);
+                if (index < 0) { missing += 1; continue; }
+                const target = graph[index];
+                const triple = valueOf(target.compilerArguments, '-target') || '';
+                const from = blocks.find(({ words }) => (valueOf(words, '-target') || '').split('-')[0] === triple.split('-')[0]) || blocks[0];
+                const withoutParse = (words) => new Set([...semanticFlags(words)].filter((flag) => flag !== '-parse-as-library'));
+                const count = (one, other) => [...one].filter((item) => !other.has(item)).length;
+                const xcodeSources = listedSources(from.fileList, derivedData);
+                const graphSources = new Set(target.sources.map(real));
+                const xcodeFlags = withoutParse(from.words);
+                const graphFlags = withoutParse(target.compilerArguments);
+                const differences = [
+                    valueOf(from.words, '-module-name') !== target.moduleName ? 'module name' : '',
+                    count(xcodeSources, graphSources) + count(graphSources, xcodeSources) > 0
+                        ? `sources: ${count(xcodeSources, graphSources)} only Xcode's, ${count(graphSources, xcodeSources)} only the graph's` : '',
+                    count(xcodeFlags, graphFlags) + count(graphFlags, xcodeFlags) > 0
+                        ? `flags: ${count(xcodeFlags, graphFlags)} only Xcode's, ${count(graphFlags, xcodeFlags)} only the graph's` : '',
+                    real(valueOf(from.words, '-sdk') || '') !== real(valueOf(target.compilerArguments, '-sdk') || '') ? 'SDK' : '',
+                    valueOf(from.words, '-target') !== triple ? 'triple' : '',
+                    mainFileOf(from.files, from.words.includes('-parse-as-library')) !== mainFileOf([...graphSources], target.compilerArguments.includes('-parse-as-library'))
+                        ? 'main file' : ''
+                ].filter(Boolean);
+                if (differences.length === 0) {
+                    exact += 1;
+                } else {
+                    report(false, `${label}, target ${index + 1} of the graph: as Xcode compiled it`, differences.join('; '));
+                }
+            }
+            report(xcode.size > 0 && exact === xcode.size, `${label}: every project target Xcode compiled is the graph's`,
+                `${exact} of ${xcode.size}${missing > 0 ? `, ${missing} the graph does not have` : ''}`);
+
+            step = 'the generated package';
+            const shim = writeXcrunShim(path.join(copyRoot, 'shim'));
+            // A large project's activation takes longer than the harness's own limit allows.
+            runSteps({ root: work, statePath: path.join(copyRoot, 'state.json') }, [{ kind: 'activate' }], { environment: shimEnvironment(shim, 'missing'), timeoutMs: 10 * 60 * 1000 });
+            const described = fs.existsSync(path.join(work, 'Package.swift'))
+                ? spawnSync('xcrun', ['swift', 'package', '--package-path', work, '--scratch-path', path.join(copyRoot, 'swiftpm'), 'describe', '--type', 'json'],
+                    { cwd: copyRoot, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 15 * 60 * 1000 })
+                : undefined;
+            let targets;
+            try { targets = described && described.status === 0 ? JSON.parse(described.stdout.slice(described.stdout.indexOf('{'))).targets.length : undefined; } catch { targets = undefined; }
+            report(targets !== undefined, `${label}: SwiftPM loads the Package.swift package mode generates`,
+                targets !== undefined ? `${targets} target(s)` : described ? `exit ${described.status}, ${(described.stderr || '').split('\n').filter((line) => /error/.test(line)).length} error line(s)` : 'none was generated');
+        } catch {
+            // The message names paths of the project: only the step is said.
+            report(false, `${label}: ${step} ends without an error`);
+        } finally {
+            fs.rmSync(copyRoot, { recursive: true, force: true });
+            fs.rmSync(derivedSourcesPathForWorkspace(work), { recursive: true, force: true });
+        }
+    }
+}
+
 // ── Run ──────────────────────────────────────────────────────────────────────────────
 
 /** The selected Xcode must read JSON project files and build for iOS 27: both fixtures need it. */
@@ -806,6 +981,9 @@ async function main() {
         checkUsedTargets(environment);
         checkFolderTypes(environment);
         checkModuleNames(environment);
+        if (process.env.VSXCODE_BUILD_GRAPH_CORPUS) {
+            checkCorpus(environment, process.env.VSXCODE_BUILD_GRAPH_CORPUS);
+        }
     } catch (error) {
         // Something threw before the checks finished: say where the logs are instead of leaving the folder unnamed.
         console.log(`        work folder kept in ${environment.root}`);
