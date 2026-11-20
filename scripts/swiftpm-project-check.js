@@ -341,6 +341,8 @@ const SCENARIOS = [
                 expect.that(again.status === 0 && holders.join(',') === 'Kit', `a Swift file created afterwards in Kit went to ${holders.join(', ') || 'no target'} (exit ${again.status}: ${again.error})`);
             } finally {
                 fs.rmSync(root, { recursive: true, force: true });
+                // The classes the generation's momc made for the fixture's models live under the home folder.
+                fs.rmSync(derivedSourcesPathForWorkspace(work), { recursive: true, force: true });
             }
             return { problems: expect.problems, logs: open ? [open] : [] };
         }
