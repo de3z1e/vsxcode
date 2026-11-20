@@ -82,6 +82,12 @@ export interface LanguageSupportOptions {
      * without updating the packages first. Nothing when there is no selection.
      */
     editorBuild: () => { commandLineFor(action: EditorBuildAction, skipPackageUpdates: boolean): string } | undefined;
+    /**
+     * Settles once the stored selection has been checked against what exists (a simulator that is gone is replaced
+     * when the window opens): no build of the editor's starts before it, or before the coordinator's limit for it.
+     * Absent where nothing was checked.
+     */
+    selectionChecked?: () => Promise<void>;
     log: (message: string) => void;
 }
 
@@ -560,6 +566,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         // The editor's builds have a folder of their own, so a debug session or a running app holds nothing back.
         busy: () => options.userActivity.active,
         firstLaunchComplete: isXcodeFirstLaunchComplete,
+        selectionChecked: options.selectionChecked,
         // Under the Xcode this window's language server came from, whatever is selected by now.
         environment: () => ({ ...process.env, DEVELOPER_DIR: options.developerDir }),
         lookAgain: () => lookAgain(),
@@ -730,7 +737,6 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         let refreshing: Promise<void> | undefined;
         // The reason of the request that waits for the refresh under way; later ones replace it.
         let queued: string | undefined;
-        let builtBy = backgroundBuild()?.commandLine;
         let builtFrom = translation;
         const refreshOnce = async (reason: string): Promise<void> => {
             try {
@@ -740,13 +746,11 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                 }
                 model = next.model;
                 const differed = server.update(model);
-                // A build of another translation, or by another command (a changed selection), has other output. A model
-                // that differs only through the arguments a build recorded is that build's own doing, and no change.
-                const command = backgroundBuild()?.commandLine;
-                if (translation !== builtFrom || command !== builtBy) {
+                // A build of another translation has other output. A model that differs only through the arguments a
+                // build recorded is that build's own doing, and no change; a changed selection the coordinator sees itself.
+                if (translation !== builtFrom) {
                     preparing.changed();
                 }
-                builtBy = command;
                 builtFrom = translation;
                 log(`[language] ${reason}: build graph refreshed, ${model.targets.length} target(s)${fromXcode > 0 ? `, ${fromXcode} with Xcode's arguments` : ''}, ${differed ? 'changed' : 'unchanged'}`);
             } catch (error) {

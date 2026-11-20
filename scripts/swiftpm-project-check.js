@@ -45,6 +45,10 @@
  * VSXcode did not write is left alone; a mark whose entry is gone or changed is only cleared; a removal VS Code
  * refuses keeps the mark.
  *
+ * A stored simulator that the selected Xcode no longer lists as available (an Xcode upgrade takes old systems'
+ * simulators along) is replaced when the workspace opens, in both modes: by one of the same name, else an iPhone;
+ * the project, target and scheme stay, the log says so once, and a stored My Mac or physical device is left alone.
+ *
  * Usage: npm run test:swiftpm-project [-- <part of a scenario's name> …]
  */
 'use strict';
@@ -128,6 +132,20 @@ function availableSimulatorName() {
         if (/iOS/.test(runtime) && devices.length > 0) { return devices[0].name; }
     }
     return undefined;
+}
+
+/** The available iOS simulators as simctl lists them, by identifier: the names are never printed. */
+function availableSimulators() {
+    const result = spawnSync('/usr/bin/xcrun', ['simctl', 'list', 'devices', 'available', '-j'], { encoding: 'utf8' });
+    const found = new Map();
+    if (result.status !== 0) { return found; }
+    for (const [runtime, devices] of Object.entries(JSON.parse(result.stdout).devices)) {
+        if (!/iOS/.test(runtime)) { continue; }
+        for (const device of devices) {
+            if (device.isAvailable) { found.set(device.udid, device.name); }
+        }
+    }
+    return found;
 }
 
 /** Every workspace a scenario made, until it is cleaned up: the folder, its state file, and what an in-memory activation keeps outside it. */
@@ -522,6 +540,76 @@ const SCENARIOS = [
             expect.that(logLines(edited, 'SyncApp builds Renamed, not SyncApp: the stored selection follows').length === 1 && state().buildTaskConfig.productName === 'Renamed',
                 `after PRODUCT_NAME changed in the project file the stored product is ${JSON.stringify(state().buildTaskConfig.productName)}`);
             return { workspace, problems: expect.problems, logs: [open, reopen, edited] };
+        }
+    },
+    {
+        name: 'a stored simulator that is no longer there is replaced when the workspace opens',
+        run() {
+            const expect = expectations('stored simulator');
+            const REPLACED = 'is not among the available ones';
+            // An identifier no simulator has, in the form simctl gives them.
+            const GONE = '00000000-0000-4000-8000-00000000DEAD';
+            const listed = availableSimulators();
+            const logs = [];
+            // In in-memory mode (the rule's own answer for this folder) and in package mode (no sourcekit-lsp to find).
+            for (const [mode, runIn] of [['in-memory', runSteps], ['package', runPackage]]) {
+                const workspace = makeWorkspace('ordinary');
+                const state = () => JSON.parse(fs.readFileSync(workspace.statePath, 'utf8'));
+                const selection = () => state().buildTaskConfig || {};
+                const store = (patch) => fs.writeFileSync(workspace.statePath, JSON.stringify({ ...state(), buildTaskConfig: { ...selection(), ...patch } }));
+                const open = (label) => {
+                    const [result] = runIn(workspace, [{ kind: 'activate' }]);
+                    checkNoCrash(result, expect);
+                    logs.push(result);
+                    expect.that(swiftSettings(result).length === 0, `${mode}, ${label}: a Swift setting was written: ${swiftSettings(result).join(', ')}`);
+                    return result;
+                };
+                const stored = (result) => of(result, 'state').some((event) => event.key === 'buildTaskConfig');
+
+                const first = open('a new workspace');
+                const chosen = selection();
+                expect.that(chosen.destinationType === 'simulator' && listed.has(chosen.simulatorUdid) && listed.get(chosen.simulatorUdid) === chosen.simulatorDevice,
+                    `${mode}: the first window did not select an available simulator, which this scenario needs (${listed.size} listed)`);
+                expect.that(logLines(first, REPLACED).length === 0, `${mode}: a selection just made was replaced`);
+
+                // The simulator is gone, as after an Xcode upgrade that took its system along: its name is still one a simulator has.
+                store({ simulatorUdid: GONE });
+                const reopen = open('the stored simulator gone');
+                const replaced = selection();
+                expect.that(replaced.simulatorUdid !== GONE && listed.has(replaced.simulatorUdid), `${mode}: the identifier stored after the window is not one simctl lists as available`);
+                expect.that(replaced.simulatorDevice === chosen.simulatorDevice && listed.get(replaced.simulatorUdid) === chosen.simulatorDevice, `${mode}: the simulator selected in its place is not one of the same name`);
+                expect.that(['projectFile', 'targetName', 'schemeName', 'productName', 'destinationType'].every((field) => replaced[field] === chosen[field]),
+                    `${mode}: the project, target, scheme, product or kind of destination changed with the simulator`);
+                expect.that(logLines(reopen, REPLACED).length === 1 && stored(reopen), `${mode}: ${logLines(reopen, REPLACED).length} log line(s) about the replaced simulator, not one`);
+
+                // A window after that finds nothing to do.
+                const before = JSON.stringify(selection());
+                const again = open('a further window');
+                expect.that(logLines(again, REPLACED).length === 0 && !stored(again) && JSON.stringify(selection()) === before, `${mode}: a further window changed or logged something`);
+
+                if (mode === 'package') { continue; }
+
+                // No simulator has its name either: an iPhone, as a workspace without a selection gets.
+                store({ simulatorUdid: GONE, simulatorDevice: 'A simulator nobody has' });
+                const renamed = open('the stored simulator and its name gone');
+                const other = selection();
+                const anyPhone = [...listed.values()].some((name) => name.startsWith('iPhone'));
+                expect.that(listed.has(other.simulatorUdid) && listed.get(other.simulatorUdid) === other.simulatorDevice && (!anyPhone || other.simulatorDevice.startsWith('iPhone'))
+                    && logLines(renamed, REPLACED).length === 1,
+                    `${mode}: with its name gone too, the stored simulator was not replaced by an available one${anyPhone ? ' whose name begins with iPhone' : ''}`);
+
+                // My Mac and a physical device are no simulators: left as they are.
+                for (const [label, patch] of [
+                    ['My Mac', { destinationType: 'mac', isPhysicalDevice: false, simulatorDevice: 'My Mac', simulatorUdid: '' }],
+                    ['a physical device', { destinationType: 'device', isPhysicalDevice: true, simulatorDevice: 'My iPhone', simulatorUdid: '00000000-0000000000000002', deviceIdentifier: 'A0000000-0000-0000-0000-000000000002' }]
+                ]) {
+                    store(patch);
+                    const kept = JSON.stringify(selection());
+                    const result = open(label);
+                    expect.that(logLines(result, REPLACED).length === 0 && !stored(result) && JSON.stringify(selection()) === kept, `${mode}: a stored selection of ${label} was changed or logged about`);
+                }
+            }
+            return { workspace: undefined, problems: expect.problems, logs };
         }
     },
     {

@@ -28,7 +28,7 @@ import { parseResourcesForTarget, scanForUnhandledFiles } from './parsers/resour
 import { generateTargetSettings, effectiveSwiftMajor } from './generators/swiftSettings';
 import { generateLinkerSettings } from './generators/linkerSettings';
 import { buildPackageSwift, formatPackageDependencyEntry } from './generators/packageSwift';
-import { listAvailableSimulators, listPhysicalDevices, devicectlInstall, checkDeviceReady, getMyMacDestination, listSimulatorAppProcesses, waitForNewSimulatorAppProcess } from './utils/simulator';
+import { listAvailableSimulators, replacementSimulator, listPhysicalDevices, devicectlInstall, checkDeviceReady, getMyMacDestination, listSimulatorAppProcesses, waitForNewSimulatorAppProcess } from './utils/simulator';
 import { findDeviceSymbols, deviceSupportFolderName, prepareDeviceSupport, PrepareAbortedError } from './utils/deviceSupport';
 import type { SimulatorAppQuery, SimulatorAppProcess, PhysicalDevice } from './utils/simulator';
 import { getDestinationType, builtAppPath, derivedDataBasePath, editorDerivedDataPath, indexPathForWorkspace } from './utils/destination';
@@ -1632,6 +1632,8 @@ export function activate(context: vscode.ExtensionContext): void {
     let diskWatcher: vscode.Disposable | undefined;
     /** Activation has finished its setup and found nothing selected: from here a refresh request may begin the start. */
     let laterStartArmed = false;
+    /** The check of the selection the window opened with against the simulators there are; none where nothing was stored. */
+    let destinationChecked: Promise<void> | undefined;
 
     // Once the workspace is managed, auto-configure, then generate Package.swift for the resolved
     // destination — sequenced so SourceKit-LSP matches the auto-picked device
@@ -1674,6 +1676,10 @@ export function activate(context: vscode.ExtensionContext): void {
             context.subscriptions.push(diskWatcher);
         }
         const selected = (): boolean => context.workspaceState.get<BuildTaskConfig>('buildTaskConfig') !== undefined;
+        // Begun before the start, whose builds wait for it; nothing here does. Without a selection the setup picks from what exists.
+        if (selected()) {
+            destinationChecked ??= reconcileDestination();
+        }
         // A stored selection lets the start run beside the setup; without one it waits for the setup's pick.
         const early = languageToolchain && selected() ? beginLanguageSupport(languageToolchain) : undefined;
         await manageWorkspace();
@@ -1814,6 +1820,7 @@ export function activate(context: vscode.ExtensionContext): void {
         if (!developerDir) {
             throw new Error('no Xcode is selected');
         }
+        const checked = destinationChecked;
         return languageClientModule().startLanguageSupport({
             workspaceFolder,
             // Read at the start and at every refresh: the picks only store.
@@ -1837,6 +1844,7 @@ export function activate(context: vscode.ExtensionContext): void {
                     commandLineFor: (action, skipPackageUpdates) => editorBuildCommandLine(config, editorDerivedDataPath(workspaceFolder.uri.fsPath), action, skipPackageUpdates)
                 };
             },
+            selectionChecked: checked && (() => checked),
             log
         });
     }
@@ -1905,6 +1913,25 @@ export function activate(context: vscode.ExtensionContext): void {
             }
         } catch (error) {
             log(`[build-tasks] the product name could not be read: ${(error as { message?: string }).message || String(error)}`);
+        }
+    }
+
+    /** Replaces a stored simulator the selected Xcode no longer lists as available (an Xcode upgrade removes old ones). Never rejects. */
+    async function reconcileDestination(): Promise<void> {
+        const stored = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
+        if (!stored || getDestinationType(stored) !== 'simulator') { return; }
+        try {
+            const available = await listAvailableSimulators();
+            // Read again after the listing: a device picked meanwhile stays.
+            const current = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
+            if (!current || getDestinationType(current) !== 'simulator'
+                || current.simulatorUdid !== stored.simulatorUdid || current.simulatorDevice !== stored.simulatorDevice) { return; }
+            const replacement = replacementSimulator({ name: current.simulatorDevice, udid: current.simulatorUdid }, available);
+            if (!replacement) { return; }
+            log(`[build-tasks] the simulator ${current.simulatorDevice} (${current.simulatorUdid || 'no identifier stored'}) is not among the available ones: ${replacement.name} (${replacement.udid}) is selected in its place`);
+            await updateConfig({ simulatorDevice: replacement.name, simulatorUdid: replacement.udid });
+        } catch (error) {
+            log(`[build-tasks] the stored simulator could not be checked: ${(error as { message?: string }).message || String(error)}`);
         }
     }
 

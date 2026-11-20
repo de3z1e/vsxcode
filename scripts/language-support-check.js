@@ -47,6 +47,8 @@
  * of the fixture's scheme that xcodebuild refuses for testing is built by the Build button's action. And on the Xcode
  * 27 app fixture: My Mac picked with nothing built gets the same unsigned build for the Mac, whose app the system's
  * registry no longer knows afterwards, and a stored device selection gets it for any iOS device, with no phone named.
+ * And a stored simulator that is gone, on that fixture: the window selects an available one in its place before
+ * anything is built for the editor, so no build names the one that is gone, with nothing built and with a stamp.
  *
  * momc, xcodebuild -list and those builds run for real, so a full Xcode with Swift 6.4 or later is required. What the
  * temp workspaces get under ~/Library/Developer/VSCode (the index folder with the editor's build folder in it, the
@@ -1274,12 +1276,10 @@ function modulesXcodeDidNotDeliver() {
 
 // ── The Mac and a device: the same build, unsigned ──
 
-function editorBuildsForMacAndDevice() {
-    console.log("the editor's build for My Mac and for a device");
-    // The Xcode 27 app fixture builds for the Mac and for iOS. Nothing of it goes into a folder of the user's.
-    const SCHEME = 'SwiftUISample';
-    const userFolder = derivedDataPathForScheme(SCHEME);
-    const userFolderBefore = fs.existsSync(userFolder);
+/** A temp workspace with the Xcode 27 app fixture, which builds for the Mac and for iOS. */
+const APP_SCHEME = 'SwiftUISample';
+function appWorkspace() {
+    const SCHEME = APP_SCHEME;
     const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-language-support-')));
     const workspace = { root, statePath: path.join(root, '..', `${path.basename(root)}-state.json`) };
     const write = (relative, contents) => {
@@ -1291,6 +1291,16 @@ function editorBuildsForMacAndDevice() {
     write(`${SCHEME}/${SCHEME}App.swift`, `import SwiftUI\n\n@main\nstruct ${SCHEME}App: App {\n    var body: some Scene {\n        WindowGroup {\n            ContentView()\n        }\n    }\n}\n`);
     write(`${SCHEME}/ContentView.swift`, 'import SwiftUI\n\nstruct ContentView: View {\n    var body: some View {\n        Text("Hello")\n    }\n}\n');
     workspaces.push(workspace);
+    return { workspace, root };
+}
+
+function editorBuildsForMacAndDevice() {
+    console.log("the editor's build for My Mac and for a device");
+    // Nothing of the app fixture goes into a folder of the user's.
+    const SCHEME = APP_SCHEME;
+    const userFolder = derivedDataPathForScheme(SCHEME);
+    const userFolderBefore = fs.existsSync(userFolder);
+    const { workspace, root } = appWorkspace();
     const folder = editorDerivedDataPath(root);
     const ENDED = 'background build ended';
 
@@ -1348,6 +1358,86 @@ function editorBuildsForMacAndDevice() {
     const view = events(device, 'view').map((event) => event.targets).pop() || [];
     report(view.length > 0 && view.every((entry) => /-apple-ios[\d.]+$/.test(entry.triple || '')), "the target is served for the device's triple", view.map((entry) => entry.triple).join(', '));
     report(fs.existsSync(userFolder) === userFolderBefore, "and nothing went into the scheme's folder among the user's own build folders");
+}
+
+// ── A stored simulator that is gone ──
+
+/** The available iOS simulators' identifiers, as simctl lists them. Never printed. */
+function availableSimulatorIds() {
+    const result = spawnSync('/usr/bin/xcrun', ['simctl', 'list', 'devices', 'available', '-j'], { encoding: 'utf8' });
+    const found = new Set();
+    if (result.status !== 0) { return found; }
+    for (const [runtime, devices] of Object.entries(JSON.parse(result.stdout).devices)) {
+        if (!/iOS/.test(runtime)) { continue; }
+        for (const device of devices) {
+            if (device.isAvailable) { found.add(device.udid); }
+        }
+    }
+    return found;
+}
+
+function storedSimulatorGone() {
+    console.log('a stored simulator that is gone');
+    // An Xcode upgrade takes old systems' simulators along, and the selection stored for a workspace then names one
+    // no build can use: xcodebuild looks for it for a minute and ends with exit 70. The identifier is one no simulator has.
+    const GONE = '00000000-0000-4000-8000-00000000DEAD';
+    const REPLACED = 'is not among the available ones';
+    const ENDED = 'background build ended';
+    const SCHEME = APP_SCHEME;
+    const { workspace, root } = appWorkspace();
+    const listed = availableSimulatorIds();
+    const stored = () => (JSON.parse(fs.readFileSync(workspace.statePath, 'utf8')).buildTaskConfig || {});
+    const storeGone = () => {
+        const state = JSON.parse(fs.readFileSync(workspace.statePath, 'utf8'));
+        state.buildTaskConfig = { ...state.buildTaskConfig, simulatorUdid: GONE };
+        fs.writeFileSync(workspace.statePath, JSON.stringify(state));
+    };
+    // Simulators can carry custom names, and an identifier says nothing to a reader: neither is printed.
+    const masked = (line) => (line || '').split(editorDerivedDataPath(root)).join('<folder>').replace(/id=[0-9A-Fa-f-]{36}/g, (match) => (match.includes(GONE) ? 'id=<the one that is gone>' : 'id=<an available one>'));
+    const answers = (result) => events(result, 'prepare answered');
+    const lines = (result, pattern) => (result.log || []).filter((line) => pattern.test(line));
+
+    // A first window stores a selection. Nothing asks to prepare, so nothing is built.
+    let results = run(workspace, [{ kind: 'activate' }]);
+    noCrash(results, 'a first window');
+    const chosen = stored();
+    const stamp = editorBuildStampPath(root, SCHEME, 'simulator');
+    report(chosen.destinationType === 'simulator' && listed.has(chosen.simulatorUdid) && shells(results[0]).length === 0 && !fs.existsSync(stamp) && lines(results[0], /is not among the available ones/).length === 0,
+        'a first window selects an available simulator, replaces nothing and builds nothing', `${chosen.destinationType}, ${shells(results[0]).length} build(s), ${listed.size} simulator(s) listed`);
+
+    // Nothing built: SourceKit-LSP asks to prepare as soon as it has started, which can be before the check of the selection has ended.
+    storeGone();
+    results = run(workspace, [{ kind: 'activate', untilLog: ENDED, timeoutMs: 300000 }], { prepareAtStart: 1, prepareOnNotice: true });
+    noCrash(results, 'a stored simulator that is gone, nothing built');
+    const [unbuilt] = results;
+    const replaced = stored();
+    report(replaced.simulatorUdid !== GONE && listed.has(replaced.simulatorUdid) && replaced.simulatorDevice === chosen.simulatorDevice && replaced.schemeName === chosen.schemeName
+        && replaced.targetName === chosen.targetName && lines(unbuilt, /is not among the available ones/).length === 1,
+        'the window selects an available simulator of the same name in its place, and its log says so once', `${lines(unbuilt, /is not among the available ones/).length} line(s)`);
+    const first = shells(unbuilt);
+    report(first.length === 1 && !first[0].includes(GONE) && first[0].includes(`-destination 'id=${replaced.simulatorUdid}'`),
+        "with nothing built, no build of the editor's names the simulator that is gone: the one build is for the one selected in its place", first.map((line) => masked(line).slice(0, 200)).join(' | '));
+    const built = (unbuilt.log || []).map((line) => /background build ended: exit 0 after ([\d.]+) s/.exec(line)).find(Boolean);
+    report(built !== undefined && answers(unbuilt).length >= 1 && answers(unbuilt)[0].ms >= Number(built[1]) * 1000 - 500 && lines(unbuilt, /background build ended: exit (?!0 )/).length === 0
+        && fs.existsSync(stamp),
+        'that build ends with exit 0 and leaves its stamp, and the request that waited for it is answered then', `the build took ${built ? built[1] : '?'} s, the request ${answers(unbuilt)[0] ? answers(unbuilt)[0].ms : '?'} ms`);
+
+    // With the stamp of that build: the request is answered at once, and the build owed beside it is the one that must not name the simulator.
+    storeGone();
+    results = run(workspace, [{ kind: 'activate', untilLog: ENDED, timeoutMs: 300000 }], { prepareAtStart: 1, prepareOnNotice: true });
+    noCrash(results, 'a stored simulator that is gone, with a stamp');
+    const [stamped] = results;
+    const again = stored();
+    const second = shells(stamped);
+    report(again.simulatorUdid !== GONE && listed.has(again.simulatorUdid) && lines(stamped, /is not among the available ones/).length === 1
+        && answers(stamped).length >= 1 && (answers(stamped)[0].ms || 0) < 1000,
+        'with a stamp the simulator is replaced as well, and the request is answered at once', `${(answers(stamped)[0] || {}).ms} ms`);
+    report(second.length === 1 && !second[0].includes(GONE) && second[0].includes(`-destination 'id=${again.simulatorUdid}'`)
+        && lines(stamped, /background build started/).length === 1 && lines(stamped, /background build ended: exit 0 after/).length === 1,
+        'one build follows, for the simulator selected in its place, and ends with exit 0', second.map((line) => masked(line).slice(0, 200)).join(' | '));
+    // The stand-in asks to prepare at every notice, as SourceKit-LSP does: were the output not current after that build, another would follow.
+    report(lines(stamped, /open files asked to look at the build output again/).length === 1 && answers(stamped).length >= 2 && second.length === 1,
+        'open files are asked to look again once, and the request that brings finds the output current: no second build', `${answers(stamped).length} request(s) answered, ${second.length} build(s)`);
 }
 
 function packageMode() {
@@ -1490,6 +1580,7 @@ function main() {
         generatedSources();
         modulesXcodeDidNotDeliver();
         editorBuildsForMacAndDevice();
+        storedSimulatorGone();
         packageMode();
         unusedTrees();
     } finally {

@@ -56,7 +56,7 @@ The extension activates on `workspaceContains:**/*.pbxproj`, `workspaceContains:
 - The Code Format sidebar panel is a webview that lets the user toggle individual swift-format rules. Configuration ends up in `.vscode/.swift-format` (JSON).
 
 ### Workspace-state persistence
-- **What**: Selected project, target, scheme, simulator/device, Swift version, and strict-concurrency setting are persisted in VS Code workspace state (not in any file the user can edit). Auto-detected on first activation.
+- **What**: Selected project, target, scheme, simulator/device, Swift version, and strict-concurrency setting are persisted in VS Code workspace state (not in any file the user can edit). Auto-detected on first activation. A stored simulator that the selected Xcode no longer lists as available (an Xcode update removes the simulators of old iOS versions) is replaced when the folder opens, by one of the same name or else an iPhone; VSXcode's log then holds a line that begins `[build-tasks] the simulator`.
 - **Bundle id is NOT cached.** It's read live from the project file on every read, and from the freshly-built `.app/Info.plist` on every install/launch/terminate. Edits to `PRODUCT_BUNDLE_IDENTIFIER` take effect immediately with no resync step.
 - **Don't try to write these to `.vscode/settings.json` or any other file.** They live in the extension's `BuildTaskConfig` workspace state.
 

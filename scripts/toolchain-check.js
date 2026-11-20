@@ -12,6 +12,9 @@
  * must be reported, an unknown device must be rejected once the search times out, and an abort
  * must kill xcodebuild.
  *
+ * And, without Xcode: which simulator takes the place of a stored one that the list of available simulators does not
+ * hold (src/utils/simulator.ts, `replacementSimulator`).
+ *
  * Usage: npm run test:toolchain
  *        VSXCODE_XCODE_APPS=/path/Xcode-27.app:/path/Xcode-26.app npm run test:toolchain
  *        (colon-separated bundles, for Xcodes installed somewhere other than the defaults)
@@ -231,6 +234,36 @@ function checkSwiftVersionParsing() {
     report(JSON.stringify(parseSupportedSwiftVersions('<unknown>:0: error: something else entirely\n')) === '[]', 'unrecognized output yields no versions');
 }
 
+// ── A stored simulator that is gone ──────────────────────────────────────────────────
+//
+// An Xcode upgrade takes old systems' simulators along, and the selection stored for a workspace then names one that
+// no build can use. The list has the booted simulators first, then the newest system first; identifiers are placeholders.
+
+function checkReplacementSimulator() {
+    console.log('a stored simulator that is gone');
+    const { replacementSimulator } = require(path.join(OUT, 'utils/simulator.js'));
+    const simulator = (name, udid, runtime = 'com.apple.CoreSimulator.SimRuntime.iOS-27-2') => ({ name, udid, state: 'Shutdown', runtime });
+    const available = [
+        simulator('iPad Air', 'A0000000-0000-4000-8000-000000000001'),
+        simulator('iPhone 17 Pro', 'A0000000-0000-4000-8000-000000000002'),
+        simulator('iPhone 17', 'A0000000-0000-4000-8000-000000000003'),
+        simulator('iPhone 17 Pro', 'A0000000-0000-4000-8000-000000000004', 'com.apple.CoreSimulator.SimRuntime.iOS-26-4')
+    ];
+    const tablets = [available[0], simulator('iPad mini', 'A0000000-0000-4000-8000-000000000005')];
+    const gone = 'B0000000-0000-4000-8000-00000000000F';
+    const picked = (stored, list) => { const found = replacementSimulator(stored, list); return found && found.udid; };
+    report(replacementSimulator({ name: 'iPhone 17 Pro', udid: gone }, []) === undefined, 'nothing for an empty list: the simulators could not be listed, or there is none');
+    report(replacementSimulator({ name: 'iPhone 17', udid: available[2].udid }, available) === undefined, 'nothing while the stored identifier is in the list');
+    report(replacementSimulator({ name: 'a name it no longer has', udid: available[2].udid }, available) === undefined, 'also under another name: the identifier is what a build names');
+    report(picked({ name: 'iPhone 17 Pro', udid: gone }, available) === available[1].udid, 'a simulator that is not in the list is replaced by the first of the same name, of two',
+        picked({ name: 'iPhone 17 Pro', udid: gone }, available));
+    report(picked({ name: 'iPhone 14', udid: gone }, available) === available[1].udid, 'else by the first whose name begins with "iPhone"', picked({ name: 'iPhone 14', udid: gone }, available));
+    report(picked({ name: 'iPhone 14', udid: gone }, tablets) === tablets[0].udid, 'else by the first', picked({ name: 'iPhone 14', udid: gone }, tablets));
+    report(picked({ name: 'iPhone 17', udid: '' }, available) === available[2].udid, 'a selection stored with a name and no identifier gets the first simulator of its name',
+        picked({ name: 'iPhone 17', udid: '' }, available));
+    report(picked({ name: 'iPhone 14', udid: '' }, available) === available[1].udid, 'or an iPhone, where none has its name', picked({ name: 'iPhone 14', udid: '' }, available));
+}
+
 // ── Each installed Xcode ─────────────────────────────────────────────────────────────
 
 async function checkXcode(appPath) {
@@ -328,6 +361,7 @@ async function main() {
     checkHelpers();
     checkDevicectlParsing();
     checkSwiftVersionParsing();
+    checkReplacementSimulator();
     const installed = XCODE_APPS.filter((app) => fs.existsSync(path.join(app, 'Contents', 'Developer')));
     if (installed.length === 0) {
         console.log('  FAIL  no Xcode found among ' + XCODE_APPS.join(', '));

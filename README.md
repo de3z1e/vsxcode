@@ -36,7 +36,7 @@ The extension adds a panel to the Activity Bar with configurable build settings:
 - **Target** — select the build target
 - **Scheme** — select the build scheme
 - **Bundle ID** — read directly from the project file; click to edit (writes `PRODUCT_BUNDLE_IDENTIFIER` back to it). The row shows the id a build actually produces, followed by the **Dev: On/Off** state, and carries an inline toggle button on the right (hover the row) — `○` turns dev mode on, `✓` turns it off. Also shows a ⚠ warning when an app with the same product name but a different bundle id is installed on the selected simulator — usually a leftover from a previous rename. Use the row's trash action to uninstall the orphan.
-- **Device** — select **My Mac**, a connected physical device (USB or Wi-Fi), or an available iOS simulator (My Mac appears only for macOS-capable targets)
+- **Device** — select **My Mac**, a connected physical device (USB or Wi-Fi), or an available iOS simulator (My Mac appears only for macOS-capable targets). When the selected simulator no longer exists (an Xcode update removes the simulators of old iOS versions), VSXcode selects one of the same name, or else an iPhone, the next time the folder opens
 
 **Dev Bundle ID** appends `-dev` to the bundle id at build time (`com.example.MyApp` → `com.example.MyApp-dev`), so development builds install alongside the App Store build instead of replacing it. It's an `xcodebuild` setting override (`PRODUCT_BUNDLE_IDENTIFIER=$(inherited)-dev`) — the project file is never modified, so the shipping bundle id stays exactly as committed, and the suffix follows any later rename automatically. The dev and production apps are treated as an expected pair, never flagged as orphans of each other.
 

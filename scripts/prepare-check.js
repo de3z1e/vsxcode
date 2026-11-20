@@ -9,7 +9,10 @@
  * end, also across a build of the user's that comes in between; with one it is answered at once, an owed build brings
  * the output up to date beside the reply, and open files are asked to look again when that has ended. Nothing is
  * built while a build or test run of the user's is under way, and such a build stops a running one first. A build
- * for another selection is stopped, not waited for. A scheme xcodebuild refuses for testing is built by the Build
+ * for another selection is stopped, not waited for. No build starts before the owner's word that the stored selection
+ * has been checked (a simulator that is gone is replaced when the window opens), or before a limit; a selection that
+ * changed while the check before a build was open is built as it then is; and the output is current for the command
+ * it was built by. A scheme xcodebuild refuses for testing is built by the Build
  * button's action, and keeps it once that got somewhere; a destination that is not there is no such refusal. Packages
  * that could not be resolved get one more try without updating them. A build that ended with nothing compiled leaves
  * no stamp and is not started again while nothing has changed. A build that changes the workspace itself is not
@@ -95,7 +98,7 @@ function commandFor(name, extra = {}) {
         ...extra
     };
 }
-function coordinator({ stamped = false, stamps = new Set(), lateReportMs = 0, reads = false, slowFirstLaunch = false, registeredLateMs = 3600000 } = {}) {
+function coordinator({ stamped = false, stamps = new Set(), lateReportMs = 0, reads = false, slowFirstLaunch = false, registeredLateMs = 3600000, selectionChecked, selectionCheckLimitMs } = {}) {
     const state = {
         stamps, busy: false, firstLaunch: true, command: commandFor('the build'), builds: [], looks: 0, log: [], during: undefined, readers: [],
         // With `slowFirstLaunch`, each first-launch check waits here until the check answers it.
@@ -131,6 +134,9 @@ function coordinator({ stamped = false, stamps = new Set(), lateReportMs = 0, re
         lateReportMs,
         // The second look at what a Mac build registered: long after every case but the ones about it.
         registeredLateMs,
+        // The owner's word that the stored selection has been checked, where a case gives one, and how long a build waits for it.
+        selectionChecked,
+        selectionCheckLimitMs,
         run: (commandLine, cwd, signal, onOutput, environment) => new Promise((resolve) => {
             const build = {
                 commandLine, environment,
@@ -148,6 +154,14 @@ function coordinator({ stamped = false, stamps = new Set(), lateReportMs = 0, re
         })
     });
     return { state, prepare };
+}
+
+/** The owner's word that the stored selection has been checked, given or failed by hand; `asked` counts the times it was asked for. */
+function word() {
+    const given = { asked: 0 };
+    given.promise = new Promise((resolve, reject) => { given.give = resolve; given.fail = reject; });
+    given.ask = () => { given.asked += 1; return given.promise; };
+    return given;
 }
 
 const DRIVER = (target) => `SwiftDriver ${target} normal arm64 com.apple.xcode.tools.swift.compiler (in target '${target}' from project 'MyApp')\n    cd /w\n    builtin-SwiftDriver -- /x/swiftc -module-name ${target}\n\n`;
@@ -372,8 +386,8 @@ async function checkCoordinator() {
         const first = watch(prepare.prepare());
         await ticks();
         const other = commandFor('another scheme');
+        // The selection alone: its owner counts no change for it.
         state.command = other;
-        prepare.changed();
         const second = watch(prepare.prepare());
         await ticks();
         report(state.builds[0].stopAsked && state.builds.length === 1 && !second.done, 'a build under way for another selection is stopped, not waited for');
@@ -470,7 +484,6 @@ async function checkCoordinator() {
         report(same.done && state.builds.length === 1, 'while nothing has changed, the next request starts no build');
         // Another simulator is picked.
         state.command = commandFor('the build for another simulator', { scheme: 'the build' });
-        prepare.changed();
         const next = watch(prepare.prepare());
         await ticks();
         report(!next.done && state.builds.length === 2 && state.builds[1].commandLine === 'the build for another simulator build-for-testing',
@@ -685,7 +698,32 @@ async function checkCoordinator() {
         state.command = commandFor('the build for another destination');
         state.firstLaunches[0](true);
         await ticks();
-        report(state.builds.length === 0, 'a selection that changed while that check was open starts nothing: the next request asks for the new one');
+        report(state.builds.length === 0 && state.firstLaunches.length === 2, 'a selection that changed while that check was open starts no build for the one before: the check is asked again, for the new one',
+            `${state.builds.length} build(s), ${state.firstLaunches.length} check(s)`);
+        state.firstLaunches[1](true);
+        await ticks();
+        report(state.builds.length === 1 && state.builds[0].commandLine === 'the build for another destination build-for-testing', 'and the build that was owed runs for the selection as it then is',
+            state.builds.map((build) => build.commandLine).join(' | '));
+        state.builds[0].end();
+        await ticks();
+        report(state.looks === 1 && prepare.current, 'after which open files are asked to look again, once', `${state.looks} look(s)`);
+    }
+    {
+        const { state, prepare } = coordinator({ slowFirstLaunch: true });
+        const request = watch(prepare.prepare());
+        await ticks();
+        state.command = commandFor('the build for another simulator', { scheme: 'the build' });
+        state.firstLaunches[0](true);
+        await ticks();
+        report(!request.done && state.builds.length === 0 && state.firstLaunches.length === 2, 'without a stamp, a request whose check ends to find the selection changed is not answered with nothing built',
+            `${request.done ? 'answered' : 'waiting'}, ${state.builds.length} build(s), ${state.firstLaunches.length} check(s)`);
+        state.firstLaunches[1](true);
+        await ticks();
+        report(!request.done && state.builds.length === 1 && state.builds[0].commandLine === 'the build for another simulator build-for-testing', "it waits for the new selection's build, and none was started for the one before",
+            state.builds.map((build) => build.commandLine).join(' | '));
+        state.builds[0].end();
+        await ticks();
+        report(request.done && state.builds.length === 1, 'which answers it');
     }
     {
         const { state, prepare } = coordinator({ slowFirstLaunch: true });
@@ -842,6 +880,202 @@ async function checkCoordinator() {
         await prepare.dispose();
         await ticks();
         report(waiting.done && state.builds.length === 0, "a request that waited for a build of the user's to end is answered when the coordinator is disposed");
+    }
+
+    console.log('the stored selection is checked before the first build');
+    {
+        const checked = word();
+        const { state, prepare } = coordinator({ selectionChecked: checked.ask });
+        const request = watch(prepare.prepare());
+        await ticks();
+        report(!request.done && state.builds.length === 0 && checked.asked === 1, "without a stamp, a request waits for its owner's word that the stored selection has been checked, and no build starts",
+            `${request.done ? 'answered' : 'waiting'}, ${state.builds.length} build(s), asked ${checked.asked} time(s)`);
+        checked.give();
+        await ticks();
+        report(!request.done && state.builds.length === 1, 'the build starts when the word comes');
+        state.builds[0].end();
+        await ticks();
+        report(request.done, 'and answers the request');
+        prepare.changed();
+        const next = watch(prepare.prepare());
+        await ticks();
+        report(next.done && state.builds.length === 2 && checked.asked === 1, 'the word is asked for once: a later build does not ask again', `asked ${checked.asked} time(s)`);
+        state.builds[1].end();
+        await ticks();
+    }
+    {
+        const checked = word();
+        const { state, prepare } = coordinator({ stamped: true, selectionChecked: checked.ask });
+        const request = watch(prepare.prepare());
+        await ticks();
+        report(request.done && state.builds.length === 0, 'with a stamp the request is answered at once, and the owed build waits for the word', `${state.builds.length} build(s)`);
+        checked.give();
+        await ticks();
+        report(state.builds.length === 1, 'and starts when it comes');
+        state.builds[0].end();
+        await ticks();
+    }
+    {
+        const checked = word();
+        const { state, prepare } = coordinator({ selectionChecked: checked.ask });
+        const request = watch(prepare.prepare());
+        await ticks();
+        checked.fail(new Error('the simulators could not be listed'));
+        await ticks();
+        report(!request.done && state.builds.length === 1, 'a word that comes with a failure lets the build start all the same', `${state.builds.length} build(s)`);
+        state.builds[0].end();
+        await ticks();
+    }
+    {
+        const { state, prepare } = coordinator({ selectionChecked: () => { throw new Error('no word'); } });
+        const request = watch(prepare.prepare());
+        await ticks();
+        report(!request.done && state.builds.length === 1, 'and so does a word that cannot be asked for', `${state.builds.length} build(s)`);
+        state.builds[0].end();
+        await ticks();
+    }
+    {
+        // A listing that never answers: the limit, set short for the case.
+        const never = word();
+        const { state, prepare } = coordinator({ selectionChecked: never.ask, selectionCheckLimitMs: 40 });
+        const request = watch(prepare.prepare());
+        await ticks();
+        report(!request.done && state.builds.length === 0, 'a word that never comes holds the first build back for a while', `${state.builds.length} build(s)`);
+        await sleep(120);
+        await ticks();
+        report(!request.done && state.builds.length === 1, 'and the build starts once the limit has passed', `${state.builds.length} build(s)`);
+        state.builds[0].end();
+        await ticks();
+        prepare.changed();
+        const next = watch(prepare.prepare());
+        await ticks();
+        report(request.done && next.done && state.builds.length === 2 && never.asked === 1, 'after which no build waits for it again', `${state.builds.length} build(s), asked ${never.asked} time(s)`);
+        state.builds[1].end();
+        await ticks();
+    }
+    {
+        const never = word();
+        const { state, prepare } = coordinator({ stamped: true, selectionChecked: never.ask, selectionCheckLimitMs: 40 });
+        const request = watch(prepare.prepare());
+        await ticks();
+        report(request.done && state.builds.length === 0, 'with a stamp and a word that never comes the request is answered at once', `${state.builds.length} build(s)`);
+        await sleep(120);
+        await ticks();
+        report(state.builds.length === 1, 'and the owed build starts once the limit has passed', `${state.builds.length} build(s)`);
+        state.builds[0].end();
+        await ticks();
+    }
+    {
+        const never = word();
+        const { state, prepare } = coordinator({ selectionChecked: never.ask });
+        const request = watch(prepare.prepare());
+        await ticks();
+        await prepare.dispose();
+        await ticks();
+        report(request.done && state.builds.length === 0, 'a request that waits for the word is answered when the coordinator is disposed, with no build', `${request.done ? 'answered' : 'waiting'}, ${state.builds.length} build(s)`);
+    }
+    {
+        // The stored simulator is gone, nothing is built: SourceKit-LSP asks before the check has stored another.
+        const checked = word();
+        const { state, prepare } = coordinator({ selectionChecked: checked.ask });
+        const request = watch(prepare.prepare());
+        await ticks();
+        state.command = commandFor('the build for the simulator that is there', { scheme: 'the build' });
+        checked.give();
+        await ticks();
+        report(!request.done && state.builds.length === 1 && state.builds[0].commandLine === 'the build for the simulator that is there build-for-testing',
+            'a selection the check replaced is the one the first build is for: none starts for the one before', state.builds.map((build) => build.commandLine).join(' | '));
+        state.builds[0].end();
+        await ticks();
+        report(request.done && state.builds.length === 1 && prepare.current, 'and the request is answered at the end of that one build', `${state.builds.length} build(s)`);
+    }
+    {
+        // The same with a stamp, which a scheme's builds for two simulators share.
+        const checked = word();
+        const { state, prepare } = coordinator({ stamped: true, selectionChecked: checked.ask });
+        const request = watch(prepare.prepare());
+        await ticks();
+        state.command = commandFor('the build for the simulator that is there', { scheme: 'the build', stamp: '/stamp of the build' });
+        checked.give();
+        await ticks();
+        report(request.done && state.builds.length === 1 && state.builds[0].commandLine === 'the build for the simulator that is there build-for-testing',
+            'with a stamp the request is answered at once, and the one owed build is for the selection the check stored', state.builds.map((build) => build.commandLine).join(' | '));
+        state.builds[0].end();
+        await ticks();
+        prepare.settle();
+        await ticks();
+        report(state.builds.length === 1 && state.looks === 1 && prepare.current, 'after it open files are asked to look again once, and nothing more is built', `${state.builds.length} build(s), ${state.looks} look(s)`);
+    }
+
+    console.log('the output is current for the command it was built by');
+    {
+        const { state, prepare } = coordinator();
+        const first = commandFor('the build');
+        const other = commandFor('the build for another simulator', { scheme: 'the build' });
+        const request = watch(prepare.prepare());
+        await ticks();
+        state.builds[0].end();
+        await ticks();
+        report(request.done && prepare.current, 'after a build that completed the output is current');
+        state.command = other;
+        report(!prepare.current, 'another command makes it not current, with no change counted');
+        state.command = first;
+        const back = watch(prepare.prepare());
+        await ticks();
+        report(prepare.current && back.done && state.builds.length === 1, 'the first command again, with no build started for the other between, finds it current', `${state.builds.length} build(s)`);
+        state.command = other;
+        const forOther = watch(prepare.prepare());
+        await ticks();
+        report(!forOther.done && state.builds.length === 2 && state.builds[1].commandLine === other.commandLine, "a request for the other command waits for that command's build", state.builds[1]?.commandLine);
+        state.builds[1].end();
+        await ticks();
+        report(forOther.done && prepare.current, 'which makes the output current for it');
+        state.command = first;
+        report(!prepare.current, 'and no longer for the first');
+    }
+    {
+        const { state, prepare } = coordinator();
+        const first = commandFor('the build');
+        const other = commandFor('the build for the Mac');
+        const request = watch(prepare.prepare());
+        await ticks();
+        state.builds[0].end();
+        await ticks();
+        state.command = other;
+        const forOther = watch(prepare.prepare());
+        await ticks();
+        // The selection comes back while the other's build runs.
+        state.command = first;
+        const back = watch(prepare.prepare());
+        await ticks();
+        report(request.done && state.builds.length === 2 && state.builds[1].stopAsked, 'a build for another command that still runs when the selection comes back is stopped', `${state.builds.length} build(s)`);
+        state.builds[1].gone();
+        await ticks();
+        report(back.done && forOther.done && state.builds.length === 3 && state.builds[2].commandLine === first.commandLine,
+            'a build started for the other and stopped leaves the output current for neither: one build follows for the first', state.builds.map((build) => build.commandLine).join(' | '));
+        state.builds[2].end();
+        await ticks();
+        report(prepare.current && state.builds.length === 3, 'which makes it current again');
+    }
+    {
+        const { state, prepare } = coordinator();
+        const other = commandFor('the build for another simulator', { scheme: 'the build' });
+        const request = watch(prepare.prepare());
+        await ticks();
+        state.builds[0].end();
+        await ticks();
+        state.command = other;
+        const forOther = watch(prepare.prepare());
+        await ticks();
+        // A file saved while the new command's first build runs.
+        prepare.changed(true);
+        state.builds[1].end();
+        await ticks();
+        report(request.done && forOther.done && state.builds.length === 3 && !/taken for the build's own doing/.test(state.log.join('\n')),
+            "a change counted while a build by the new command runs is not taken for that build's own doing: it is no follow-up of the old command's", `${state.builds.length} build(s)`);
+        state.builds[2].end();
+        await ticks();
+        report(prepare.current && state.builds.length === 3, 'and the build after it makes the output current');
     }
 }
 

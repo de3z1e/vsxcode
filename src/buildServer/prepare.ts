@@ -28,6 +28,12 @@ const LATE_REPORT_MS = 1000;
 const REGISTERED_LATE_MS = 3000;
 
 /**
+ * How long the first build waits at most for the stored selection to be checked: a listing of the simulators takes
+ * 0.1 to 0.3 s, and one that never answers must not keep the editor from ever building.
+ */
+const SELECTION_CHECK_LIMIT_MS = 10000;
+
+/**
  * Runs a build's command line the way the tasks run theirs (`/bin/zsh -c`, a process group of its own). What it
  * prints goes to `onOutput` as it arrives, and is dropped without one. Aborting the signal stops it as a task is
  * stopped: SIGTERM to the group, SIGKILL half a second later. Resolves only once the process is gone, so whoever
@@ -150,6 +156,13 @@ export interface PrepareOptions {
     lateReportMs?: number;
     /** In place of the time after which a Mac build's apps are taken out of the registry once more, for the check. */
     registeredLateMs?: number;
+    /**
+     * The owner's word that the stored selection has been checked against what exists: no build starts before it, or
+     * before the limit below has passed. Absent where there is nothing to check.
+     */
+    selectionChecked?: () => Promise<void>;
+    /** In place of the time the first build waits for that word at most, for the check. */
+    selectionCheckLimitMs?: number;
 }
 
 export interface Prepare {
@@ -171,8 +184,8 @@ export interface Prepare {
     readonly current: boolean;
     /**
      * Something a build reads changed. `watched` says the editor's file watcher reported it: such a report comes
-     * about 150 ms after the write, and a write can be the build's own. A change that is not watched (another translation,
-     * another selection) is never taken for a build's doing.
+     * about 150 ms after the write, and a write can be the build's own. A change that is not watched (another translation)
+     * is never taken for a build's doing.
      */
     changed(watched?: boolean): void;
     /** A build or test run of the user's is about to start: a running build is stopped, and the promise resolves once its process is gone. */
@@ -275,7 +288,8 @@ const MAX_TURNS = 20;
 
 /**
  * Decides when VSXcode builds for the editor and what a prepare request waits for. The build output is current
- * while no change has been counted since the last completed build started. A build starts for a prepare request, or
+ * while no change has been counted since the last completed build started and a build would now run that build's
+ * command. A build starts for a prepare request, or
  * once when a build of the user's ends with the output not current; never beside a build or test run of the user's.
  */
 export function createPrepare(options: PrepareOptions): Prepare {
@@ -284,10 +298,13 @@ export function createPrepare(options: PrepareOptions): Prepare {
     const unregister = options.unregister ?? unregisterApps;
     const lateReportMs = options.lateReportMs ?? LATE_REPORT_MS;
     const registeredLateMs = options.registeredLateMs ?? REGISTERED_LATE_MS;
+    const selectionCheckLimitMs = options.selectionCheckLimitMs ?? SELECTION_CHECK_LIMIT_MS;
 
     let changes = 0;
     /** The count of changes the output is as new as; undefined before anything made it current. */
     let builtAt: number | undefined;
+    /** The command of the last build that completed: the output is that command's, and current for no other. */
+    let builtFor: string | undefined;
     /** Whether, since the last build started, a change came that no build can have made: one while none ran, or one not watched. */
     let changedOutside = false;
     /** The last build that completed: when, and whether it was a follow-up. A change reported just after it is its own. */
@@ -333,7 +350,22 @@ export function createPrepare(options: PrepareOptions): Prepare {
         registeredLater = { timer, record };
     };
 
-    const isCurrent = (): boolean => builtAt === changes;
+    /** No change was counted since the last completed build started. What a disk event compares: two counts. */
+    const nothingChanged = (): boolean => builtAt === changes;
+    /** The command a build would run now, asked only to compare: a failing answer is said where a build is due. */
+    const commandNow = (): string | undefined => {
+        try {
+            return options.build()?.commandLine;
+        } catch {
+            return undefined;
+        }
+    };
+    /**
+     * Nothing changed, and the output is that of the command a build would run now. A changed selection makes the
+     * output not current by itself, at once: a change counted for it later, at the owner's refresh, could land after
+     * the build for the new selection has started and leave that build's output looking old.
+     */
+    const isCurrent = (): boolean => nothingChanged() && builtFor !== undefined && builtFor === commandNow();
     /** The build under way, read anew: after an await it may be another than before. */
     const runningNow = (): Running | undefined => running;
     const build = (): BackgroundBuild | undefined => {
@@ -343,6 +375,35 @@ export function createPrepare(options: PrepareOptions): Prepare {
             options.log(`[language] no background build: ${(error as { message?: string }).message || String(error)}`);
             return undefined;
         }
+    };
+    /** The owner's word that the stored selection has been checked, or the limit: asked once, when the first build is due. */
+    let selectionChecked: Promise<void> | undefined;
+    /** Ends the wait for that word: nothing waits for it once the coordinator is disposed. */
+    let endSelectionWait: () => void = () => undefined;
+    const selectionIsChecked = (): Promise<void> => {
+        selectionChecked ??= new Promise<void>((resolve) => {
+            let word: Promise<void> | undefined;
+            try {
+                word = options.selectionChecked?.();
+            } catch {
+                word = undefined;
+            }
+            if (!word) {
+                resolve();
+                return;
+            }
+            const timer = setTimeout(resolve, selectionCheckLimitMs);
+            // Nothing waits for it: a host that has nothing else to do may end.
+            timer.unref?.();
+            const given = (): void => {
+                clearTimeout(timer);
+                resolve();
+            };
+            endSelectionWait = given;
+            // A word that fails is a word: the selection stays as it is stored.
+            word.then(given, given);
+        });
+        return selectionChecked;
     };
     const stamped = (command: BackgroundBuild): boolean => {
         try {
@@ -364,7 +425,7 @@ export function createPrepare(options: PrepareOptions): Prepare {
         const since = changes;
         // A build made only for files that changed while the build before it ran: when this one sees such changes
         // only while it runs as well, the build itself is what changes the workspace, and building again would never end.
-        const followUp = builtAt !== undefined && !changedOutside;
+        const followUp = builtAt !== undefined && !changedOutside && builtFor === command.commandLine;
         changedOutside = false;
         const controller = new AbortController();
         const startedAt = Date.now();
@@ -447,6 +508,10 @@ export function createPrepare(options: PrepareOptions): Prepare {
             if (result.stopped) {
                 // What it was started for is still to do.
                 changedOutside = true;
+                if (builtFor !== command.commandLine) {
+                    // It left the folder between two commands' outputs, current for neither.
+                    changes += 1;
+                }
                 options.log(`[language] background build stopped after ${took}: ${entry.stopReason ?? 'it was stopped'}${read ? `; ${read.driverLines} driver line(s) read` : ''}`);
                 return;
             }
@@ -464,6 +529,7 @@ export function createPrepare(options: PrepareOptions): Prepare {
             }
             const ownDoing = followUp && changes !== since && !changedOutside;
             builtAt = ownDoing ? changes : since;
+            builtFor = command.commandLine;
             lastEnded = { at: Date.now(), followUp };
             // Its output is shown nowhere: a build that failed says why here.
             const failed = result.exitCode !== 0 && read && read.errors.length > 0 ? `: ${read.errors.join(' | ')}` : '';
@@ -481,22 +547,36 @@ export function createPrepare(options: PrepareOptions): Prepare {
         return entry;
     };
 
-    /** Whether a build may start: Xcode is set up, and the selection is still the one asked for. Takes a moment; never rejects. */
-    const mayStart = async (command: BackgroundBuild): Promise<boolean> => {
+    /**
+     * Whether a build may start: the stored selection has been checked, Xcode is set up, and the selection is still
+     * the one asked for. `changed` where only the last is not so: the build is then due for the selection as it is.
+     * Takes a moment; never rejects.
+     */
+    const mayStart = async (command: BackgroundBuild): Promise<'yes' | 'no' | 'changed'> => {
         try {
-            if (!(await options.firstLaunchComplete())) {
-                return false;
+            if (options.selectionChecked) {
+                // No build for a simulator that the check is about to replace.
+                await selectionIsChecked();
             }
-            return build()?.commandLine === command.commandLine;
+            if (!(await options.firstLaunchComplete())) {
+                return 'no';
+            }
+            return build()?.commandLine === command.commandLine ? 'yes' : 'changed';
         } catch (error) {
             options.log(`[language] whether to build in the background could not be asked: ${(error as { message?: string }).message || String(error)}`);
-            return false;
+            return 'no';
         }
     };
 
     /** Starts the owed build once the check allows it; the state is read again after it, since it takes a while. */
     const startOwed = async (asked: BackgroundBuild, why: string): Promise<void> => {
-        if (!(await mayStart(asked))) {
+        const may = await mayStart(asked);
+        if (may === 'changed') {
+            // The editor owed itself a build before the selection changed, and owes it still.
+            owe();
+            return;
+        }
+        if (may !== 'yes') {
             return;
         }
         const command = !disposed && !options.busy() && !isCurrent() && !running ? build() : undefined;
@@ -505,8 +585,8 @@ export function createPrepare(options: PrepareOptions): Prepare {
         }
     };
 
-    const settle = (): void => {
-        releaseIdle(false);
+    /** Starts the build owed to the selection as it is now. */
+    const owe = (): void => {
         const command = disposed || options.busy() || isCurrent() || running ? undefined : build();
         if (command) {
             // The user's builds go into a folder of their own, so the reason is the one a request would give.
@@ -514,12 +594,19 @@ export function createPrepare(options: PrepareOptions): Prepare {
         }
     };
 
+    const settle = (): void => {
+        releaseIdle(false);
+        owe();
+    };
+
     return {
         async prepare(): Promise<void> {
             requests += 1;
             // Each turn answers the request or waits for something to end, after which the state is looked at anew.
             for (let turn = 0; turn < MAX_TURNS && !disposed; turn += 1) {
-                if (isCurrent()) {
+                // Current while a build runs only where the selection came back to the one the output was built by,
+                // with a build for another still under way: that build is stopped below, as of no use.
+                if (isCurrent() && !runningNow()) {
                     return;
                 }
                 const asked = build();
@@ -560,7 +647,12 @@ export function createPrepare(options: PrepareOptions): Prepare {
                     return;
                 }
                 // Nothing is built yet: the request waits for the build, and so for the check before it.
-                if (!(await mayStart(asked))) {
+                const may = await mayStart(asked);
+                if (may === 'changed') {
+                    // The selection changed while the check ran: the request waits for that selection's build.
+                    continue;
+                }
+                if (may !== 'yes') {
                     return;
                 }
                 // Looked at again, in the step that starts a build: the check took a moment.
@@ -577,7 +669,7 @@ export function createPrepare(options: PrepareOptions): Prepare {
             return isCurrent() && !running;
         },
         changed(watched = false): void {
-            const wasCurrent = isCurrent();
+            const wasCurrent = nothingChanged();
             changes += 1;
             if (!watched) {
                 changedOutside = true;
@@ -617,6 +709,7 @@ export function createPrepare(options: PrepareOptions): Prepare {
         async dispose(): Promise<void> {
             disposed = true;
             releaseIdle(true);
+            endSelectionWait();
             const current = running;
             if (current) {
                 current.stopReason = 'the language support stops';

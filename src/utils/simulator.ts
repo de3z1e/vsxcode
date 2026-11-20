@@ -45,6 +45,19 @@ interface SimctlOutput {
     devices: Record<string, SimctlDevice[]>;
 }
 
+/**
+ * The first of the same name comes first, since the list is booted-first then newest system first: the same model on
+ * the new system. The iPhone-else-first fallback is auto-configure's order. An empty list (a failed listing, or none) replaces nothing.
+ */
+export function replacementSimulator(stored: { name: string; udid: string }, available: readonly SimulatorDevice[]): SimulatorDevice | undefined {
+    if (available.length === 0 || (!!stored.udid && available.some((simulator) => simulator.udid === stored.udid))) {
+        return undefined;
+    }
+    return available.find((simulator) => simulator.name === stored.name)
+        ?? available.find((simulator) => simulator.name.startsWith('iPhone'))
+        ?? available[0];
+}
+
 export async function listAvailableSimulators(): Promise<SimulatorDevice[]> {
     // simctl blocks indefinitely until Xcode first-launch completes — gate rather than hang.
     if (!(await isXcodeFirstLaunchComplete())) { return []; }
