@@ -152,6 +152,8 @@ const TESTS_FILE = 'Tests/KitTests.swift';
 const PLATFORM = 'Main/Platform.swift';
 /** A file of the local package; the type it uses is declared in the package's other file. */
 const GREETER = 'VSXcodeCheckPackage/Sources/VSXcodeCheckPackage/Greeter.swift';
+/** The local package's manifest, which VSXcode serves as a target of its own. */
+const PACKAGE_MANIFEST = 'VSXcodeCheckPackage/Package.swift';
 /** What stands in for a remote package's checkout in the editor's build folder, and a file beside it that is no checkout's. */
 const CHECKOUT_ROOT = ['SourcePackages', 'checkouts', 'CheckedOut'];
 const CHECKOUT = [...CHECKOUT_ROOT, 'Sources', 'CheckedOut'];
@@ -868,6 +870,8 @@ async function checkInMemory(setup) {
             // the Swift extension installed, opening it makes that extension take the package's folder for its own.
             { do: 'open', file: GREETER },
             { do: 'hover', name: 'packageHover', file: GREETER, find: 'PackageWords', offset: 2, atLeast: 1, timeoutMs: 60000 },
+            { do: 'open', file: PACKAGE_MANIFEST },
+            { do: 'hover', name: 'manifestHover', file: PACKAGE_MANIFEST, find: 'Package(', offset: 2, atLeast: 1, timeoutMs: 60000 },
             // The window closes while a background build waits: the marker is back, a file of the second target is
             // saved, and the importing file comes to the front.
             { do: 'buildsSettled', name: 'settledBeforeClose' },
@@ -1012,6 +1016,11 @@ async function checkInMemory(setup) {
     report(result('packageHover').count >= 1 && packageHovers.some((text) => /enum PackageWords/.test(text)),
         "a file of the local package gets hover on a type from the package's other file, answered by VSXcode's own server",
         `${result('packageHover').count} result(s) in the window; VSXcode's: ${(packageHovers[0] || 'none').replace(/\s+/g, ' ').slice(0, 60)}`);
+    // One hover from one provider; its text may say "Multiple results" for the class and its initializer.
+    const manifestHovers = hoversThrough(trace, PACKAGE_MANIFEST);
+    report(result('manifestHover').count === 1 && manifestHovers.some((text) => /class Package/.test(text)),
+        "the local package's manifest gets one hover result on Package(, answered by VSXcode's own server",
+        `${result('manifestHover').count} result(s) in the window; VSXcode's: ${(manifestHovers[0] || 'none').replace(/\s+/g, ' ').slice(0, 60)}`);
 
     report(result('waitingAtClose').found === true && buildsAfterClose === 0,
         "closing the window while a build of the editor's waits leaves no xcodebuild for its build folder",

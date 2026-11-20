@@ -9,10 +9,12 @@ import type { MessageConnection } from 'vscode-jsonrpc/node';
 
 import type { BuildGraphTarget } from './buildGraph';
 
-/** A target the server names: one of the build graph, or a package's, read from Xcode's build output. */
+/** A target the server names: one of the build graph, a package's, read from Xcode's build output, or a package's manifest. */
 export type BuildServerTarget = BuildGraphTarget & {
     /** A dependency's target, with files outside the project: SourceKit-LSP keeps those out of the project's tests and file lists. */
     dependency?: boolean;
+    /** Tagged `not-buildable`: SourceKit-LSP then neither prepares nor indexes it in the background (measured), yet answers in its files once opened. */
+    notBuildable?: boolean;
 };
 
 /** What the server answers from: the targets, and the project folder they and their arguments belong to. */
@@ -142,7 +144,7 @@ export async function startBuildServer(model: BuildServerModel, options: BuildSe
                 id: { uri: targetUri(target.name) },
                 displayName: target.name,
                 baseDirectory: pathToFileURL(current.projectDir).href,
-                tags: target.dependency ? ['dependency'] : [],
+                tags: [...(target.dependency ? ['dependency'] : []), ...(target.notBuildable ? ['not-buildable'] : [])],
                 capabilities: { canCompile: true, canTest: false, canRun: false, canDebug: false },
                 languageIds: ['swift'],
                 dependencies: target.dependencies.map((name) => ({ uri: targetUri(name) }))

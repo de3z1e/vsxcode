@@ -16,6 +16,14 @@
  * among their sources, and the one target that lists it once the other's list has lost it
  * (src/buildServer/sharedSources.ts), which is what VSXcode's rule for such files rests on.
  *
+ * And the manifests of a workspace's packages (src/buildServer/packageManifests.ts): the tools-version line read as
+ * SwiftPM reads it (the lines measured with `swift package tools-version`), the language mode by tools version, the
+ * minimum macOS version of PackageDescription as the library itself states it (`vtool -show-build`) and 10.15 where its
+ * interface is missing, the package folders and the events that may change them; then manifests at tools 5.7, 6.0 and
+ * 6.2, a macro package's and one with an error, their targets made by the module, served to the real SourceKit-LSP:
+ * tagged `not-buildable`, none is prepared or indexed before a file is opened; once opened, each has a hover result on
+ * `Package(` and no diagnostics but the error; `swiftc -typecheck` agrees; nothing comes into the package folders.
+ *
  * Usage: npm run test:build-server          needs a full Xcode with Swift 6.4 or later
  */
 'use strict';
@@ -35,6 +43,7 @@ const SOCKET_PATH_LIMIT = 104;
 const { buildGraph } = require(path.join(OUT, 'buildServer/buildGraph.js'));
 const { startBuildServer } = require(path.join(OUT, 'buildServer/server.js'));
 const { oneHolderPerSource } = require(path.join(OUT, 'buildServer/sharedSources.js'));
+const manifests = require(path.join(OUT, 'buildServer/packageManifests.js'));
 const { compareVersions } = require('./lib/xcodebuild.js');
 const { LanguageServer, until, sleep } = require('./lib/language-server.js');
 
@@ -151,6 +160,153 @@ async function checkSharedFile(environment) {
     report(/taken as Second/i.test(selected), "served by VSXcode's rule with the other target selected, it is taken as that one, which alone lists it", selected);
     const compiled = await takenAs(environment, (targets) => oneHolderPerSource(targets, { compiled: new Set(['Second']), selected: 'First' }));
     report(/taken as Second/i.test(compiled), 'and as the one a build has compiled, where the other is selected', compiled);
+}
+
+/** The rules of src/buildServer/packageManifests.ts that need no language server. */
+function checkManifestRules(environment) {
+    console.log("the manifests of a workspace's packages");
+    const version = (line) => {
+        const tools = manifests.readToolsVersion(line);
+        return tools ? `${tools.major}.${tools.minor}.${tools.patch}` : undefined;
+    };
+    // Measured with `swift package tools-version` (Xcode 27.2): what SwiftPM accepts, and what it refuses.
+    const accepted = [
+        ['// swift-tools-version:5.9', '5.9.0'], ['// swift-tools-version: 5.9', '5.9.0'], ['//swift-tools-version:5.9', '5.9.0'],
+        ['//   swift-tools-version:   5.9', '5.9.0'], ['// Swift-Tools-Version: 5.9', '5.9.0'], ['// swift-tools-version:5.9.2', '5.9.2'],
+        ['// swift-tools-version:6.0;(xcode-16.0)', '6.0.0'], ['// swift-tools-version:4.0', '4.0.0'], ['// swift-tools-version:4.2', '4.2.0'],
+        ['// swift-tools-version:6.3', '6.3.0']
+    ];
+    const refused = ['// swift-tools-version:6', '/// swift-tools-version:5.9', '// swift-tools-version:5.9 trailing words', '// a comment first'];
+    const misread = accepted.filter(([line, expected]) => version(`${line}\nimport PackageDescription\n`) !== expected).map(([line]) => line);
+    report(misread.length === 0 && refused.every((line) => version(`${line}\n`) === undefined),
+        'a tools-version line is read as SwiftPM reads it: ten forms it accepts, four it refuses', misread.join(' | ') || refused.filter((line) => version(line)).join(' | '));
+    const modes = ['4.0', '4.2', '5.0', '5.9', '6.0', '6.3', '7.0'].map((tools) => manifests.manifestLanguageMode(manifests.readToolsVersion(`// swift-tools-version:${tools}`)));
+    report(modes.join(' ') === '4 4.2 5 5 6 6 6', 'the language mode: 4 below 4.2, 4.2, then the major, measured to 6.3, and 6 above', modes.join(' '));
+
+    // PackageDescription's own minimum, as the library states it: what SwiftPM checks a manifest for.
+    const manifestAPI = manifests.manifestAPIFolder(environment.developerDir);
+    const shown = spawnSync('xcrun', ['vtool', '-show-build', path.join(manifestAPI, 'libPackageDescription.dylib')], { encoding: 'utf8' }).stdout || '';
+    const slice = shown.split(/architecture /).find((part) => part.startsWith(environment.architecture)) || '';
+    const minos = (/minos (\d+(?:\.\d+)*)/.exec(slice) || [])[1];
+    const read = manifests.packageDescriptionMinimum(manifestAPI, environment.architecture);
+    report(minos !== undefined && read === minos, "PackageDescription's minimum macOS version is read from its interface, as vtool shows the library's", `${read}; vtool: ${minos}`);
+    report(manifests.packageDescriptionMinimum(path.join(os.tmpdir(), 'vsxcode-no-such-folder'), environment.architecture) === manifests.FALLBACK_MINIMUM
+        && manifests.FALLBACK_MINIMUM === '10.15', "where PackageDescription's interface can't be read, 10.15");
+
+    // The package folders and the events that may change them.
+    const workspace = '/w/Proj';
+    const folders = manifests.packageFolders(workspace, ['/w/Proj/Packages/Zed/Package.swift', '/w/Proj/Package.swift', '/w/Proj/Packages/Kit/Package.swift', '/w/Other/Package.swift', '/w/Proj/Packages/Kit/Package.swift']);
+    report(folders.join(' ') === 'Packages/Kit Packages/Zed', "the package folders are relative and sorted, once each; the workspace folder's own manifest and one outside it are left out", folders.join(' '));
+    const skips = (name) => name === 'node_modules' || name.endsWith('.xcodeproj');
+    const event = (relative, kind, isFolder = false) => manifests.packageEventOf(relative, kind, () => isFolder, skips);
+    const events = [
+        event('Packages/Kit/Package.swift', 'created'), event('Packages/Kit/Package.swift', 'deleted'), event('Packages/Kit/Package.swift', 'changed'),
+        event('Packages/Moved', 'created', true), event('Packages/Moved', 'deleted'), event('Packages/Kit/Kit.swift', 'created'), event('Packages/Kit/Kit.swift', 'changed'),
+        event('.build/checkouts/Dep/Package.swift', 'created'), event('node_modules/tool/Package.swift', 'created'), event('App.xcodeproj/Package.swift', 'created'),
+        event('../Elsewhere/Package.swift', 'created'), event('Packages/Kit/notes.txt', 'deleted')
+    ];
+    report(events.map((each) => each || '-').join(' ') === 'folders folders manifest folders folders - - - - - - -', 'a Package.swift created or deleted, or a folder created or deleted, may change the package folders; a changed one its text; nothing else, and nothing under a dot-folder, a skipped folder or outside',
+        events.map((each) => each || '-').join(' '));
+
+    // The arguments: SwiftPM's, then the module cache, then the manifest, last.
+    const toolchain = { developerDir: environment.developerDir, architecture: environment.architecture, minimum: '14.0' };
+    const list = manifests.manifestArguments('/w/Proj/Packages/Kit/Package.swift', manifests.readToolsVersion('// swift-tools-version:5.9'), toolchain, '/cache');
+    const after = (flag) => list[list.indexOf(flag) + 1];
+    report(list[list.length - 1] === '/w/Proj/Packages/Kit/Package.swift' && list[list.length - 3] === '-module-cache-path' && list[list.length - 2] === '/cache'
+        && after('-swift-version') === '5' && after('-package-description-version') === '5.9.0' && after('-target') === `${environment.architecture}-apple-macosx14.0`
+        && after('-module-name') === 'main' && list.includes(manifestAPI),
+        "a manifest's arguments: SwiftPM's, with its language and package-description versions, then the module cache, then the manifest, last", list.slice(-6).join(' '));
+    const target = manifests.manifestTarget('/w/Proj', path.join('Packages', 'Kit'), '// swift-tools-version:5.9', toolchain, '/cache');
+    report(target !== undefined && target.name === 'Packages/Kit/Package.swift' && JSON.stringify(target.sources) === JSON.stringify(['/w/Proj/Packages/Kit/Package.swift'])
+        && target.notBuildable === true && target.dependencies.length === 0 && target.platform === 'macOS'
+        && manifests.manifestTarget('/w/Proj', 'Bad', '// a comment first', toolchain, '/cache') === undefined,
+        "a manifest's target is named by its folder and file, holds the manifest alone and is not buildable; a line SwiftPM refuses gets none", target && target.name);
+}
+
+/**
+ * Manifests at three tools versions, a macro package's and one with an error, served to the real SourceKit-LSP with the
+ * targets the module makes: nothing prepared or indexed before a file is opened, then answers, no diagnostics but the
+ * error, `swiftc -typecheck` in agreement, and nothing written into the package folders.
+ */
+async function checkManifestsServed(environment) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-build-server-manifests-')));
+    const workspace = path.join(root, 'Work');
+    const storage = path.join(root, 'storage');
+    const moduleCache = path.join(storage, 'ModuleCache');
+    const plain = (name, tools) => `// swift-tools-version: ${tools}\nimport PackageDescription\n\nlet package = Package(\n    name: "${name}",\n    products: [.library(name: "${name}", targets: ["${name}"])],\n    targets: [.target(name: "${name}")]\n)\n`;
+    const cases = [
+        { folder: 'Kit57', text: plain('Kit57', '5.7') },
+        { folder: 'Kit60', text: plain('Kit60', '6.0') },
+        { folder: path.join('Packages', 'Kit62'), text: plain('Kit62', '6.2') },
+        { folder: 'Macros', text: '// swift-tools-version: 6.0\nimport PackageDescription\nimport CompilerPluginSupport\n\nlet package = Package(\n    name: "Macros",\n    platforms: [.macOS(.v13)],\n    targets: [.macro(name: "MacrosPlugin", dependencies: [])]\n)\n' },
+        { folder: 'Broken', text: `${plain('Broken', '6.0')}let wrong: Int = "text"\n`, error: true }
+    ];
+    const toolchain = manifests.manifestToolchain(environment.developerDir, environment.architecture);
+    for (const entry of cases) {
+        entry.manifest = path.join(workspace, entry.folder, 'Package.swift');
+        fs.mkdirSync(path.dirname(entry.manifest), { recursive: true });
+        fs.writeFileSync(entry.manifest, entry.text);
+        entry.target = manifests.manifestTarget(workspace, entry.folder, entry.text.split('\n')[0], toolchain, moduleCache);
+    }
+    const before = filesUnder(workspace);
+    report(cases.every((entry) => entry.target && entry.target.notBuildable === true && entry.target.sources.length === 1 && entry.target.sources[0] === entry.manifest),
+        "each manifest's target holds the manifest alone and is not buildable", cases.map((entry) => entry.target && entry.target.name).join(', '));
+    const checked = cases.map((entry) => spawnSync('xcrun', ['swiftc', '-typecheck', ...entry.target.compilerArguments], { cwd: path.dirname(entry.manifest), encoding: 'utf8' }).status);
+    report(cases.every((entry, index) => (checked[index] === 0) !== Boolean(entry.error)), "swiftc -typecheck passes with each target's arguments, and fails for the manifest with an error",
+        cases.map((entry, index) => `${entry.folder}: exit ${checked[index]}`).join(', '));
+
+    const prepared = [];
+    const server = await startBuildServer({ projectDir: workspace, targets: cases.map((entry) => entry.target) }, {
+        version: '0.0.0-check', indexStorePath: path.join(storage, 'index-store'), indexDatabasePath: path.join(storage, 'index-db'),
+        prepare: async (names) => { prepared.push(...names); }, logger: () => undefined
+    });
+    const languageServer = new LanguageServer(environment.sourcekitLSP, { cwd: workspace, env: { ...process.env, XDG_DATA_HOME: server.dataHome } });
+    const rootUri = pathToFileURL(workspace).href;
+    // Index units whose bytes name a manifest: what the background index made of one.
+    const unitsNamingManifests = () => {
+        const units = path.join(storage, 'index-store', 'v5', 'units');
+        return fs.existsSync(units) ? fs.readdirSync(units).filter((name) => fs.readFileSync(path.join(units, name)).includes(Buffer.from('Package.swift'))).length : 0;
+    };
+    try {
+        await languageServer.request('initialize', {
+            processId: process.pid, rootUri, rootPath: workspace, workspaceFolders: [{ uri: rootUri, name: 'Work' }],
+            initializationOptions: { backgroundIndexing: true, backgroundPreparationMode: 'enabled' },
+            capabilities: {
+                general: { positionEncodings: ['utf-16'] },
+                textDocument: { publishDiagnostics: { relatedInformation: true }, diagnostic: { dynamicRegistration: true, relatedDocumentSupport: true }, hover: { contentFormat: ['markdown', 'plaintext'] } },
+                workspace: { workspaceFolders: true, configuration: true, diagnostics: { refreshSupport: true } },
+                window: { workDoneProgress: true }
+            }
+        });
+        languageServer.notify('initialized', {});
+        // Untagged, the background index asked to prepare every manifest and indexed one within 15 s (measured).
+        await sleep(15000);
+        report(prepared.length === 0 && unitsNamingManifests() === 0, 'before a file is opened, SourceKit-LSP prepares no manifest and its background index takes none',
+            `${prepared.length} prepared; ${unitsNamingManifests()} unit(s)`);
+        for (const entry of cases) {
+            const uri = pathToFileURL(entry.manifest).href;
+            languageServer.notify('textDocument/didOpen', { textDocument: { uri, languageId: 'swift', version: 1, text: entry.text } });
+            entry.messages = [];
+            for (let attempt = 0; attempt < (entry.error ? 40 : 6); attempt += 1) {
+                const pulled = await languageServer.request('textDocument/diagnostic', { textDocument: { uri } }, 60000).catch(() => undefined);
+                entry.messages = ((pulled && pulled.items) || []).map((item) => item.message);
+                if (entry.messages.length > 0) { break; }
+                await sleep(500);
+            }
+            const place = positionOf(entry.manifest, 'Package(', 2);
+            const hover = await languageServer.request('textDocument/hover', { textDocument: { uri }, position: place }, 60000).catch(() => undefined);
+            entry.hover = hover && hover.contents ? (typeof hover.contents === 'string' ? hover.contents : hover.contents.value || '') : '';
+        }
+        report(cases.every((entry) => /class Package/.test(entry.hover)), 'once opened, each manifest has a hover result on Package(', cases.filter((entry) => !/class Package/.test(entry.hover)).map((entry) => entry.folder).join(', '));
+        report(cases.every((entry) => (entry.error ? entry.messages.some((message) => /cannot convert value of type 'String'/i.test(message)) : entry.messages.length === 0)),
+            "no diagnostics but the error of the manifest that has one", cases.map((entry) => `${entry.folder}: ${entry.messages.join(' | ') || 'none'}`).join('; ').slice(0, 300));
+        const after = filesUnder(workspace);
+        report(JSON.stringify(after) === JSON.stringify(before), 'nothing comes into the package folders', after.filter((file) => !before.includes(file)).join(', '));
+    } finally {
+        await languageServer.stop().catch(() => undefined);
+        await server.dispose();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
 }
 
 async function main() {
@@ -352,6 +508,8 @@ async function main() {
     }
 
     await checkSharedFile(environment);
+    checkManifestRules(environment);
+    await checkManifestsServed(environment);
 
     if (failures > 0) {
         console.log(`        work folder kept in ${root}`);

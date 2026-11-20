@@ -7,7 +7,9 @@
  *   starting, started, start failed, stop, kill   the client's life, with the number of the start
  *   view                                           each target's sources, tags and dependencies, and what its
  *                                                  arguments say (`fromXcode`: they name a working directory, which
- *                                                  only arguments read from Xcode's build output do)
+ *                                                  only arguments read from Xcode's build output do); the targets
+ *                                                  tagged `not-buildable` (a package's manifest) apart, as
+ *                                                  `notBuildable`, with their whole arguments
  *   notice                                         a buildTarget/didChange, with its time
  *   sent                                           a notification VSXcode's client sends the server, with its time
  *   prepare asked, prepare answered                a buildTarget/prepare of the stand-in's own
@@ -89,13 +91,17 @@ module.exports = function standIn({ record, options, repo, root }) {
             return Promise.resolve();
         }
 
-        /** Asks the build server to prepare every target, as SourceKit-LSP does before it type-checks, or those named. */
+        /**
+         * Asks the build server to prepare every target, as SourceKit-LSP does before it type-checks, or those named.
+         * Every target leaves out those tagged `not-buildable`, which SourceKit-LSP does not prepare by itself (measured).
+         */
         prepare(names) {
             const asked = Date.now();
             record('language', { what: 'prepare asked', names });
             this.connection.sendRequest('workspace/buildTargets', {})
                 .then(({ targets }) => this.connection.sendRequest('buildTarget/prepare', {
-                    targets: targets.filter((target) => !names || names.includes(target.displayName)).map((target) => target.id)
+                    targets: targets.filter((target) => (names ? names.includes(target.displayName) : !(target.tags || []).includes('not-buildable')))
+                        .map((target) => target.id)
                 }))
                 .then(() => record('language', { what: 'prepare answered', ms: Date.now() - asked, names }),
                     (error) => record('language', { what: 'prepare failed', error: String(error) }));
@@ -147,12 +153,17 @@ module.exports = function standIn({ record, options, repo, root }) {
             const { targets } = await this.connection.sendRequest('workspace/buildTargets', {});
             const { items } = await this.connection.sendRequest('buildTarget/sources', { targets: targets.map((target) => target.id) });
             const seen = [];
+            const apart = [];
             for (const [index, target] of targets.entries()) {
                 const sources = items[index].sources.map((source) => source.uri);
                 const answer = sources.length === 0 ? undefined : await this.connection.sendRequest('textDocument/sourceKitOptions', {
                     textDocument: { uri: sources[0] }, target: target.id, language: 'swift'
                 });
                 const list = answer ? answer.compilerArguments : [];
+                if ((target.tags || []).includes('not-buildable')) {
+                    apart.push({ name: target.displayName, sources: sources.map(named), tags: target.tags, moduleCache: after(list, '-module-cache-path'), arguments: list });
+                    continue;
+                }
                 seen.push({
                     name: target.displayName,
                     sources: sources.map(named),
@@ -167,7 +178,7 @@ module.exports = function standIn({ record, options, repo, root }) {
                     ...(options.fullArguments ? { arguments: list } : {})
                 });
             }
-            record('language', { what: 'view', targets: seen });
+            record('language', { what: 'view', targets: seen, notBuildable: apart });
         }
 
         async stop() {

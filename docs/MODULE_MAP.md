@@ -145,6 +145,10 @@ src/
 │   │                              model: a target the selected scheme builds before the others, then one a
 │   │                              build has compiled, among those the selected target, else the first by
 │   │                              name; the others keep it among their arguments (no vscode import)
+│   ├── packageManifests.ts      — the manifests of the workspace's packages as targets of their own, not buildable:
+│   │                              the tools-version line as SwiftPM reads it, the language mode, PackageDescription's
+│   │                              minimum, SwiftPM's arguments for a manifest, the package folders the walk found
+│   │                              and the events that may change them (no vscode import)
 │   ├── packageSchemes.ts        — a local package's own schemes for a file of it that nothing serves: the package a
 │   │                              file lies in, the candidates in order, what a build of one said (built, refused,
 │   │                              failed), the drops per file and the lines said once (no vscode import)

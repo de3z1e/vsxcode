@@ -478,6 +478,71 @@ function swiftExtensionExclusions() {
         'a window in package mode takes out the entries an in-memory window wrote', order.join(', '));
 }
 
+// ── The manifests of the workspace's packages ──
+
+function packageManifests() {
+    console.log("the manifests of the workspace's packages");
+    const manifest = (tools, name, body = '') => `// swift-tools-version: ${tools}\nimport PackageDescription\n\nlet package = Package(name: "${name}")\n${body}`;
+    const workspace = makeWorkspace();
+    workspace.write('Packages/Kit/Package.swift', manifest('5.9', 'Kit'));
+    workspace.write('Packages/Other/Package.swift', manifest('6.0', 'Other'));
+    workspace.write('Packages/Bad/Package.swift', '// a comment first\nimport PackageDescription\n');
+    workspace.write('.build/checkouts/Dependency/Package.swift', manifest('5.9', 'Dependency'));
+    workspace.write('node_modules/tool/Package.swift', manifest('5.9', 'Tool'));
+    // A package folder inside the app's synchronized folder: the app's target holds its manifest among its sources.
+    workspace.write('SyncApp/Inner/Package.swift', manifest('5.9', 'Inner'));
+    const REFRESHED = '\\[manifests\\]: build graph refreshed';
+    const results = runSteps(workspace, [
+        /* 0 */ { kind: 'activate', untilLog: "serves .* from VSXcode's build server", timeoutMs: 120000 },
+        /* 1 */ { kind: 'fire', glob: '**/*', event: 'create', relative: 'Packages/New/Package.swift', write: { relative: 'Packages/New/Package.swift', contents: manifest('6.2', 'New') }, untilLog: REFRESHED, timeoutMs: 10000 },
+        /* 2 */ { kind: 'fire', glob: '**/*', event: 'delete', relative: 'Packages/Other/Package.swift', remove: 'Packages/Other/Package.swift', untilLog: REFRESHED, timeoutMs: 10000 },
+        /* 3 */ { kind: 'fire', glob: '**/*', event: 'change', relative: 'Packages/Kit/Package.swift', write: { relative: 'Packages/Kit/Package.swift', contents: manifest('6.0', 'Kit') }, untilLog: REFRESHED, timeoutMs: 10000 },
+        // Saved with its first line as it was: nothing to serve anew.
+        /* 4 */ { kind: 'fire', glob: '**/*', event: 'change', relative: 'Packages/Kit/Package.swift', write: { relative: 'Packages/Kit/Package.swift', contents: manifest('6.0', 'Kit', '// saved\n') } },
+        /* 5 */ { kind: 'wait', ms: 1500 },
+        /* 6 */ { kind: 'prepare', targets: ['Packages/Kit/Package.swift'] },
+        /* 7 */ { kind: 'wait', ms: 1500 }
+    ], { languageClient: {} });
+    noCrash(results, "the packages' manifests");
+    const lastView = (result) => events(result || {}, 'view').slice(-1)[0];
+    const manifestsIn = (result) => (lastView(result) || {}).notBuildable || [];
+    const names = (result) => manifestsIn(result).map((entry) => entry.name).join(', ');
+    const versions = (result, name) => {
+        const entry = manifestsIn(result).find((each) => each.name === name);
+        const list = (entry && entry.arguments) || [];
+        return `${list[list.indexOf('-swift-version') + 1]} ${list[list.indexOf('-package-description-version') + 1]}`;
+    };
+    const notices = (result) => events(result || {}, 'notice').length;
+    const atStart = lastView(results[0]) || {};
+    const kit = manifestsIn(results[0]).find((entry) => entry.name === 'Packages/Kit/Package.swift') || {};
+    const caches = new Set([...(atStart.targets || []), ...manifestsIn(results[0])].map((entry) => entry.moduleCache));
+    report(names(results[0]) === 'Packages/Kit/Package.swift, Packages/Other/Package.swift' && manifestsIn(results[0]).every((entry) => (entry.tags || []).includes('not-buildable'))
+        && JSON.stringify(kit.sources) === JSON.stringify(['Packages/Kit/Package.swift']) && versions(results[0], 'Packages/Kit/Package.swift') === '5 5.9.0'
+        && versions(results[0], 'Packages/Other/Package.swift') === '6 6.0.0' && caches.size === 1 && !caches.has(undefined),
+        "in in-memory mode the model holds a target per package folder, tagged not-buildable, holding its manifest, with SwiftPM's language and package-description versions and the workspace's module cache; none under .build or node_modules, none for a first line SwiftPM refuses",
+        `${names(results[0])}; ${versions(results[0], 'Packages/Kit/Package.swift')}; ${caches.size} cache(s)`);
+    report(logLinesOf([results[0]], '[manifests] serves 2 package manifest(s): Packages/Kit/Package.swift (tools 5.9.0), Packages/Other/Package.swift (tools 6.0.0)').length === 1
+        && logLinesOf(results, '[manifests] Packages/Bad/Package.swift gets no target: its first line is no tools version SwiftPM reads').length === 1,
+        "the log names the manifests served, and once the one whose first line SwiftPM refuses");
+    const app = (atStart.targets || []).find((entry) => entry.name === 'SyncApp') || {};
+    report((app.sources || []).includes(path.join('SyncApp', 'Inner', 'Package.swift')) && !names(results[0]).includes('SyncApp/Inner')
+        && logLinesOf(results, '[manifests] SyncApp/Inner/Package.swift gets no target: SyncApp holds it among its sources').length === 1,
+        "a manifest a target of the project holds among its sources stays that target's, and the log says so once", (app.sources || []).join(', '));
+    report(logLinesOf([results[0]], `serves ${path.basename(workspace.root)} from VSXcode's build server: ${(atStart.targets || []).length} target(s)`).length === 1,
+        "the log's count of the targets served leaves the manifests out, as before", `${(atStart.targets || []).length} target(s)`);
+    report(notices(results[1]) === 1 && names(results[1]) === 'Packages/Kit/Package.swift, Packages/New/Package.swift, Packages/Other/Package.swift' && versions(results[1], 'Packages/New/Package.swift') === '6 6.2.0',
+        'a Package.swift that appears brings its target, with one notice', `${notices(results[1])} notice(s); ${names(results[1])}`);
+    report(notices(results[2]) === 1 && names(results[2]) === 'Packages/Kit/Package.swift, Packages/New/Package.swift',
+        'one that goes takes its target out, with one notice', `${notices(results[2])} notice(s); ${names(results[2])}`);
+    report(notices(results[3]) === 1 && versions(results[3], 'Packages/Kit/Package.swift') === '6 6.0.0',
+        "a changed tools-version line changes the manifest's arguments, with one notice", `${notices(results[3])} notice(s); ${versions(results[3], 'Packages/Kit/Package.swift')}`);
+    report(notices(results[4]) + notices(results[5]) === 0 && logLinesOf(results.slice(4, 6), '[manifests]: build graph refreshed').length === 0,
+        'a manifest saved with its first line as it was brings no refresh and no notice');
+    const answered = [...events(results[6], 'prepare answered'), ...events(results[7], 'prepare answered')];
+    report(answered.length === 1 && answered[0].ms < 1000 && logLinesOf(results, 'background build started').length === 0 && results.every((result) => typed(result, 'shell').length === 0),
+        'with nothing built, a request naming only a manifest is answered at once and starts no build', `${answered.map((answer) => `${answer.ms} ms`).join(', ') || 'no answer'}`);
+}
+
 function cleanDerivedData() {
     console.log('Clean DerivedData');
     // The command lists the scheme folders under the real DerivedData base: with the fixture's own there, the answers
@@ -2088,6 +2153,7 @@ function main() {
         projectFile();
         coreData();
         swiftExtensionExclusions();
+        packageManifests();
         cleanDerivedData();
         editorBuilds();
         schemeNotBuiltForTesting();

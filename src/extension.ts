@@ -72,6 +72,7 @@ import type { LanguageMode, LanguageModeDecision, LanguageToolchain } from './ut
 import { updateBuildSetting } from './writers/projectEdit';
 import { createSwiftFileWatcher, reconcileSwiftFiles } from './sync/swiftFileSync';
 import { OPAQUE_DIR_EXTENSIONS, RECONCILE_SKIP_DIRS, canonicalPath, enqueueWrite, walkTargetDirectory } from './sync/pbxprojSync';
+import { isPackageManifest, packageEventOf, packageFolders } from './buildServer/packageManifests';
 import { createDataModelWatcher, reconcileDataModels } from './sync/dataModelSync';
 import { SwiftFormatProvider } from './providers/swiftFormatProvider';
 import { CodeQualityWebviewProvider } from './providers/codeQualityWebviewProvider';
@@ -1447,10 +1448,11 @@ export function activate(context: vscode.ExtensionContext): void {
         exclusionsChain = exclusionsChain.then(async () => {
             const due = (): boolean => languageMode === 'in-memory' && ownClientRuns && workspaceManaged && vscode.extensions.getExtension(SWIFT_EXTENSION_ID) !== undefined;
             if (!due()) { return; }
-            const manifests = await walkTargetDirectory(projectRoot, (name, isDirectory) => !isDirectory && name === 'Package.swift');
+            // The same package folders the language support serves the manifests of.
+            const folders = packageFolders(projectRoot, await walkTargetDirectory(projectRoot, isPackageManifest));
             // Read again after the walk: the mode can have ended, or the start failed, meanwhile.
             if (!due()) { return; }
-            const { entries, leftOut } = wantedEntries(projectRoot, manifests.map((file) => path.relative(projectRoot, path.dirname(file))));
+            const { entries, leftOut } = wantedEntries(projectRoot, folders);
             for (const { folder, why: reason } of leftOut) {
                 if (!leftOutSaid.has(folder)) {
                     leftOutSaid.add(folder);
@@ -1485,18 +1487,12 @@ export function activate(context: vscode.ExtensionContext): void {
     let exclusionsTimer: ReturnType<typeof setTimeout> | undefined;
     let exclusionsSince: number | undefined;
     const packageFoldersMayHaveChanged = (changedPath: string, kind: 'created' | 'changed' | 'deleted'): void => {
-        if (kind === 'changed' || languageMode !== 'in-memory') { return; }
-        const parts = path.relative(projectRoot, changedPath).split(path.sep);
-        if (parts[0] === '..' || parts.some((part) => part.startsWith('.') || RECONCILE_SKIP_DIRS.has(part) || OPAQUE_DIR_EXTENSIONS.has(path.extname(part).toLowerCase()))) { return; }
-        const name = parts[parts.length - 1];
-        let folder = false;
-        if (kind === 'created') {
-            try { folder = fs.statSync(changedPath).isDirectory(); } catch { folder = false; }
-        } else {
-            // A deleted folder can't be told from a file: one without an extension counts.
-            folder = path.extname(name) === '';
-        }
-        if (name !== 'Package.swift' && !folder) { return; }
+        if (languageMode !== 'in-memory') { return; }
+        // Only the set of package folders matters here, not a manifest's text.
+        const event = packageEventOf(path.relative(projectRoot, changedPath), kind, () => {
+            try { return fs.statSync(changedPath).isDirectory(); } catch { return false; }
+        }, (name) => RECONCILE_SKIP_DIRS.has(name) || OPAQUE_DIR_EXTENSIONS.has(path.extname(name).toLowerCase()));
+        if (event !== 'folders') { return; }
         const now = Date.now();
         exclusionsSince ??= now;
         if (exclusionsTimer) { clearTimeout(exclusionsTimer); }

@@ -795,10 +795,12 @@ const SCENARIOS = [
             const entryWrites = (result) => of(result, 'setting').filter((event) => event.key === EXCLUDE);
             const restarts = (result) => of(result, 'command').filter((event) => event.id === 'swift.restartLSPServer');
             const MINE = '**/Packages/Kit/**';
+            // The settings pass ends with the restart its changed arguments bring, after the entries and their memory.
+            const PASSED = { kind: 'activate', untilLog: 'destination arguments changed; restarting the language server', timeoutMs: 120000 };
 
             // The entry and the memory of it, as an in-memory window left them; the arguments change in this pass.
             const marked = prepared({ [EXCLUDE]: { [MINE]: true, '**/Vendor/**': true } }, { [EXCLUSIONS_KEY]: [MINE] });
-            const [back] = runPackage(marked, [{ kind: 'activate' }]);
+            const [back] = runPackage(marked, [PASSED]);
             checkNoCrash(back, expect);
             const keys = swiftSettings(back);
             expect.that(entryWrites(back).length === 1 && JSON.stringify(entryWrites(back)[0].value) === JSON.stringify({ '**/Vendor/**': true }),
@@ -810,19 +812,19 @@ const SCENARIOS = [
 
             // Nothing remembered: the user's own entries are left, and the pass is as before.
             const theirs = prepared({ [EXCLUDE]: { [MINE]: true } }, undefined);
-            const [left] = runPackage(theirs, [{ kind: 'activate' }]);
+            const [left] = runPackage(theirs, [PASSED]);
             checkNoCrash(left, expect);
             expect.that(entryWrites(left).length === 0 && restarts(left).length >= 1, `entries VSXcode did not write were updated, or the pass did not restart: ${JSON.stringify(entryWrites(left))}`);
 
             // An entry the user changed is theirs now: left, and no longer remembered.
             const changed = prepared({ [EXCLUDE]: { [MINE]: false } }, { [EXCLUSIONS_KEY]: [MINE] });
-            const [forgot] = runPackage(changed, [{ kind: 'activate' }]);
+            const [forgot] = runPackage(changed, [PASSED]);
             checkNoCrash(forgot, expect);
             expect.that(entryWrites(forgot).length === 0 && !(EXCLUSIONS_KEY in stored(changed)), `an entry the user set to false was updated, or still remembered`);
 
             // A removal VS Code refuses: the memory stays, for the next pass.
             const refused = prepared({ [EXCLUDE]: { [MINE]: true } }, { [EXCLUSIONS_KEY]: [MINE] });
-            const [kept] = runPackage(refused, [{ kind: 'activate' }], { failingSettings: [EXCLUDE] });
+            const [kept] = runPackage(refused, [PASSED], { failingSettings: [EXCLUDE] });
             checkNoCrash(kept, expect);
             expect.that(JSON.stringify(stored(refused)[EXCLUSIONS_KEY]) === JSON.stringify([MINE]), 'a removal that was refused cleared the memory of the entries');
             expect.that(logLines(kept, `could not write ${EXCLUDE}`).length >= 1, 'the log does not say that the removal was refused');
@@ -830,7 +832,7 @@ const SCENARIOS = [
             // Over a Package.swift of the user's own no settings pass runs: the entries go at activation.
             const own = prepared({ [EXCLUDE]: { [MINE]: true } }, { [EXCLUSIONS_KEY]: [MINE] });
             fs.writeFileSync(path.join(own.root, 'Package.swift'), '// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(name: "Theirs")\n');
-            const [ownResult] = runPackage(own, [{ kind: 'activate' }]);
+            const [ownResult] = runPackage(own, [{ kind: 'activate', untilLog: 'package mode over a Package.swift VSXcode did not write: removed', timeoutMs: 120000 }]);
             checkNoCrash(ownResult, expect);
             expect.that(entryWrites(ownResult).length === 1 && entryWrites(ownResult)[0].removed === true && !(EXCLUSIONS_KEY in stored(own))
                 && !swiftSettings(ownResult).includes('swift.buildArguments'),

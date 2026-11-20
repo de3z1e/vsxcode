@@ -26,7 +26,9 @@ import type { EditorBuildAction } from '../generators/buildTasks';
 import { applyRecord, createArgumentsStore, createDriverReader, emptyRecord, packageTargets, productsFolderOf, translationFingerprint } from '../buildServer/xcodeArguments';
 import type { ArgumentsRecord, ModelTarget } from '../buildServer/xcodeArguments';
 import { startBuildServer } from '../buildServer/server';
-import type { BuildServer, BuildServerModel } from '../buildServer/server';
+import type { BuildServer, BuildServerModel, BuildServerTarget } from '../buildServer/server';
+import { MANIFEST_NAME, isPackageManifest, manifestFirstLine, manifestTarget, manifestTargetName, manifestToolchain, packageEventOf, packageFolders, readToolsVersion } from '../buildServer/packageManifests';
+import { OPAQUE_DIR_EXTENSIONS, RECONCILE_SKIP_DIRS, walkTargetDirectory } from '../sync/pbxprojSync';
 import {
     currentCoreDataSources, derivedSourcesPathForWorkspace, generateCoreDataClasses, pruneStaleDerivedSources, workspaceKey, writeWorkspaceMarker
 } from '../utils/coreDataCodegen';
@@ -408,6 +410,63 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     const derivedData = editorDerivedDataPath(root);
     const moduleCachePath = path.join(indexRoot, 'ModuleCache');
     const hostArchitecture = os.arch() === 'x64' ? 'x86_64' : 'arm64';
+
+    // The manifests of the workspace's packages: a target each, not buildable, with the arguments SwiftPM checks one with.
+    const manifestTool = manifestToolchain(options.developerDir, hostArchitecture);
+    /** The walk's skipped folders, for the events it would not reach either. */
+    const skipsFolder = (name: string): boolean => RECONCILE_SKIP_DIRS.has(name) || OPAQUE_DIR_EXTENSIONS.has(path.extname(name).toLowerCase());
+    const walkManifests = async (): Promise<string[]> => packageFolders(root, await walkTargetDirectory(root, isPackageManifest));
+    /** Begun here, beside the start's other reads; the first model waits for it, so it holds the manifests from the start. */
+    const manifestsWalked = walkManifests().catch((): string[] => []);
+    /** The package folders, relative to the workspace folder. */
+    let manifestFolders: string[] = [];
+    /** Each package folder's first manifest line when the model was last computed: a save that keeps it changes nothing. */
+    let servedLines = new Map<string, string | undefined>();
+    /** The names of the manifests' targets in the model: a request naming only these needs no build. */
+    let manifestNames = new Set<string>();
+    let manifestsLogged = '';
+    /** The manifests' targets for a model whose other targets are given: after the rule for shared files, which never weighs them. */
+    const manifestTargetsFor = (others: readonly BuildServerTarget[]): BuildServerTarget[] => {
+        const taken = new Set(others.map((target) => target.name));
+        // A manifest a project target holds stays that target's: the manifests never change which target keeps a file.
+        const held = new Map(others.flatMap((target) => target.sources.map((source): [string, string] => [pathKey(source), target.name])));
+        const lines = new Map<string, string | undefined>();
+        const made: BuildServerTarget[] = [];
+        const described: string[] = [];
+        for (const folder of manifestFolders) {
+            const line = manifestFirstLine(path.join(root, folder, MANIFEST_NAME));
+            lines.set(folder, line);
+            if (line === undefined) {
+                // Gone since the walk: the next walk leaves its folder out.
+                continue;
+            }
+            const tools = readToolsVersion(line);
+            const target = tools ? manifestTarget(root, folder, line, manifestTool, moduleCachePath) : undefined;
+            if (!tools || !target) {
+                note(`[manifests] ${manifestTargetName(folder)} gets no target: its first line is no tools version SwiftPM reads`);
+                continue;
+            }
+            if (taken.has(target.name)) {
+                note(`[manifests] ${target.name} gets no target: a target of the project has that name`);
+                continue;
+            }
+            const holder = held.get(pathKey(target.sources[0]));
+            if (holder !== undefined) {
+                note(`[manifests] ${target.name} gets no target: ${holder} holds it among its sources`);
+                continue;
+            }
+            made.push(target);
+            described.push(`${target.name} (tools ${tools.major}.${tools.minor}.${tools.patch})`);
+        }
+        servedLines = lines;
+        manifestNames = new Set(made.map((target) => target.name));
+        const summary = described.join(', ');
+        if (summary !== manifestsLogged) {
+            manifestsLogged = summary;
+            log(`[manifests] serves ${made.length} package manifest(s)${made.length > 0 ? `: ${summary}` : ''}`);
+        }
+        return made;
+    };
     const recorded = createArgumentsStore(indexRoot, workspaceKey(root), log);
     /** Counts the builds whose lines changed a record: what was read from the disk for a record holds until then. */
     let recordings = 0;
@@ -738,10 +797,12 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             selected: selection.targetName,
             inScheme: schemes.selectedTargets(selection.schemeName)
         });
-        keeperOf = new Map(targets.flatMap((target) => target.sources.map((source): [string, string] => [pathKey(source), target.name])));
-        return { model: { projectDir: root, targets: [...targets] }, destination: selection.destination, pending: classes.pending };
+        const all: BuildServerTarget[] = [...targets, ...manifestTargetsFor(targets)];
+        keeperOf = new Map(all.flatMap((target) => target.sources.map((source): [string, string] => [pathKey(source), target.name])));
+        return { model: { projectDir: root, targets: all }, destination: selection.destination, pending: classes.pending };
     };
 
+    manifestFolders = await manifestsWalked;
     const first = await computeModel(false);
     standIns.started(standInTargets);
     const servedFromXcode = fromXcode;
@@ -889,6 +950,10 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         indexDatabasePath: path.join(indexRoot, 'index-db'),
         prepare: async (names) => {
             requestCount += 1;
+            // A manifest needs no build: a request naming only manifests is answered at once and starts nothing.
+            if (names.length > 0 && names.every((name) => manifestNames.has(name))) {
+                return;
+            }
             // With another scheme in front, only a request for its target is that scheme's: the others are the
             // selected scheme's, whose stamp answers them, or targets nobody looks at.
             const other = front;
@@ -1004,7 +1069,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         started.registerFeature(activeDocument);
         await started.start();
         serving = true;
-        log(`[language] sourcekit-lsp (process ${started.serverProcess?.pid ?? 'unknown'}) serves ${workspaceFolder.name} from VSXcode's build server: ${first.model.targets.length} target(s)${servedFromXcode > 0 ? `, ${servedFromXcode} with Xcode's arguments` : ''} for ${first.destination}, Swift ${toolchain.swiftVersion}; formatting left to VSXcode: ${leftOut.join(', ') || 'nothing to leave out'}`);
+        log(`[language] sourcekit-lsp (process ${started.serverProcess?.pid ?? 'unknown'}) serves ${workspaceFolder.name} from VSXcode's build server: ${first.model.targets.filter((target) => !target.notBuildable).length} target(s)${servedFromXcode > 0 ? `, ${servedFromXcode} with Xcode's arguments` : ''} for ${first.destination}, Swift ${toolchain.swiftVersion}; formatting left to VSXcode: ${leftOut.join(', ') || 'nothing to leave out'}`);
         started.onDidChangeState((event) => {
             if (serving && event.newState === library.State.Running) {
                 log(`[language] sourcekit-lsp is running again (process ${started.serverProcess?.pid ?? 'unknown'})`);
@@ -1073,7 +1138,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                     preparing.changed();
                 }
                 builtFrom = translation;
-                log(`[language] ${reason}: build graph refreshed, ${model.targets.length} target(s)${fromXcode > 0 ? `, ${fromXcode} with Xcode's arguments` : ''}, ${differed ? 'changed' : 'unchanged'}`);
+                log(`[language] ${reason}: build graph refreshed, ${model.targets.filter((target) => !target.notBuildable).length} target(s)${fromXcode > 0 ? `, ${fromXcode} with Xcode's arguments` : ''}, ${differed ? 'changed' : 'unchanged'}`);
                 lookAtFront();
             } catch (error) {
                 log(`[language] ${reason}: the build graph was not refreshed: ${messageOf(error)}`);
@@ -1111,9 +1176,53 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
 
         let diskTimer: ReturnType<typeof setTimeout> | undefined;
         let diskSince: number | undefined;
+        // A package folder that may have come or gone brings a walk, a saved manifest a read of its first line; either
+        // brings a refresh only where what the model holds differs.
+        let manifestTimer: ReturnType<typeof setTimeout> | undefined;
+        let manifestSince: number | undefined;
+        let walkDue = false;
+        /** Counts the walks begun: one that ends after a later one began leaves the list to that later one. */
+        let walksBegun = 0;
+        const manifestsMayHaveChanged = (event: 'folders' | 'manifest'): void => {
+            walkDue ||= event === 'folders';
+            const now = Date.now();
+            manifestSince ??= now;
+            if (manifestTimer) {
+                clearTimeout(manifestTimer);
+            }
+            manifestTimer = setTimeout(() => {
+                manifestTimer = undefined;
+                manifestSince = undefined;
+                const walk = walkDue;
+                walkDue = false;
+                const walkNumber = walk ? (walksBegun += 1) : walksBegun;
+                void (async () => {
+                    const found = walk ? await walkManifests() : manifestFolders;
+                    if (stopped || walkNumber !== walksBegun) {
+                        return;
+                    }
+                    const differs = found.join('\n') !== manifestFolders.join('\n')
+                        || found.some((folder) => manifestFirstLine(path.join(root, folder, MANIFEST_NAME)) !== servedLines.get(folder));
+                    manifestFolders = found;
+                    if (differs) {
+                        void refresh('[manifests]');
+                    }
+                })().catch((error) => log(`[manifests] ${messageOf(error)}`));
+            }, Math.max(0, Math.min(DISK_QUIET_MS, manifestSince + DISK_CAP_MS - now)));
+        };
         const diskChanged = (changed: string, kind: 'created' | 'changed' | 'deleted'): void => {
             if (stopped) {
                 return;
+            }
+            const packageEvent = packageEventOf(path.relative(root, changed), kind, () => {
+                try {
+                    return fs.statSync(changed).isDirectory();
+                } catch {
+                    return false;
+                }
+            }, skipsFolder);
+            if (packageEvent) {
+                manifestsMayHaveChanged(packageEvent);
             }
             if (changesSchemes(changed)) {
                 // Before the filter below: a user's own schemes lie under xcuserdata.
@@ -1203,6 +1312,9 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                 stopped = true;
                 if (diskTimer) {
                     clearTimeout(diskTimer);
+                }
+                if (manifestTimer) {
+                    clearTimeout(manifestTimer);
                 }
                 if (catalogTimer) {
                     clearTimeout(catalogTimer);

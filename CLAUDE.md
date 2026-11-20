@@ -263,8 +263,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   hold (the fixture's target served twice under two names, each with a condition of its own, the probe file warning
   by the condition it sees): while both list it among their sources SourceKit-LSP takes the target whose name sorts
   first, and passed through VSXcode's rule (`src/buildServer/sharedSources.ts`) it is taken as the one target that
-  still lists it, the selected one or the one a build has compiled. Requires a full Xcode with Swift 6.4 or later;
-  **re-run after every Xcode upgrade**.
+  still lists it, the selected one or the one a build has compiled. And the manifests of a workspace's packages
+  (`src/buildServer/packageManifests.ts`): the tools-version line read as SwiftPM reads it (ten forms it accepts and
+  four it refuses, measured with `swift package tools-version`), the language mode by tools version, PackageDescription's
+  minimum macOS version read from its interface as `vtool -show-build` gives the library's, 10.15 where the interface
+  is missing, the package folders (relative, sorted, the root's left out) and the events that may change them, the
+  arguments (SwiftPM's, then the module cache, then the manifest) and the target (not buildable); then manifests at
+  tools 5.7, 6.0 and 6.2, a macro package's and one with an error, served to the real SourceKit-LSP: none is prepared or
+  indexed before a file is opened, each then has a hover result on `Package(` and no diagnostics but the error,
+  `swiftc -typecheck` agrees, and nothing comes into the package folders. Requires a full Xcode with Swift 6.4 or
+  later; **re-run after every Xcode upgrade**.
 - `npm run test:prepare` — Check when VSXcode builds for the editor and what a prepare request of SourceKit-LSP
   waits for. The compiled coordinator (`src/buildServer/prepare.ts`) runs with a build the check starts and ends by
   hand and with stamps the check keeps: with nothing built the first request waits for a build, the one for testing,
@@ -478,7 +486,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   synchronized folder getting hover, with the same server process; a killed server coming back and answering; a
   function added to the second target and used in the importing file resolving once a build of the editor's has ended;
   no `Package.swift`, `.build` or settings file in the folder; a file of the local package getting hover on a type
-  from the package's other file from VSXcode's own server; no `xcodebuild` left when the window closes while a
+  from the package's other file from VSXcode's own server, and its manifest one hover result on `Package(` from it;
+  no `xcodebuild` left when the window closes while a
   build of the editor's waits; SourceKit-LSP and the build server's folder gone after the window closes; the index
   and the editor's build folder under `~/Library/Developer/VSCode/Index`. A reopen, also with the message trace,
   where the stored selection lets the server start beside the workspace setup (the time to the first diagnostics is
@@ -570,7 +579,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   delete and one create of the folder) and one whose `Package.swift` goes, one write each; none without the Swift
   extension, and its appearing while the window is open brings them; a refused write logged and shown once with
   nothing remembered; a Generate command takes them out, and a walk that comes due after that writes none; a window
-  in package mode takes out what an in-memory window wrote. Nothing else is written in the workspace but the
+  in package mode takes out what an in-memory window wrote. The manifests of the workspace's packages: one target
+  each in the model, tagged `not-buildable`, holding the manifest, with SwiftPM's language and package-description
+  versions and the workspace's module cache, none under `.build` or `node_modules`, none for a first line SwiftPM
+  refuses, which the log names once, and none for a manifest the app's synchronized folder gives the app's target, which
+  keeps it and which the log names once; the log names the manifests served, and its count of the targets leaves them out
+  as before; a `Package.swift` that appears brings its target with one notice, one that goes takes it out, a changed
+  tools-version line changes its arguments, a save that keeps the line brings no refresh; with nothing built a request
+  naming only a manifest is answered at once and starts no build. Nothing else is written in the workspace but the
   project file's own edits. One case in package mode, with VSXcode's manifest in the folder: the
   same model must reach `Package.swift` as before. And the editor's folders of workspaces no longer opened, under a temp home so that none of the user's is touched: of trees planted under `Index` and `DerivedSources`, those whose marker is 31 days old with no process recorded or one that has ended are removed and the log names them, while one whose writer still runs, one 29 days old, one without a marker, one whose marker does not parse, one named otherwise than its marker's workspace, a link and the window's own stay; a folder a pass left behind goes; a second start in the window makes no second pass; a window in package mode removes nothing; and a window writes its Core Data tree's marker anew when it starts although its classes still stand. The other cases run under the real home, where the same pass runs: the check says at its end how many folders it removed there. Clean DerivedData offers what is under the real `~/Library/Developer/VSCode/DerivedData`,
   so the check makes an empty folder there for the fixture's scheme, picks that scheme, or the editor's own tree, by
