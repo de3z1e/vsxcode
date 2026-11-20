@@ -87,9 +87,22 @@ export function testPlanTargets(text: string, bundleName: string): string[] {
  * shared scheme and a user's of the same name are one, as for xcodebuild.
  */
 export function readSchemeFiles(bundle: string, user: string): Map<string, Set<string>> {
-    const bundleName = path.basename(bundle);
-    const projectFolder = path.dirname(bundle);
-    const folders = [path.join(bundle, 'xcshareddata', 'xcschemes'), path.join(bundle, 'xcuserdata', `${user}.xcuserdatad`, 'xcschemes')];
+    return readSchemes([path.join(bundle, 'xcshareddata', 'xcschemes'), path.join(bundle, 'xcuserdata', `${user}.xcuserdatad`, 'xcschemes')],
+        path.basename(bundle), path.dirname(bundle));
+}
+
+/**
+ * The scheme files a local package keeps, the shared ones and the given user's own under its `.swiftpm/xcode`, each by
+ * its scheme's name with the targets of the package itself (`container:`) it names directly or through a test plan,
+ * whose path is relative to the package's folder.
+ */
+export function readPackageSchemeFiles(packageFolder: string, user: string): Map<string, Set<string>> {
+    const xcode = path.join(packageFolder, '.swiftpm', 'xcode');
+    return readSchemes([path.join(xcode, 'xcshareddata', 'xcschemes'), path.join(xcode, 'xcuserdata', `${user}.xcuserdatad`, 'xcschemes')], '', packageFolder);
+}
+
+/** The scheme files in the given folders, the targets of one container each names, and the test plans' under a folder. */
+function readSchemes(folders: readonly string[], bundleName: string, planRoot: string): Map<string, Set<string>> {
     const schemes = new Map<string, Set<string>>();
     for (const folder of folders) {
         let names: string[];
@@ -112,7 +125,7 @@ export function readSchemeFiles(bundle: string, user: string): Map<string, Set<s
             }
             for (const plan of named.testPlans) {
                 try {
-                    for (const target of testPlanTargets(fs.readFileSync(path.join(projectFolder, plan), 'utf8'), bundleName)) {
+                    for (const target of testPlanTargets(fs.readFileSync(path.join(planRoot, plan), 'utf8'), bundleName)) {
                         targets.add(target);
                     }
                 } catch {

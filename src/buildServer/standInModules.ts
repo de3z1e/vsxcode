@@ -632,10 +632,15 @@ export function createStandIns(options: StandInOptions): StandIns {
             const scheme = build.scheme ?? '';
             if (!build.compiled && build.exitCode !== 0) {
                 // It could not start: it delivered nothing, and says nothing of what is missing.
-                compilesNothingFor.add(scheme);
+                if (!compilesNothingFor.has(scheme)) {
+                    compilesNothingFor.add(scheme);
+                    options.log(`[stand-in] the builds of ${scheme || 'the selected scheme'} compile nothing: a module is made where the products folder holds none of a target`);
+                }
                 return;
             }
-            compilesNothingFor.delete(scheme);
+            if (compilesNothingFor.delete(scheme)) {
+                options.log(`[stand-in] the builds of ${scheme || 'the selected scheme'} compile again`);
+            }
             const listings = new Map<string, string[]>();
             const folders = new Set([...targets.map((target) => target.productsFolder), ...build.tried.map((target) => target.productsFolder)]);
             let own = missingBy.get(scheme);

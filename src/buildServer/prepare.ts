@@ -198,6 +198,11 @@ export interface Prepare {
     userEnded(): void;
     /** Looks whether a build is owed now that nothing of the user's may be under way. */
     settle(): void;
+    /**
+     * Whether the output is current for a command, which need not be the one a build would run now: its last completed
+     * build started after the last change counted, and no build of it runs.
+     */
+    currentFor(commandLine: string): boolean;
     /** Stops a running build; resolves once its process is gone. Requests are answered at once from then on. */
     dispose(): Promise<void>;
 }
@@ -260,7 +265,7 @@ export async function unregisterApps(recordFile: string): Promise<void> {
  * A simulator that is no longer there reads otherwise, "Unable to find a device matching …", and is no refusal of
  * the scheme: the other action would wait xcodebuild's minute for it again.
  */
-const REFUSED_SCHEME = /^xcodebuild: error: (?:Failed to build project .* with scheme |Unable to find a destination matching the provided destination specifier)/;
+export const REFUSED_SCHEME = /^xcodebuild: error: (?:Failed to build project .* with scheme |Unable to find a destination matching the provided destination specifier)/;
 /** A line that says a compiler ran. */
 const COMPILED = /^(SwiftDriver|SwiftEmitModule|SwiftCompile|CompileC) /;
 
@@ -683,6 +688,9 @@ export function createPrepare(options: PrepareOptions): Prepare {
         },
         get current(): boolean {
             return isCurrent() && !running;
+        },
+        currentFor(commandLine: string): boolean {
+            return builtAt.get(commandLine) === changes && running?.key !== commandLine;
         },
         get building(): boolean {
             return running !== undefined;

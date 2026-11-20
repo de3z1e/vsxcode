@@ -63,7 +63,8 @@ const { UserActivity } = require(path.join(OUT, 'utils/userActivity.js'));
 const { TaskTerminal } = require(path.join(OUT, 'providers/taskProvider.js'));
 const { editorBuildCommandLine, editorListingCommandLine } = require(path.join(OUT, 'generators/buildTasks.js'));
 const { createFrontScheme, hasDwelt, DWELL_MS } = require(path.join(OUT, 'buildServer/frontScheme.js'));
-const { changesSchemes, listedTargets, readSchemeFiles, schemeFileNames, testPlanTargets } = require(path.join(OUT, 'parsers/schemes.js'));
+const { changesSchemes, listedTargets, readPackageSchemeFiles, readSchemeFiles, schemeFileNames, testPlanTargets } = require(path.join(OUT, 'parsers/schemes.js'));
+const { createPackageSchemes, isManifestName, packageBuildVerdict, packageOfFile, packageSchemeCandidates } = require(path.join(OUT, 'buildServer/packageSchemes.js'));
 const { editorBuildStampPath, editorDerivedDataPath, editorProductsRoot, indexPathForWorkspace, registeredAppsRecordPath } = require(path.join(OUT, 'utils/destination.js'));
 
 let failures = 0;
@@ -2338,6 +2339,19 @@ async function checkStandIns() {
             report(same(f.made(), []), "another scheme selected: what the old one's builds left is forgotten, and the new one's good build removes the module", f.made().join(', '));
         }
         {
+            // The modules' maker says when a scheme's builds come to compile nothing and when they compile again, once each.
+            const f = fixture();
+            const all = [f.target('Kit')];
+            f.standIns.buildEnded({ ...nothingCompiled, scheme: 'App' }, all);
+            f.standIns.buildEnded({ ...nothingCompiled, scheme: 'App' }, all);
+            const nothingLines = f.state.log.filter((line) => /the builds of App compile nothing/.test(line)).length;
+            f.standIns.buildEnded({ ...compiled(['Kit'], 0), scheme: 'App' }, all);
+            f.standIns.buildEnded({ ...compiled(['Kit'], 0), scheme: 'App' }, all);
+            const againLines = f.state.log.filter((line) => /the builds of App compile again/.test(line)).length;
+            report(nothingLines === 1 && againLines === 1, "the modules' maker says once when a scheme's builds come to compile nothing, and once when they compile again",
+                `${nothingLines}, ${againLines}`);
+        }
+        {
             // A build of the scheme selected before that ends after the switch: it puts nothing back.
             const f = fixture();
             const kit = f.target('Kit');
@@ -2371,11 +2385,129 @@ async function checkStandIns() {
     }
 }
 
+async function checkPackageSchemes() {
+    console.log("a local package's own schemes for a file of it that nothing serves");
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-prepare-packages-')));
+    try {
+        // The scheme files a package keeps: shared, the user's own, one of each name, only the package's own targets.
+        const pkg = path.join(root, 'Workspace', 'Pkg');
+        const shared = path.join(pkg, '.swiftpm', 'xcode', 'xcshareddata', 'xcschemes');
+        const own = path.join(pkg, '.swiftpm', 'xcode', 'xcuserdata', 'me.xcuserdatad', 'xcschemes');
+        fs.mkdirSync(shared, { recursive: true });
+        fs.mkdirSync(own, { recursive: true });
+        const reference = (name, container = 'container:') => `<BuildableReference BuildableIdentifier = "primary" BlueprintName = "${name}" ReferencedContainer = "${container}">`;
+        fs.writeFileSync(path.join(shared, 'Checks.xcscheme'), `<Scheme>${reference('PkgTests')}${reference('App', 'container:App.xcodeproj')}</Scheme>`);
+        fs.writeFileSync(path.join(shared, 'Plan.xcscheme'), '<Scheme><TestPlanReference reference = "container:../Plans/All.xctestplan" default = "YES"></TestPlanReference></Scheme>');
+        fs.mkdirSync(path.join(root, 'Workspace', 'Plans'), { recursive: true });
+        fs.writeFileSync(path.join(root, 'Workspace', 'Plans', 'All.xctestplan'), JSON.stringify({ testTargets: [{ target: { containerPath: 'container:', name: 'PlannedTests' } },
+            { target: { containerPath: 'container:App.xcodeproj', name: 'AppTests' } }] }));
+        fs.writeFileSync(path.join(own, 'Checks.xcscheme'), `<Scheme>${reference('MoreTests')}</Scheme>`);
+        fs.writeFileSync(path.join(own, 'Mine.xcscheme'), `<Scheme>${reference('Pkg')}</Scheme>`);
+        fs.mkdirSync(path.join(shared, 'Broken.xcscheme'));
+        const read = readPackageSchemeFiles(pkg, 'me');
+        const shown = Object.fromEntries([...read].sort(([left], [right]) => (left < right ? -1 : 1)).map(([name, targets]) => [name, [...targets].sort()]));
+        report(same(shown, { Checks: ['MoreTests', 'PkgTests'], Mine: ['Pkg'], Plan: ['PlannedTests'] }),
+            "a package's scheme files: shared and the user's own, one of each name, the package's own targets, a test plan's relative to the package (also one that climbs out of it), an unreadable file naming nothing",
+            JSON.stringify(shown));
+        report(readPackageSchemeFiles(path.join(root, 'Nothing'), 'me').size === 0, 'a package with no scheme files has none');
+
+        // The package of a file.
+        const key = (file) => file.normalize('NFC').toLowerCase();
+        const workspace = '/w';
+        const folders = ['/w/Pkg', '/w/Pkg/Nested', '/w/Pkg2', '/outside/Kit'];
+        const of = (file) => packageOfFile(file, folders, workspace, key);
+        report(same(of('/w/Pkg/Tests/PkgTests/A.swift'), { folder: '/w/Pkg', relative: 'Tests/PkgTests/A.swift' }), 'a file of a package: the package and its path within it');
+        report(same(of('/w/Pkg/Nested/Sources/B.swift'), { folder: '/w/Pkg/Nested', relative: 'Sources/B.swift' }), 'the nearest package that holds it');
+        report(same(of('/w/Pkg2/C.swift'), { folder: '/w/Pkg2', relative: 'C.swift' }), 'not a sibling folder whose name begins alike');
+        report(of('/w/Pkg/Package.swift') === undefined && of('/w/Pkg/Package@swift-5.9.swift') === undefined && of('/w/Pkg/Sources/Package.swift') !== undefined,
+            "not the package's manifest at its root, also one for a version of the tools; a source of that name below is one");
+        report(of('/w/Pkg/.build/checkouts/D.swift') === undefined && of('/w/Pkg/.swiftpm/E.swift') === undefined, "not under the package's .build or .swiftpm");
+        report(of('/w/Other/F.swift') === undefined && of('/outside/Kit/G.swift') === undefined && of('/w/Pkg/README.md') === undefined,
+            'none outside every package, none outside the workspace folder, none for a file that is no Swift file');
+        report(same(of('/W/pkg/Tests/H.swift'), { folder: '/w/Pkg', relative: 'Tests/H.swift' }), 'paths compared in the form given, the path within the package as the file spells it');
+        report(isManifestName('Package.swift') && isManifestName('Package@swift-6.0.swift') && !isManifestName('Packages.swift'), 'which names are a manifest');
+
+        // The candidates' order.
+        const schemes = new Map([['Zed', new Set(['Checks'])], ['Alpha', new Set(['Lib'])], ['Empty', new Set()], ['Beta', new Set(['Other'])]]);
+        report(same(packageSchemeCandidates(schemes, path.join('Checks', 'Sub', 'X.swift')), ['Zed', 'Alpha', 'Beta']),
+            "a scheme naming a folder on the file's path first, then the others by name; one that names no target is none",
+            JSON.stringify(packageSchemeCandidates(schemes, path.join('Checks', 'Sub', 'X.swift'))));
+        report(same(packageSchemeCandidates(schemes, path.join('Sources', 'X.swift')), ['Alpha', 'Beta', 'Zed']), 'with no such folder, by name alone');
+
+        // What a build said.
+        const verdict = (exitCode, compiled, line = '') => packageBuildVerdict({ exitCode, compiled }, ['note: something', line]);
+        report(verdict(0, true) === 'built' && verdict(0, false) === 'built', 'a build that ended well built');
+        report(verdict(66, false, 'xcodebuild: error: Scheme Checks is not currently configured for the build-for-testing action.') === 'refused'
+            && verdict(65, false, 'xcodebuild: error: The project named "App" does not contain a scheme named "Checks". The "-list" option can be used.') === 'refused'
+            && verdict(70, false, 'xcodebuild: error: Unable to find a destination matching the provided destination specifier:') === 'refused',
+            'refused: not configured for the action, no such scheme, no destination for it, with no compiler run');
+        report(verdict(65, true, 'xcodebuild: error: The project named "App" does not contain a scheme named "Checks".') === 'failed' && verdict(65, false) === 'failed'
+            && verdict(74, false) === 'failed' && verdict(null, false) === 'failed',
+            'failed: a compile error (exit 65 with a compiler run), a failure at planning, packages, a signal');
+
+        // The decisions.
+        const log = [];
+        let reads = 0;
+        const decisions = createPackageSchemes({
+            user: () => 'me', key, log: (message) => log.push(message),
+            read: () => { reads += 1; return new Map([['A', new Set(['Lib'])], ['B', new Set(['Tests'])]]); }
+        });
+        const file = { folder: '/w/Pkg', relative: 'Checks/X.swift' };
+        const first = decisions.decide(file, '/w/Pkg/Checks/X.swift', 'Pkg/Checks/X.swift');
+        decisions.dropped('A', '/w/Pkg/Checks/X.swift', 'Pkg/Checks/X.swift');
+        decisions.dropped('A', '/W/pkg/Checks/X.swift', 'Pkg/Checks/X.swift');
+        const second = decisions.decide(file, '/w/Pkg/Checks/X.swift', 'Pkg/Checks/X.swift');
+        const other = decisions.decide({ folder: '/w/Pkg', relative: 'Checks/Y.swift' }, '/w/Pkg/Checks/Y.swift', 'Pkg/Checks/Y.swift');
+        decisions.dropped('B', '/w/Pkg/Checks/X.swift', 'Pkg/Checks/X.swift');
+        const none = decisions.decide(file, '/w/Pkg/Checks/X.swift', 'Pkg/Checks/X.swift');
+        decisions.decide(file, '/w/Pkg/Checks/X.swift', 'Pkg/Checks/X.swift');
+        report(first === 'A' && second === 'B' && other === 'A' && none === undefined, 'the first candidate not dropped for the file; drops are per file', `${first} ${second} ${other} ${none}`);
+        report(log.filter((line) => /left Pkg\/Checks\/X\.swift unserved/.test(line)).length === 2 && log.filter((line) => /no scheme of the package Pkg builds Pkg\/Checks\/X\.swift/.test(line)).length === 1,
+            'a drop is said once per scheme and file, and that no scheme builds the file once', JSON.stringify(log));
+        decisions.served('B', '/w/Pkg/Checks/Y.swift', 'Pkg/Checks/Y.swift');
+        decisions.served('B', '/w/Pkg/Checks/Y.swift', 'Pkg/Checks/Y.swift');
+        report(log.filter((line) => /Pkg\/Checks\/Y\.swift is served now, by B/.test(line)).length === 1, 'that a file is served now is said once');
+        report(reads === 1, "a package's scheme files are read once until forgotten", `${reads}`);
+        decisions.forget();
+        const again = decisions.decide(file, '/w/Pkg/Checks/X.swift', 'Pkg/Checks/X.swift');
+        decisions.dropped('A', '/w/Pkg/Checks/X.swift', 'Pkg/Checks/X.swift');
+        decisions.dropped('B', '/w/Pkg/Checks/X.swift', 'Pkg/Checks/X.swift');
+        decisions.decide(file, '/w/Pkg/Checks/X.swift', 'Pkg/Checks/X.swift');
+        report(again === 'A' && reads === 2 && log.filter((line) => /no scheme of the package Pkg builds Pkg\/Checks\/X\.swift/.test(line)).length === 2,
+            'forgotten: the files read anew, the candidates taken again, the line said again', `${again} ${reads}`);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+
+    // Whether the output is current for a command that need not be the one a build would run now.
+    {
+        const { state, prepare } = coordinator();
+        const first = state.command.commandLine;
+        report(!prepare.currentFor(first), 'nothing built: the output is current for no command');
+        const asked = watch(prepare.prepare());
+        await ticks();
+        report(!prepare.currentFor(first), 'not while a build of it runs');
+        state.builds[0].end(0);
+        await ticks();
+        report(asked.done && prepare.currentFor(first) && !prepare.currentFor('another build-for-testing'), 'a completed build: current for its own command alone');
+        state.command = commandFor('another');
+        report(prepare.currentFor(first), 'also once the command a build would run is another');
+        prepare.changed();
+        report(!prepare.currentFor(first), 'not after a change');
+        const refused = watch(prepare.prepare());
+        await ticks();
+        state.builds[1].end(66);
+        await ticks();
+        report(refused.done && prepare.currentFor('another build-for-testing'), 'a build refused before any compiler ran completes, and is current for its command');
+    }
+}
+
 (async () => {
     await checkCoordinator();
     await checkWhatABuildSays();
     await checkStandIns();
     await checkFrontScheme();
+    await checkPackageSchemes();
     await checkRunner();
     await checkActivity();
     await checkTerminal();

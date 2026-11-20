@@ -16,6 +16,9 @@ import { createPrepare, runBackgroundBuild } from '../buildServer/prepare';
 import { holdsSharedSource, oneHolderPerSource } from '../buildServer/sharedSources';
 import { createFrontScheme, DWELL_MS, hasDwelt } from '../buildServer/frontScheme';
 import { changesSchemes, readSchemeFiles } from '../parsers/schemes';
+import { findLocalPackageFolders } from '../parsers/packages';
+import { createPackageSchemes, isManifestName, packageBuildVerdict, packageOfFile } from '../buildServer/packageSchemes';
+import type { PackageBuildVerdict } from '../buildServer/packageSchemes';
 import type { BackgroundBuild, BuildOutcome, BuildOutput } from '../buildServer/prepare';
 import { createStandIns, triedTargets, withStandIns } from '../buildServer/standInModules';
 import type { StandInTarget } from '../buildServer/standInModules';
@@ -420,8 +423,11 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     /** The targets modules are made for, as they are served, each with the products folder it is built for. */
     let standInTargets: StandInTarget[] = [];
 
-    /** The scheme built for the file in front where it is not the selected one, with the target it builds. */
-    let front: { scheme: string; destination: DestinationType; target: string } | undefined;
+    /**
+     * The scheme built for the file in front where it is not the selected one, with the target it builds (for a package's
+     * scheme, the file it was taken for, also in `file`, and its package) and the selected destination it was taken under.
+     */
+    let front: { scheme: string; destination: DestinationType; target: string; under: DestinationType; file?: string; folder?: string } | undefined;
     /** The file in front and since when; a look is taken when it has been there for the dwell. */
     let inFront: { file: string; since: number } | undefined;
     let dwellTimer: ReturnType<typeof setTimeout> | undefined;
@@ -438,7 +444,18 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     /** The prepare requests of SourceKit-LSP, counted here: with another scheme in front some are answered without the coordinator. */
     let requestCount = 0;
     /** The commands the coordinator was handed, with what they are for. */
-    const handedOut = new Map<string, { scheme: string; destination: DestinationType; target?: string }>();
+    const handedOut = new Map<string, { scheme: string; destination: DestinationType; target?: string; file?: string }>();
+    /** The project's local packages listed as folders, as of the last model: a file of one that nothing serves may get one of its schemes. */
+    let localPackages: string[] = [];
+    /** The package targets served from the Mac's folder under another destination, as of the last model: their files are unserved for it. */
+    let hostServed = new Set<string>();
+    /** The destination the last model was computed for: another forgets what was dropped for a package's files. */
+    let destinationFor: DestinationType | undefined;
+    /** What the last completed build of a package's scheme said, by its command line. */
+    const verdicts = new Map<string, PackageBuildVerdict>();
+    /** A look after the changes the watcher reports while a package's scheme is in front: no request comes for a file no target lists. */
+    let packageLookTimer: ReturnType<typeof setTimeout> | undefined;
+    let packageLookSince: number | undefined;
     let schemeFiles: Map<string, Set<string>> | undefined;
     const userName = (): string => {
         try {
@@ -480,17 +497,30 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         },
         log
     });
-    /** Everything the schemes list is asked anew; the old answers decide meanwhile. */
+    const packageSchemes = createPackageSchemes({ user: userName, key: pathKey, log });
+    /** Everything the schemes list is asked anew; the old answers decide meanwhile. A package's are read anew. */
     const schemesChanged = (): void => {
         schemes.askAnew();
         schemeFiles = undefined;
+        packageSchemes.forget();
     };
+    /** A file of a package is unserved for the destination: no target lists it, or one taken from the Mac's folder under another destination. */
+    const unservedFor = (file: string): boolean => {
+        const keeper = keeperOf.get(pathKey(file));
+        return keeper === undefined || hostServed.has(keeper);
+    };
+    /** The editor's command line for a scheme and destination, as a build would get it. */
+    const commandLineOf = (scheme: string, destination: DestinationType): string | undefined =>
+        options.editorBuild({ schemeName: scheme, destination })?.commandLineFor('build-for-testing', false);
     const destinationOf = (productsFolder: string | undefined, selected: DestinationType): DestinationType =>
         productsFolder === 'Debug' ? 'mac' : productsFolder === 'Debug-iphoneos' ? 'device' : productsFolder === 'Debug-iphonesimulator' ? 'simulator' : selected;
     /**
      * Looks at the file in front: a source of a target the selected scheme does not build, once it has been in front
      * for the dwell, gets a scheme that builds it; one of the selected scheme's targets gets the selected scheme back
-     * at once; anything else changes nothing. The coordinator is settled when the command changes.
+     * at once; a file of a local package that nothing serves for the destination gets one of the package's own schemes;
+     * anything else changes nothing. A scheme other than the selected one is the front only for the destination it was
+     * taken under, and only while the selected scheme has been built for it. The coordinator is settled when the command
+     * changes, and while a package's scheme is out of date for the unserved file it was taken for.
      */
     let lookAtFront = (): void => undefined;
     const look = (): void => {
@@ -498,10 +528,23 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             return;
         }
         const selection = options.selection();
+        const stamped = selection !== undefined && fs.existsSync(editorBuildStampPath(root, selection.schemeName, selection.destination));
+        if (front && (!selection || !stamped || front.under !== selection.destination)) {
+            // Before anything else, whatever file is in front: the selected scheme is built for the destination first.
+            log(`[schemes] ${front.scheme} is no longer built for the file in front: ${selection && front.under !== selection.destination
+                ? 'another destination is selected' : 'the selected scheme is not built for the destination yet'}`);
+            front = undefined;
+            preparing.settle();
+        }
         const document = vscode.window.activeTextEditor?.document;
         const file = document?.uri.scheme === 'file' ? document.uri.fsPath : undefined;
         const target = file === undefined ? undefined : keeperOf.get(pathKey(file));
-        if (!selection || file === undefined || target === undefined || !graphDependencies.has(target)) {
+        // A file of a local package that nothing serves for the destination: one of the package's own schemes may.
+        const inPackage = selection && file !== undefined && unservedFor(file) ? packageOfFile(file, localPackages, root, pathKey) : undefined;
+        if (front?.file !== undefined && file !== undefined && pathKey(front.file) === pathKey(file) && !inPackage) {
+            packageSchemes.served(front.scheme, front.file, path.relative(root, front.file));
+        }
+        if (!selection || file === undefined || (!inPackage && (target === undefined || !graphDependencies.has(target)))) {
             // Nothing of the project in front: the command stays what it was, and the dwell starts again.
             inFront = undefined;
             if (dwellTimer) {
@@ -520,31 +563,72 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                 lookAtFront();
             }, DWELL_MS + 50);
         }
-        // The selected scheme's own targets get it back at once; what it builds is asked whenever a source is in front.
-        schemes.want(selection.schemeName);
-        const inSelected = schemes.selectedTargets(selection.schemeName);
         let next: typeof front;
-        if (!inSelected || inSelected.has(target)) {
-            next = undefined;
+        let display: string;
+        if (inPackage) {
+            display = path.relative(root, file);
+            if (!stamped || !hasDwelt(inFront.since, Date.now())) {
+                return;
+            }
+            const scheme = packageSchemes.decide(inPackage, file, display);
+            if (scheme !== undefined) {
+                const commandLine = commandLineOf(scheme, selection.destination);
+                const verdict = commandLine === undefined ? undefined : verdicts.get(commandLine);
+                if (commandLine !== undefined && preparing.currentFor(commandLine) && (verdict === 'built' || verdict === 'refused')) {
+                    // Its last build is the judge, once that build's lines are filed and served; then the look comes again.
+                    const judged = filed;
+                    void judged.then(() => {
+                        if (!stopped && preparing.currentFor(commandLine) && unservedFor(file)) {
+                            packageSchemes.dropped(scheme, file, display);
+                        }
+                        lookAtFront();
+                    });
+                    return;
+                }
+                next = { scheme, destination: selection.destination, target: file, under: selection.destination, file, folder: inPackage.folder };
+            } else {
+                next = undefined;
+            }
         } else {
-            // A file passed by asks nothing and builds nothing: the timer looks again once the dwell has passed.
-            if (!hasDwelt(inFront.since, Date.now())) {
-                return;
+            display = target ?? '';
+            if (!stamped || target === undefined) {
+                next = undefined;
+            } else {
+                // The selected scheme's own targets get it back at once; what it builds is asked whenever a source is in front.
+                schemes.want(selection.schemeName);
+                const inSelected = schemes.selectedTargets(selection.schemeName);
+                if (!inSelected || inSelected.has(target)) {
+                    next = undefined;
+                } else {
+                    // A file passed by asks nothing and builds nothing: the timer looks again once the dwell has passed.
+                    if (!hasDwelt(inFront.since, Date.now())) {
+                        return;
+                    }
+                    const decision = schemes.decide(target, selection.schemeName);
+                    if (decision.kind === 'pending') {
+                        // A listing it needs is under way: the command stays what it was until the answer has come.
+                        return;
+                    }
+                    next = decision.kind === 'selected' ? undefined
+                        : { scheme: decision.scheme, destination: destinationOf(graphFolders.get(target), selection.destination), target, under: selection.destination };
+                }
             }
-            const decision = schemes.decide(target, selection.schemeName);
-            if (decision.kind === 'pending') {
-                // A listing it needs is under way: the command stays what it was until the answer has come.
-                return;
-            }
-            next = decision.kind === 'selected' ? undefined : { scheme: decision.scheme, destination: destinationOf(graphFolders.get(target), selection.destination), target };
         }
-        const same = next?.scheme === front?.scheme && next?.destination === front?.destination && next?.target === front?.target;
+        const same = next?.scheme === front?.scheme && next?.destination === front?.destination && next?.target === front?.target && next?.file === front?.file;
         if (!same) {
             front = next;
             log(next
-                ? `[schemes] ${target} is in front, which ${selection.schemeName} does not build: the editor builds ${next.scheme} for it`
-                : `[schemes] ${target} is in front: the editor builds the selected scheme, ${selection.schemeName}`);
+                ? next.file !== undefined
+                    ? `[schemes] ${display} of the package ${path.basename(next.folder ?? '')} is in front, which nothing serves for the destination: the editor builds ${next.scheme} for it`
+                    : `[schemes] ${display} is in front, which ${selection.schemeName} does not build: the editor builds ${next.scheme} for it`
+                : `[schemes] ${display} is in front: the editor builds the selected scheme, ${selection.schemeName}`);
             preparing.settle();
+        } else if (next?.file !== undefined) {
+            // A package's scheme for the unserved file in front: nothing asks for its build, so each look brings it where it is out of date.
+            const commandLine = commandLineOf(next.scheme, next.destination);
+            if (commandLine !== undefined && !preparing.currentFor(commandLine)) {
+                preparing.settle();
+            }
         }
     };
     /** Resolves once the last build's lines are filed and, where they changed the record, served. */
@@ -597,6 +681,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         }
         translated = graph;
         translation = JSON.stringify(graph);
+        localPackages =findLocalPackageFolders(contents, root).map((found) => found.folder);
         const record: ArgumentsRecord = recorded.record(derivedData) ?? emptyRecord();
         const applying = {
             projectName: projectNameOf(selection.projectFilePath),
@@ -611,6 +696,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         if (packagesHeld?.key !== key) {
             packagesHeld = { key, targets: packageTargets(record, applying) };
         }
+        hostServed = new Set(packagesHeld.targets.filter((target) => target.productsFolder !== applying.destinationFolder).map((target) => target.name));
         const applied = applyRecord(graph, record, packagesHeld.targets, applying);
         fromXcode = applied.fromXcode;
         const folders = new Map(graph.map((target) => [target.name, productsFolderOf(target, applying.productsRoot)]));
@@ -628,11 +714,19 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             if (listedFor !== undefined) {
                 schemes.forget();
                 schemeFiles = undefined;
+                packageSchemes.forget();
                 front = undefined;
                 // What other schemes' builds left is forgotten too: the new scheme's next build decides.
                 standIns.keepSchemes(new Set([selection.schemeName]));
             }
             listedFor = selectionKey;
+        }
+        if (destinationFor !== selection.destination) {
+            if (destinationFor !== undefined) {
+                // What a package's candidates did for another destination says nothing of this one; the front goes at the next look.
+                packageSchemes.forget();
+            }
+            destinationFor = selection.destination;
         }
         builtTargets = applied.built;
         graphDependencies = new Map(graph.map((target) => [target.name, target.dependencies]));
@@ -675,7 +769,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             return undefined;
         }
         const commandLine = command.commandLineFor('build-for-testing', false);
-        handedOut.set(commandLine, { scheme, destination, target: other?.target });
+        handedOut.set(commandLine, { scheme, destination, target: other?.target, file: other?.file });
         return {
             commandLine,
             commandLineFor: (action, skipPackageUpdates) => command.commandLineFor(action, skipPackageUpdates),
@@ -711,9 +805,21 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         // A module of VSXcode's is never made beside a build: one being made is stopped. The selection's number tells
         // at the end whether another scheme was selected meanwhile.
         const epoch = standIns.buildStarting();
+        // A package's scheme: the start of what it printed, where xcodebuild says that it refuses the scheme.
+        const forPackage = forBuild?.file !== undefined;
+        let head = '';
         return {
-            write: (bytes) => reader.write(bytes),
+            write: (bytes) => {
+                reader.write(bytes);
+                if (forPackage && head.length < 65536) {
+                    head += bytes.toString('utf8');
+                }
+            },
             ended: (outcome: BuildOutcome) => {
+                if (forPackage && !outcome.stopped) {
+                    // Before the look queued below: it judges the scheme by this.
+                    verdicts.set(command.commandLine, packageBuildVerdict(outcome, head.split('\n')));
+                }
                 if (!stopped && selection && reader.blocks.length > 0) {
                     // Kept: a look at what the build left waits for its lines to be filed and served.
                     filed = recorded.file(reader.blocks, fingerprints, projectNameOf(selection.projectFilePath)).then((changed) => {
@@ -727,11 +833,15 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                 if (!stopped && selection && !outcome.stopped) {
                     // In this step: what it removes is gone before open files are asked to look again.
                     const tried = triedTargets(reader.blocks, projectNameOf(selection.projectFilePath), targetsAtStart, buildFolder);
-                    standIns.buildEnded({ compiled: outcome.compiled, exitCode: outcome.exitCode, tried, scheme: command.scheme, epoch }, targetsAtStart);
+                    // A package's scheme that failed before any compiler ran says nothing of the project's modules.
+                    if (!(forPackage && !outcome.compiled && outcome.exitCode !== 0)) {
+                        standIns.buildEnded({ compiled: outcome.compiled, exitCode: outcome.exitCode, tried, scheme: command.scheme, epoch }, targetsAtStart);
+                    }
                     // A build that started before another scheme was selected says nothing of the schemes listed since.
                     if (outcome.exitCode === 0 && epoch === standIns.epoch) {
                         schemes.buildSucceeded();
-                        const target = forBuild?.target;
+                        // A project's scheme for a target outside the selected one; a package's is judged by the look.
+                        const target = forPackage ? undefined : forBuild?.target;
                         if (target !== undefined) {
                             // Judged once its lines are filed: a scheme that built well and left none for the target does not build it.
                             void filed.then(() => {
@@ -782,7 +892,12 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             // With another scheme in front, only a request for its target is that scheme's: the others are the
             // selected scheme's, whose stamp answers them, or targets nobody looks at.
             const other = front;
-            if (!other || names.includes(other.target)) {
+            // With a package's scheme in front, also a request about the target of a file of that package in the editor's front.
+            const active = vscode.window.activeTextEditor?.document;
+            const activeFile = other?.folder !== undefined && active?.uri.scheme === 'file' ? active.uri.fsPath : undefined;
+            const activeTarget = activeFile !== undefined && other?.folder !== undefined && pathKey(activeFile).startsWith(pathKey(`${other.folder}${path.sep}`))
+                ? keeperOf.get(pathKey(activeFile)) : undefined;
+            if (!other || names.includes(other.target) || (activeTarget !== undefined && names.includes(activeTarget))) {
                 await preparing.prepare();
             }
             if (!stopped) {
@@ -1006,9 +1121,29 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                 queueMicrotask(() => lookAtFront());
             }
             const parts = path.relative(root, changed).split(path.sep);
-            if (!parts.some((part) => NOT_BUILD_INPUT_FOLDERS.has(part)) && !NOT_BUILD_INPUT_FILES.has(parts[parts.length - 1])) {
+            const name = parts[parts.length - 1];
+            if (isManifestName(name)) {
+                // A package's manifest: what its schemes did for a file may be otherwise now.
+                packageSchemes.forget();
+                queueMicrotask(() => lookAtFront());
+            }
+            // A scheme file counts wherever it lies, a user's own under xcuserdata too: an edited scheme is built again.
+            if (name.endsWith('.xcscheme') || (!parts.some((part) => NOT_BUILD_INPUT_FOLDERS.has(part)) && !NOT_BUILD_INPUT_FILES.has(name))) {
                 // Reported by the watcher, so possibly a build's own write, and late.
                 preparing.changed(true);
+                if (front?.file !== undefined) {
+                    // No request comes for the unserved file a package's scheme is in front for: a look follows the changes.
+                    const now = Date.now();
+                    packageLookSince ??= now;
+                    if (packageLookTimer) {
+                        clearTimeout(packageLookTimer);
+                    }
+                    packageLookTimer = setTimeout(() => {
+                        packageLookTimer = undefined;
+                        packageLookSince = undefined;
+                        lookAtFront();
+                    }, Math.max(0, Math.min(DISK_QUIET_MS, packageLookSince + DISK_CAP_MS - now)));
+                }
                 if (feedsGeneratedSources(parts)) {
                     catalogChanged();
                 }
@@ -1077,6 +1212,9 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                 }
                 if (dwellTimer) {
                     clearTimeout(dwellTimer);
+                }
+                if (packageLookTimer) {
+                    clearTimeout(packageLookTimer);
                 }
                 frontWatch.dispose();
                 // A listing under way is stopped too: it works in the build folder the caller may delete.

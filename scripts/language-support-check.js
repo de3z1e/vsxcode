@@ -1617,7 +1617,11 @@ ${phases()}${settings('com.example.check.mac', '        "SDKROOT": "macosx",\n  
             /* 16 */ { kind: 'front', file: MAC_FILE, untilLog: ENDED, timeoutMs: 300000 },
             // The second look at what a Mac build registered comes 3 s after its end.
             /* 17 */ { kind: 'wait', ms: 4000 },
-            /* 18 */ { kind: 'deactivate' }
+            // With the Mac app's scheme the front, a file of no target in front, and My Mac picked, for which the selected
+            // scheme has nothing built here: the front is let go, and the selected scheme is built for the Mac first.
+            /* 18 */ { kind: 'front', file: 'Notes.txt', quietMs: 500 },
+            /* 19 */ { kind: 'command', id: 'vsxcode.sidebar.selectSimulator', inputs: ['My Mac'], untilLog: ENDED, timeoutMs: 300000 },
+            /* 20 */ { kind: 'deactivate' }
         ];
         const results = runSteps(workspace, steps, { timeoutMs: 1200000, languageClient: { prepareAtStart: 1, activeDocument: USES, fullArguments: true } });
         all.push(...results);
@@ -1661,6 +1665,12 @@ ${phases()}${settings('com.example.check.mac', '        "SDKROOT": "macosx",\n  
             && fs.existsSync(editorBuildStampPath(root, MAC, 'mac')) && registered.some((file) => path.basename(file) === `${MAC}.app`) && Array.isArray(namedCopies) && !namedCopies.includes(app),
             "the app for the Mac alone in front: its scheme is built with the Mac as its destination, the build's record names the app, and the system does not name that copy for its bundle id",
             `${macBuilds.map((line) => `${(/-scheme '([^']*)'/.exec(line) || [])[1]} ${(/-destination '([^']*)'/.exec(line) || [])[1]}`.replace(/id=[0-9A-F-]{36}/, 'id=<simulator>')).join(' | ')}; ${registered.length} path(s) in the record; ${Array.isArray(namedCopies) ? `${namedCopies.length} copy(ies) named` : 'no answer'}; the app ${fs.existsSync(app) ? 'is' : 'is not'} there, the stamp ${fs.existsSync(editorBuildStampPath(root, MAC, 'mac')) ? 'is' : 'is not'}`);
+
+        const picked = builds(results.slice(19, 20));
+        report(lines(results.slice(19, 20), /is no longer built for the file in front: another destination is selected/).length === 1
+            && picked.length > 0 && picked[0].includes(`-scheme ${quoted(FIXTURE_SCHEME)}`) && picked[0].includes(`-destination 'platform=macOS'`),
+            "My Mac picked with another scheme the front and a file of no target in front: the front is let go, and the selected scheme is built for the Mac first",
+            picked.map((line) => `${(/-scheme '([^']*)'/.exec(line) || [])[1]} ${(/-destination '([^']*)'/.exec(line) || [])[1]}`.replace(/id=[0-9A-F-]{36}/, 'id=<simulator>')).join(' | '));
 
         // A second window: the made-up schemes turned off in the project's shared settings.
         const bundle = path.join(root, 'VSXcodeCheck.xcodeproj');
@@ -1714,6 +1724,211 @@ ${phases()}${settings('com.example.check.mac', '        "SDKROOT": "macosx",\n  
                 spawnSync('/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister', ['-u', app], { encoding: 'utf8' });
             }
         }
+    }
+}
+
+// ── A local package's tests ──
+
+function packageTests() {
+    console.log("a local package's own schemes for a file of it that nothing serves");
+    const { workspace, root, project } = fixtureWorkspace();
+    const PACKAGE = 'VSXcodeCheckPackage';
+    const TESTS = 'VSXcodeCheckPackageTests';
+    const MAIN = 'VSXcodeCheckMain';
+    const TEST_FILE = `${PACKAGE}/Checks/GreeterTests.swift`;
+    const NEW_TESTS = `${PACKAGE}/Checks/NewTests.swift`;
+    const MORE_TESTS = `${PACKAGE}/Tests/MoreChecks/MoreTests.swift`;
+    const LIBRARY_FILE = `${PACKAGE}/Sources/${PACKAGE}/Greeter.swift`;
+    const STRAY = `${PACKAGE}/Scripts/Tool.swift`;
+    const STRAY_2 = `${PACKAGE}/Scripts/Other.swift`;
+    const USES = 'Main/UsesKit.swift';
+    const SERVED_AS = `${PACKAGE}/${TESTS}-product`;
+    const MORE_AS = `${PACKAGE}/MoreChecks-product`;
+    const LIBRARY_TARGET = `${PACKAGE}/${PACKAGE}`;
+    const ENDED = 'background build ended';
+    const folder = editorDerivedDataPath(root);
+    // While this exists, a build of the scheme ALibrary waits in its pre-action (a minute at most).
+    const hold = path.join(root, '..', `${path.basename(root)}-far-wait`);
+    let user;
+    try { user = os.userInfo().username; } catch { user = process.env.USER; }
+    const SHARED = `${PACKAGE}/.swiftpm/xcode/xcshareddata/xcschemes`;
+    const STALE_FILE = `${PACKAGE}/.swiftpm/xcode/xcuserdata/${user}.xcuserdatad/xcschemes/AStale.xcscheme`;
+    const pattern = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // The package listed as a folder, as Xcode's own JSON form of such a project has it (measured): no `packages`, a file
+    // element for the folder, and product dependencies that name no package.
+    let edited = replaceOnce(project, '  "packages": [\n    {\n      "kind": "local",\n      "path": "VSXcodeCheckPackage",\n    },\n  ],\n', '');
+    edited = replaceOnce(edited, '  "files": [\n', '  "files": [\n    { "path": "VSXcodeCheckPackage" },\n');
+    edited = replaceOnce(edited, '{ "kind": "package", "package": "VSXcodeCheckPackage", "product-name": "VSXcodeCheckPackage" },', '{ "kind": "package", "product-name": "VSXcodeCheckPackage" },');
+    edited = replaceOnce(edited, '          "package": "VSXcodeCheckPackage",\n          "product-name": "VSXcodeCheckPackage",', '          "product-name": "VSXcodeCheckPackage",');
+    workspace.write(FIXTURE_PROJECT_FILE, edited);
+    const manifest = (more) => `// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(\n    name: "${PACKAGE}",\n`
+        + `    products: [.library(name: "${PACKAGE}", targets: ["${PACKAGE}"])],\n    targets: [\n        .target(name: "${PACKAGE}"),\n`
+        + `        .testTarget(name: "${TESTS}", dependencies: ["${PACKAGE}"], path: "Checks")${more ? `,\n        .testTarget(name: "MoreChecks", dependencies: ["${PACKAGE}"])` : ''}\n    ]\n)\n`;
+    workspace.write(`${PACKAGE}/Package.swift`, manifest(false));
+    const greeter = fs.readFileSync(path.join(root, LIBRARY_FILE), 'utf8');
+    // An error in a function body of the library: every build that compiles it fails, after compiling.
+    workspace.write(LIBRARY_FILE, replaceOnce(greeter, 'PackageWords.hello + text', 'PackageWords.hello + text + 1'));
+    const testFile = (name, body) => `import XCTest\n@testable import ${PACKAGE}\n\nfinal class ${name}: XCTestCase {\n    func testIt() {\n        ${body}\n    }\n}\n`;
+    workspace.write(TEST_FILE, testFile('GreeterTests', 'XCTAssertEqual(PackageGreeter().greet("x"), PackageWords.hello + "x")'));
+    workspace.write(STRAY, 'struct Tool {}\n');
+    workspace.write(STRAY_2, 'struct OtherTool {}\n');
+    const reference = (name) => `<BuildableReference BuildableIdentifier = "primary" BlueprintIdentifier = "${name}" BuildableName = "${name}" BlueprintName = "${name}" ReferencedContainer = "container:">\n            </BuildableReference>`;
+    const testing = (name) => '<?xml version="1.0" encoding="UTF-8"?>\n<Scheme LastUpgradeVersion = "1600" version = "1.7">\n'
+        + '   <BuildAction parallelizeBuildables = "YES" buildImplicitDependencies = "YES">\n   </BuildAction>\n'
+        + '   <TestAction buildConfiguration = "Debug" selectedDebuggerIdentifier = "Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB" shouldUseLaunchSchemeArgsEnv = "YES">\n'
+        + `      <Testables>\n         <TestableReference skipped = "NO">\n            ${reference(name)}\n         </TestableReference>\n      </Testables>\n   </TestAction>\n</Scheme>\n`;
+    const library = '<?xml version="1.0" encoding="UTF-8"?>\n<Scheme LastUpgradeVersion = "1600" version = "1.7">\n'
+        + '   <BuildAction parallelizeBuildables = "YES" buildImplicitDependencies = "YES">\n      <PreActions>\n'
+        + '         <ExecutionAction ActionType = "Xcode.IDEStandardExecutionActionsCore.ExecutionActionType.ShellScriptAction">\n'
+        + `            <ActionContent title = "Hold" scriptText = "i=0; while [ -e ${hold} ] &amp;&amp; [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done">\n            </ActionContent>\n`
+        + '         </ExecutionAction>\n      </PreActions>\n      <BuildActionEntries>\n         <BuildActionEntry buildForTesting = "YES" buildForRunning = "YES">\n'
+        + `            ${reference(PACKAGE)}\n         </BuildActionEntry>\n      </BuildActionEntries>\n   </BuildAction>\n</Scheme>\n`;
+    workspace.write(`${SHARED}/ALibrary.xcscheme`, library);
+    workspace.write(STALE_FILE, testing('NoSuchTests'));
+    workspace.write(`${SHARED}/PackageChecks.xcscheme`, testing(TESTS));
+    const stored = () => JSON.parse(fs.readFileSync(workspace.statePath, 'utf8'));
+    const select = () => {
+        const state = stored();
+        state.buildTaskConfig = { ...state.buildTaskConfig, targetName: MAIN, schemeName: FIXTURE_SCHEME };
+        fs.writeFileSync(workspace.statePath, JSON.stringify(state));
+    };
+    const viewsOf = (results) => results.flatMap((result) => events(result || {}, 'view')).map((event) => event.targets);
+    const lastIn = (results) => viewsOf(results).pop() || [];
+    const of = (view, name) => view.find((entry) => entry.name === name) || { sources: [], arguments: [] };
+    const builds = (results) => results.flatMap(shells);
+    const schemeOf = (line) => (/-scheme '([^']*)'/.exec(line) || [])[1];
+    const schemesBuilt = (results) => builds(results).map(schemeOf);
+    const packageBuilds = (results) => schemesBuilt(results).filter((scheme) => scheme !== FIXTURE_SCHEME);
+    const lines = (results, regex) => results.flatMap((result) => (result.log || []).filter((line) => regex.test(line)));
+    const typecheck = (list) => (Array.isArray(list) && list.length > 0
+        ? spawnSync('xcrun', ['swiftc', '-typecheck', ...list], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 300000 })
+        : { status: null, stderr: 'no arguments were served for the target' });
+    const firstError = (checked) => (checked.status === 0 ? '' : `: ${(checked.stderr || '').split('\n').filter((line) => /error/.test(line)).slice(0, 1).join('').split(root).join('<workspace>').slice(0, 160)}`);
+    const servedLine = (file, scheme) => `${pattern(file)} is served now, by ${scheme}`;
+    const noneLine = (file) => `no scheme of the package ${PACKAGE} builds ${pattern(file)}`;
+    const all = [];
+    try {
+        const plain = runSteps(workspace, [{ kind: 'activate', untilLog: "serves .* from VSXcode's build server", timeoutMs: 120000 }], { languageClient: { fullArguments: true } });
+        all.push(...plain);
+        select();
+        const first = runSteps(workspace, [
+            /*  0 */ { kind: 'activate', untilLog: 'for the scheme ALibrary, which builds the file in front', timeoutMs: 300000 },
+            /*  1 */ { kind: 'wait', ms: 10, untilLog: ENDED, timeoutMs: 180000 },
+            /*  2 */ { kind: 'wait', ms: 4000 },
+            // The error put right, the file still in front.
+            /*  3 */ { kind: 'fire', glob: '**/*', event: 'change', relative: LIBRARY_FILE, write: { relative: LIBRARY_FILE, contents: greeter },
+                untilLog: servedLine(TEST_FILE, 'PackageChecks'), timeoutMs: 300000 },
+            /*  4 */ { kind: 'wait', ms: 3000 },
+            // The library's file in front, a function added and saved, and SourceKit-LSP's request about the library's target.
+            /*  5 */ { kind: 'front', file: LIBRARY_FILE, quietMs: 500 },
+            /*  6 */ { kind: 'fire', glob: '**/*', event: 'change', relative: LIBRARY_FILE,
+                write: { relative: LIBRARY_FILE, contents: `${greeter}\nextension PackageGreeter {\n    public func loud() -> String { "LOUD" }\n}\n` }, quietMs: 1000 },
+            /*  7 */ { kind: 'prepare', targets: [LIBRARY_TARGET], untilLog: 'for the scheme PackageChecks, which builds the file in front', timeoutMs: 60000 },
+            /*  8 */ { kind: 'wait', ms: 10, untilLog: ENDED, timeoutMs: 180000 },
+            // A file no target holds passed by, then the main target's file, whose scheme is built for the save.
+            /*  9 */ { kind: 'front', file: STRAY, quietMs: 100 },
+            /* 10 */ { kind: 'front', file: USES, untilLog: ENDED, timeoutMs: 180000 },
+            /* 11 */ { kind: 'front', file: STRAY, untilLog: noneLine(STRAY), timeoutMs: 300000 },
+            /* 12 */ { kind: 'front', file: STRAY_2, untilLog: noneLine(STRAY_2), timeoutMs: 60000 },
+            /* 13 */ { kind: 'front', file: USES, quietMs: 3500 },
+            /* 14 */ { kind: 'front', file: STRAY, quietMs: 3500 },
+            // The user's own scheme file changed: the drops forgotten, the outputs older; a save while ALibrary is held.
+            /* 15 */ { kind: 'file', write: hold, contents: '' },
+            /* 16 */ { kind: 'fire', glob: '**/*', event: 'change', relative: STALE_FILE, write: { relative: STALE_FILE, contents: `${testing('NoSuchTests')}<!-- edited -->\n` },
+                untilLog: 'for the scheme ALibrary, which builds the file in front', timeoutMs: 60000 },
+            /* 17 */ { kind: 'fire', glob: '**/*', event: 'change', relative: STRAY, write: { relative: STRAY, contents: 'struct Tool {}\n// saved\n' }, quietMs: 1000 },
+            /* 18 */ { kind: 'file', remove: hold, untilLog: noneLine(STRAY), timeoutMs: 300000 },
+            /* 19 */ { kind: 'deactivate' }
+        ], { timeoutMs: 1800000, languageClient: { prepareAtStart: 1, activeDocument: TEST_FILE, fullArguments: true } });
+        all.push(...first);
+        noCrash(first, "a package's own schemes");
+        const openBuilds = schemesBuilt(first.slice(0, 2));
+        report(openBuilds[0] === FIXTURE_SCHEME && openBuilds.slice(1).every((scheme) => scheme === 'ALibrary') && openBuilds.length === 2
+            && lines(first.slice(0, 2), /background build ended: exit 65/).length === 2,
+            "nothing built, the test file in front: the selected scheme is built first, then ALibrary, which fails on the library's error", openBuilds.join(' | '));
+        report(builds(first.slice(2, 3)).length === 0, 'after a failed candidate, nothing more is built while nothing changes', `${builds(first.slice(2, 3)).length} build(s)`);
+        const afterFix = packageBuilds(first.slice(3, 5));
+        report(same(afterFix, ['ALibrary', 'AStale', 'PackageChecks']), 'the error put right: ALibrary is built again and dropped, AStale is refused and dropped, PackageChecks is built', afterFix.join(' | '));
+        report(lines(first.slice(3, 5), /ALibrary left .* unserved/).length === 1 && lines(first.slice(3, 5), /AStale left .* unserved/).length === 1
+            && lines(first.slice(3, 5), new RegExp(servedLine(TEST_FILE, 'PackageChecks'))).length === 1,
+            'the two drops and the served line are each said once');
+        const served = of(lastIn(first.slice(0, 5)), SERVED_AS);
+        const checked = typecheck(served.arguments);
+        report(served.sources.some((file) => file.endsWith(TEST_FILE)) && checked.status === 0,
+            `the model serves the test file under ${SERVED_AS}, and its served arguments type-check`, `${served.sources.length} source(s)${firstError(checked)}`);
+        report(lines(first, /compile nothing/).length === 0, "no line says that a scheme's builds compile nothing (the refusal is not told to the modules' maker)");
+        report(packageBuilds(first.slice(6, 9)).length === 1 && packageBuilds(first.slice(6, 9))[0] === 'PackageChecks',
+            "the library's file in front, a save and a request about the library's target: PackageChecks is built", packageBuilds(first.slice(6, 9)).join(' | '));
+        report(packageBuilds(first.slice(9, 11)).length === 0, 'a file no target holds passed by within the dwell: no package scheme built');
+        const forStray = packageBuilds(first.slice(11, 12));
+        report(same(forStray, ['ALibrary', 'AStale']) && lines(first.slice(11, 12), /PackageChecks left .* unserved/).length === 1 && lines(first.slice(11, 12), new RegExp(noneLine(STRAY))).length === 1,
+            'left in front: ALibrary and AStale built again (the save made them older), PackageChecks, current, judged with no build, then one line', forStray.join(' | '));
+        report(builds(first.slice(12, 13)).length === 0 && lines(first.slice(12, 13), new RegExp(noneLine(STRAY_2))).length === 1,
+            'the second such file with nothing changed: every candidate judged at once, nothing built, its own line', `${builds(first.slice(12, 13)).length} build(s)`);
+        report(builds(first.slice(13, 15)).length === 0 && lines(first.slice(13, 15), new RegExp(noneLine(STRAY))).length === 0,
+            'the first file in front again after the main target\'s file: nothing built, no second line');
+        const held = packageBuilds(first.slice(16, 19));
+        report(same(held, ['ALibrary', 'ALibrary', 'AStale', 'PackageChecks']) && lines(first.slice(16, 19), new RegExp(noneLine(STRAY))).length === 1,
+            "the user's own scheme file changed: each candidate built again; the file saved while ALibrary's build waits brings ALibrary once more after it, with no other file in front",
+            held.join(' | '));
+        // The function added to the library, used by the test file: what the server answered for the test target type-checks.
+        workspace.write(TEST_FILE, testFile('GreeterTests', 'XCTAssertEqual(PackageGreeter().loud(), "LOUD")'));
+        const loud = typecheck(of(lastIn(first), SERVED_AS).arguments);
+        report(loud.status === 0, "the test file using the function added to the library type-checks with the served arguments", firstError(loud) || 'clean');
+
+        // A second window: a new test file, a second test target with a scheme that names its folder; the Mac, and back.
+        const simulatorName = stored().buildTaskConfig?.simulatorDevice;
+        workspace.write(`${PACKAGE}/Package.swift`, manifest(true));
+        workspace.write(NEW_TESTS, testFile('NewTests', '_ = PackageGreeter()'));
+        workspace.write(MORE_TESTS, testFile('MoreTests', 'XCTAssertEqual(PackageWords.hello, "hello ")'));
+        workspace.write(`${SHARED}/ZMore.xcscheme`, testing('MoreChecks'));
+        const second = runSteps(workspace, [
+            /*  0 */ { kind: 'activate', untilLog: servedLine(NEW_TESTS, 'PackageChecks'), timeoutMs: 300000 },
+            /*  1 */ { kind: 'command', id: 'vsxcode.sidebar.selectSimulator', inputs: ['My Mac'], untilLog: 'is no longer built for the file in front', timeoutMs: 60000 },
+            /*  2 */ { kind: 'prepare', targets: [MAIN], untilLog: ENDED, timeoutMs: 300000 },
+            /*  3 */ { kind: 'wait', ms: 10, untilLog: servedLine(NEW_TESTS, 'PackageChecks'), timeoutMs: 300000 },
+            /*  4 */ { kind: 'front', file: MORE_TESTS, untilLog: servedLine(MORE_TESTS, 'ZMore'), timeoutMs: 300000 },
+            /*  5 */ { kind: 'front', file: TEST_FILE, quietMs: 1000 },
+            /*  6 */ { kind: 'command', id: 'vsxcode.sidebar.selectSimulator', inputs: [simulatorName], untilLog: 'is no longer built for the file in front', timeoutMs: 60000 },
+            /*  7 */ { kind: 'front', file: LIBRARY_FILE, quietMs: 500 },
+            /*  8 */ { kind: 'fire', glob: '**/*', event: 'change', relative: LIBRARY_FILE,
+                write: { relative: LIBRARY_FILE, contents: `${greeter}\nextension PackageGreeter {\n    public func loud() -> String { "LOUD" }\n    public func quiet() -> String { "quiet" }\n}\n` }, quietMs: 1000 },
+            /*  9 */ { kind: 'prepare', targets: [LIBRARY_TARGET], untilLog: 'background build started', timeoutMs: 60000 },
+            /* 10 */ { kind: 'wait', ms: 10, untilLog: ENDED, timeoutMs: 180000 },
+            /* 11 */ { kind: 'front', file: MORE_TESTS, untilLog: servedLine(MORE_TESTS, 'ZMore'), timeoutMs: 300000 },
+            /* 12 */ { kind: 'deactivate' }
+        ], { timeoutMs: 1800000, languageClient: { prepareAtStart: 1, activeDocument: NEW_TESTS, fullArguments: true } });
+        all.push(...second);
+        noCrash(second, "a package's own schemes, a second window");
+        report(of(lastIn(second.slice(0, 1)), SERVED_AS).sources.some((file) => file.endsWith(NEW_TESTS)) && packageBuilds(second.slice(0, 1)).includes('PackageChecks'),
+            'a second window, a new test file in front: its candidates are taken and PackageChecks serves it', packageBuilds(second.slice(0, 1)).join(' | '));
+        const afterPick = builds(second.slice(1, 4));
+        // Answered when that build ends, which can be recorded with the step after the one that waits for its end.
+        const answered = second.slice(2, 4).flatMap((result) => events(result || {}, 'prepare answered')).filter((event) => same(event.names, [MAIN]));
+        report(afterPick.length > 0 && schemeOf(afterPick[0]) === FIXTURE_SCHEME && afterPick[0].includes(`-destination 'platform=macOS'`)
+            && answered.length === 1 && answered[0].ms > 1000,
+            "My Mac picked with PackageChecks the front: the front is let go, the selected scheme is built for the Mac first, and a request about its target waits for it",
+            `${afterPick.map((line) => `${schemeOf(line)} ${(/-destination '([^']*)'/.exec(line) || [])[1]}`.replace(/id=[0-9A-Fa-f-]{36}/, 'id=<simulator>')).join(' | ')}; ${(answered[0] || {}).ms} ms`);
+        const macServed = of(lastIn(second.slice(0, 4)), SERVED_AS);
+        report(afterPick.slice(1).some((line) => schemeOf(line) === 'PackageChecks' && line.includes(`-destination 'platform=macOS'`)) && macServed.sources.some((file) => file.endsWith(NEW_TESTS))
+            && macServed.arguments.some((argument) => /-apple-macos/.test(argument)),
+            "after it, the new test file, unserved for the Mac, brings PackageChecks built for the Mac, which serves it with the Mac's arguments");
+        report(packageBuilds(second.slice(4, 5)).length === 1 && packageBuilds(second.slice(4, 5))[0] === 'ZMore' && lines(second.slice(4, 5), /left .*MoreTests\.swift unserved/).length === 0,
+            "the second test target's file: ZMore, which names a folder on the file's path, is taken first and built for the Mac, no candidate dropped before it", packageBuilds(second.slice(4, 5)).join(' | '));
+        const afterBack = builds(second.slice(6, 11));
+        report(lines(second.slice(6, 7), /is no longer built for the file in front: another destination is selected/).length === 1
+            && afterBack.length > 0 && afterBack.every((line) => schemeOf(line) === FIXTURE_SCHEME && !line.includes('platform=macOS')),
+            "the simulator picked again with ZMore the front and a served file in front: the front is let go, and the library's save is built by the selected scheme for the simulator",
+            afterBack.map(schemeOf).join(' | '));
+        const moreBack = of(lastIn(second), MORE_AS);
+        report(packageBuilds(second.slice(11, 12)).includes('ZMore') && moreBack.sources.some((file) => file.endsWith(MORE_TESTS))
+            && moreBack.arguments.some((argument) => /-apple-ios[0-9.]*-simulator/.test(argument)),
+            "the second test target's file under the simulator, served from the Mac's build before: ZMore is built for the simulator, which serves it with the simulator's arguments",
+            packageBuilds(second.slice(11, 12)).join(' | '));
+        const left = written(all, [FIXTURE_PROJECT_FILE, `${PACKAGE}/Package.swift`, LIBRARY_FILE, TEST_FILE, NEW_TESTS, MORE_TESTS, STRAY, STRAY_2, `${PACKAGE}/.swiftpm`]);
+        report(left.length === 0, 'nothing is written in the workspace but what the check wrote', left.join(', '));
+    } finally {
+        fs.rmSync(hold, { force: true });
     }
 }
 
@@ -1941,6 +2156,7 @@ function main() {
         storedSimulatorGone();
         fileSeveralTargetsHold();
         schemeInFront();
+        packageTests();
         packageMode();
         unusedTrees();
     } finally {
