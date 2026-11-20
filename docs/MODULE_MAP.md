@@ -147,8 +147,7 @@ src/
 │   │                              name; the others keep it among their arguments (no vscode import)
 │   ├── packageManifests.ts      — the manifests of the workspace's packages as targets of their own, not buildable:
 │   │                              the tools-version line as SwiftPM reads it, the language mode, PackageDescription's
-│   │                              minimum, SwiftPM's arguments for a manifest, the package folders the walk found
-│   │                              and the events that may change them (no vscode import)
+│   │                              minimum, SwiftPM's arguments for a manifest (no vscode import)
 │   ├── packageSchemes.ts        — a local package's own schemes for a file of it that nothing serves: the package a
 │   │                              file lies in, the candidates in order, what a build of one said (built, refused,
 │   │                              failed), the drops per file and the lines said once (no vscode import)
@@ -267,6 +266,9 @@ src/
     │                              the test runs bracket theirs; the in-memory language support listens, so a
     │                              build of the editor's is gone before a build or test run of the user's
     │                              starts (no vscode import)
+    ├── packageFolders.ts        — the package folders under the workspace folder (the walk's test for a manifest,
+    │                              the folders it found, the events that may change them), outside buildServer/ so
+    │                              that package mode, which loads none of that folder, can use them (no vscode import)
     ├── swiftExtensionExclusions.ts — the entries in the workspace's `swift.excludePathsFromActivation` that keep the
     │                              Swift extension off the workspace's packages (`**/<folder>/**`, one per package
     │                              folder, none matching the workspace's own path or holding a glob character),

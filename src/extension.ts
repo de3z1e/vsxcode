@@ -72,7 +72,7 @@ import type { LanguageMode, LanguageModeDecision, LanguageToolchain } from './ut
 import { updateBuildSetting } from './writers/projectEdit';
 import { createSwiftFileWatcher, reconcileSwiftFiles } from './sync/swiftFileSync';
 import { OPAQUE_DIR_EXTENSIONS, RECONCILE_SKIP_DIRS, canonicalPath, enqueueWrite, walkTargetDirectory } from './sync/pbxprojSync';
-import { isPackageManifest, packageEventOf, packageFolders } from './buildServer/packageManifests';
+import { isPackageManifest, packageEventOf, packageFolders } from './utils/packageFolders';
 import { createDataModelWatcher, reconcileDataModels } from './sync/dataModelSync';
 import { SwiftFormatProvider } from './providers/swiftFormatProvider';
 import { CodeQualityWebviewProvider } from './providers/codeQualityWebviewProvider';
