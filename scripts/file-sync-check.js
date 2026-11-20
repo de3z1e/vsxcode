@@ -23,6 +23,18 @@
  *
  * Usage: npm run test:file-sync
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:file-sync` — Run the compiled Swift and Core Data sync watchers in plain Node, with `vscode` stubbed,
+// against the Xcode-format project in `scripts/fixtures/file-sync/`, then against Xcode's JSON conversion of it
+// (`scripts/fixtures/xcproj/FixtureApp.xcproj.txt`). Each scenario lays the project and `sources.json` out in a temp
+// directory, applies real file operations, fires the watcher events VS Code would deliver (creates before deletes), and
+// reads the result through `plutil`: the entries a scenario names must change as stated, and every other Swift file
+// reference and Core Data model must stay unchanged, ids included. The JSON run reads its result through Xcode itself
+// (`xcodebuild -convert-project pbxproj` on a copy beside the project, then the same `plutil` read), so a result Xcode
+// can't open fails; Xcode's conversion draws new ids for file elements, so that run compares by resolved path, targets
+// and settings, and translates the entry ids a scenario's result names. JSON-only scenarios cover declined edits: the
+// rest of a batch lands, and a repair's adds and removals and a Core Data add or move count only what landed. The JSON
+// run needs Xcode 27.2 or later.
 'use strict';
 
 const fs = require('fs');

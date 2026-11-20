@@ -61,6 +61,161 @@
  *
  * Usage: npm run test:language-support
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:language-support` — Check that the in-memory mode keeps the build server current. It runs the compiled
+// extension's `activate()` in plain Node (the harness of `test:swiftpm-project`), in in-memory mode by the rule (its
+// fixtures hold no `Package.swift` of VSXcode's, and the toolchain is fit), with a stand-in for the client library
+// (`scripts/lib/language-client-stand-in.js`) that finds VSXcode's build server through the connection file, as
+// SourceKit-LSP does, and records the targets, their sources, tags, dependencies and arguments, and every change
+// notice. On temp copies of the SyncApp fixture in the JSON format: activation gives the fixture's target for a
+// simulator; a project-file event that arrives while the start is under way is served once the start resolves; picking
+// My Mac brings one refresh, one notice and a macOS triple, and with no prepare request nothing is built; a Swift file
+// created in a synchronized folder joins the target with one notice, also in a hidden folder and in `node_modules`, one
+// created outside every synchronized folder starts no refresh, and neither does a Swift file changed in a synchronized
+// folder; a Swift version change reaches the arguments; a project-file event with nothing changed refreshes and sends
+// no notice; a model bundle with a class-codegen entity brings its generated files into the target, a later activation
+// and a refresh for another reason run no momc, an edited model generates anew while three more events are folded into
+// one more refresh, a model changed while the window was closed lets the start go ahead without its classes, and a
+// removed bundle prunes its folder; Clean DerivedData removes only what its pick names: the selected scheme's pick
+// takes the user's build folder, leaves the editor's build folder and index and neither stops nor starts the language
+// support, while the editor's pick, listed behind it, or first where the scheme has no build folder of the user's,
+// removes the editor's tree between one stop and one new start and leaves the user's folder; in package mode it is
+// offered for a tree an in-memory window left; it kills a server that outlives its stop before deleting, and when the
+// new start fails generates nothing: the log and one warning with **Try Again** and **Generate Package.swift** say why,
+// and the entry that kept the Swift extension off a package of the workspace is taken out then and comes back with the
+// restart command (what Try Again runs). Beside the Swift extension, the entries in the workspace's settings
+// (`src/utils/swiftExtensionExclusions.ts`, with the harness keeping what is written to the workspace's settings for
+// these cases): the entry's form, the folder that would match the workspace's own path and the glob character left out,
+// the user's own entries and one set to false left and not remembered, VSXcode's own following them sorted (also one
+// added beside entries written before), an entry no longer wanted removed; once VSXcode's client runs, one write of the
+// entries, relative and sorted, for every package folder the walk finds and none under `.build` or `node_modules`,
+// remembered in workspace state, nothing else in the workspace and nothing at user level but the terminal's skip list;
+// a `Package.swift` that appears, a package folder renamed as a whole (one delete and one create of the folder) and one
+// whose `Package.swift` goes, one write each; none without the Swift extension, and its appearing while the window is
+// open brings them; a refused write logged and shown once with nothing remembered; a Generate command takes them out,
+// and a walk that comes due after that writes none; a window in package mode takes out what an in-memory window wrote.
+// The manifests of the workspace's packages: one target each in the model, tagged `not-buildable`, holding the
+// manifest, with SwiftPM's language and package-description versions and the workspace's module cache, none under
+// `.build` or `node_modules`, none for a first line SwiftPM refuses, which the log names once, and none for a manifest
+// the app's synchronized folder gives the app's target, which keeps it and which the log names once; the log names the
+// manifests served, and its count of the targets leaves them out as before; a `Package.swift` that appears brings its
+// target with one notice, one that goes takes it out, a changed tools-version line changes its arguments, a save that
+// keeps the line brings no refresh; with nothing built a request naming only a manifest is answered at once and starts
+// no build. Nothing else is written in the workspace but the project file's own edits. One case in package mode, with
+// VSXcode's manifest in the folder: the same model must reach `Package.swift` as before. And the editor's folders of
+// workspaces no longer opened, under a temp home so that none of the user's is touched: of trees planted under `Index`
+// and `DerivedSources`, those whose marker is 31 days old with no process recorded or one that has ended are removed
+// and the log names them, while one whose writer still runs, one 29 days old, one without a marker, one whose marker
+// does not parse, one named otherwise than its marker's workspace, a link and the window's own stay; a folder a pass
+// left behind goes; a second start in the window makes no second pass; a window in package mode removes nothing; and a
+// window writes its Core Data tree's marker anew when it starts although its classes still stand. The other cases run
+// under the real home, where the same pass runs: the check says at its end how many folders it removed there. Clean
+// DerivedData offers what is under the real `~/Library/Developer/VSCode/DerivedData`, so the check makes an empty
+// folder there for the fixture's scheme, picks that scheme, or the editor's own tree, by its label and confirms only
+// the dialog that names it (any other is dismissed, so nothing else can be deleted); when such a folder already exists
+// it leaves those cases out and says so. The editor's builds and Xcode's own arguments are checked on a temp copy of
+// the check's own project (`scripts/fixtures/background-build/`), with real `xcodebuild` runs that wait in a script
+// phase while a marker exists: at the start of the second target for one marker, before anything is compiled, and at
+// the end of the main target for another, after every target has been compiled and its driver line printed (xcodebuild
+// prints no other task's lines while a script phase runs). They go into the temp workspace's own folder beside its
+// index. In a first activation, with a debug session active throughout: with nothing built a prepare request starts the
+// editor's build, whose command line is the one for testing, unsigned, into that folder, under the window's Xcode (the
+// harness records the `DEVELOPER_DIR` of the command's environment), and is answered when it ends; the change notice
+// that follows carries Xcode's arguments for the four targets the build compiled, the tests and the module only they
+// use among them, and the package's target, whose files are named as the workspace names them and which the target
+// using the package depends on; the build has left its stamp, and the lines are kept in the editor's folder; with the
+// stamp there a request after a saved file is answered at once and one build follows; a build whose lines say what is
+// kept brings one notice and no refresh, and the active document is named three times (at once, 250 ms and 1 s later)
+// while no prepare request follows; at the next, a name that reaches the stand-in before its notice prepares nothing,
+// the next one brings the prepare request and there is no third; a project-file change that alters the main target's
+// flags puts its translation back, and the build after it brings Xcode's arguments back with the change; with a
+// function body in the second target that does not compile and a function added beside it, the one build that follows
+// fails, the log names the error, and the main target's arguments, as the build server then answers them, type-check
+// with a use of the new function (`swiftc -typecheck`): that is what holds the switch that lets a build go on past
+// errors; after it a `.vscode/settings.json` reported as created brings no build, and a request is answered at once. A
+// second activation serves the kept arguments from its first answer and, with the stamp, answers at once; Clean
+// DerivedData stops a build that has printed driver lines (its log line counts them) before it deletes the editor's
+// folder, no `xcodebuild` for that folder is left when the command returns, and neither the folder, the kept arguments
+// nor the stamp are there; the extension's `deactivate` stops such a build too, and nothing it printed is kept, nor a
+// stamp. None of it goes into the user's own build folders. A variant of the fixture's scheme whose entry is not built
+// for testing and that names no tests, which xcodebuild refuses for that action, is built by the same command with
+// `build`: the log says so, the targets it compiled get Xcode's arguments, and it leaves the stamp. And the sources
+// Xcode generates, on the same project with a color in the main target's asset catalog and a file that names it by its
+// generated symbol (both added by the check): once a build has compiled the target, its sources and arguments end with
+// the symbols file in the editor's build folder, and its files type-check with the arguments the build server answers;
+// a color added to the catalog and reported by the watcher, with nothing saved and nothing asked, makes VSXcode ask
+// SourceKit-LSP to prepare again, whose request brings one build, after which open files are asked to look again and
+// the same arguments type-check a use of the new color. And a module Xcode's build did not deliver, on the same
+// project: with nothing built and a declaration that does not compile in the second target, beside a function the main
+// target uses, the modules of the second target and of the main target are made after the build has ended and its lines
+// are served, with Xcode's arguments, and the main target's and the tests' arguments, which begin with the folder of
+// VSXcode's modules, type-check; one more build leaves both in place and makes neither again; a function then added
+// beside the error is known once the build after it has ended, the second target's module made again for its saved
+// source and the main target's for the other module it reads; in a second window, with the error put right, the build
+// that succeeds removes both; in a third, broken again, none is made, the products folder's module stays what is read,
+// and a function added beside the error is not known; with the local package's manifest missing and nothing built, the
+// build that compiles nothing (exit 74) is followed by the modules of the three targets others depend on, each once,
+// from the translated arguments, after which the tests, the second target and the test support type-check and the main
+// target fails on the package's import alone; and with a file in the second target whose module takes seconds, a build
+// of the editor's that starts while it is being made stops the emit, no module is put in place, and the look after that
+// build makes it, once; the stop ends the compiler itself, so no staging folder is there afterwards, which a compiler
+// that ran on makes anew for its module; and with the local package given a second target that its first imports, which
+// holds a declaration that does not compile, nothing built: the modules of that target, of the package's first and of
+// the main target are made in that order from Xcode's arguments once the build's lines are served, the package targets'
+// arguments begin with the folder of VSXcode's modules, the main target's type-check, and in a second window the build
+// that succeeds removes the three. And on a temp copy of the Xcode 27 app fixture, its placeholder team in place: My
+// Mac picked with nothing built starts the same build for the Mac, unsigned, which ends with exit 0 and answers the
+// request then; the app lies unsigned in the workspace's own folder, the build's record names it, and once the window
+// has stayed open for the second look the system does not name that copy for the app's bundle id (asked of
+// `NSWorkspace` through `osascript`, for the fixture's bundle id only); a stored device selection gets the same build
+// for any iOS device, with no phone named, into the same folder, and the target is served for the device's triple;
+// nothing goes into the scheme's folder among the user's own build folders. And on another temp copy of that fixture, a
+// stored simulator that is gone (the stored identifier replaced by one no simulator has, the stand-in asking to prepare
+// at its start and at every notice): with nothing built the window selects an available simulator of the same name, its
+// one build names that one and never the one that is gone, ends with exit 0, leaves its stamp and answers the request
+// then; with that stamp the request is answered at once, one build follows for the simulator selected in its place,
+// open files are asked to look again once, and the request that brings finds the output current, so no second build
+// follows. And a file several targets hold, on the check's project with a second target, named to sort before the main
+// one, that holds the main target's folder and a file of its own (the check stores the selection each window opens
+// with): with nothing built the shared files are listed under the selected target, and the other lists its own file
+// alone and keeps them among its arguments; the other target picked in that window takes them, with one notice and no
+// build; after the editor's build, which compiles the main target alone of the two, they are under the main target,
+// also with the other selected, and still when a project-file change puts the main target's translation back until the
+// next build. And the scheme that builds the file in front, on another copy of the check's project with a framework
+// (also holding the second target's folder), a framework only it uses, a test bundle for it and an app for the Mac
+// alone, none named by a scheme file: after the selected scheme's build its targets are listed once; a file of the
+// framework passed by (back within 2 s) asks and builds nothing; left in front, the scheme of its target's name is
+// listed and built once by the editor's command, while that build runs a request for the main target is answered at
+// once and one for the framework at the build's end, its file then type-checks with Xcode's arguments where before it
+// failed on the framework only it uses, and open files look again once; back and forth with nothing changed builds
+// nothing, and after a save each scheme is built once when its file is in front; the shared file stays with the second
+// target in every model served, through a project-file change and the build it brings; the Mac app's file in front gets
+// its scheme built for the Mac, whose app the system's registry no longer names. In a second window with xcodebuild's
+// made-up schemes turned off: the framework's file is named once as built by no scheme; a scheme file of the user's own
+// that names it, reported as the watcher does, is found and built; the test bundle's file is named once, also beside a
+// scheme file whose test plan is not there yet, and once the plan is written that scheme is found through it and built;
+// a project-file change that adds nothing asks the listings anew and builds nothing; at its end, with the Mac app's
+// scheme the front and a file of no target in front, My Mac picked: the front is let go and the selected scheme is
+// built for the Mac first. The editor-builds scenario also gets its two listings (once its stamp is there, again after
+// its project-file change), with no build's process beside either. And a local package's tests, on another copy of the
+// check's project with its package listed as a folder (Xcode's own JSON form), a test target at a path of its own and
+// three scheme files in the package (one that builds the library for testing after a pre-action that waits while a
+// marker exists, a user's own whose testable the package lacks, one that tests the test target), and two Swift files of
+// the package no target holds: with nothing built and an error in the library, the test file in front from the start,
+// the selected scheme is built first, then the first candidate, which fails, and nothing more while nothing changes;
+// the error put right, the candidates are built in turn, the first dropped, the second refused and dropped, the third
+// serves the file, whose arguments then type-check, with no line that a scheme's builds compile nothing; a save of the
+// library with its file in front and a request about its target brings that scheme's build; a file no target holds
+// passed by builds nothing, left in front brings the out-of-date candidates' builds, judges the current one at once and
+// says once that no scheme of the package builds it, a second such file is judged with no build at all, and neither is
+// said twice; after a change of the user's own scheme file, a save of the file while the first candidate's build waits
+// in its pre-action brings that candidate once more after it. In a second window, with a new test file and a second
+// test target whose scheme names its folder: the new file is served by the test scheme; My Mac picked lets the front
+// go, the selected scheme is built for the Mac first and a request about its target waits for it, after which the test
+// scheme is built for the Mac; the second test target's file takes its scheme first; the simulator picked again lets
+// the front go and a save of the library is built by the selected scheme for the simulator; and the second test
+// target's file, served from the Mac's build until then, gets its scheme built for the simulator and the simulator's
+// arguments. Requires a full Xcode with Swift 6.4 or later.
 'use strict';
 
 const fs = require('fs');

@@ -125,6 +125,132 @@
  * because of that. VS Code draws no peek view in a window that isn't in front: the check then says so and skips
  * that one look at the view.
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:editor` — Check what the extension does in a real VS Code window. It drives an isolated VS Code (a
+// profile and an extensions folder of its own under the system temp folder, the Swift extension and LLDB DAP copied
+// from the user's extensions folder, VSXcode from this repository and the helper in `scripts/editor-check/helper` as
+// development extensions) on a temp copy of the check's own project (`scripts/fixtures/background-build/`), in a folder
+// whose name holds glob characters: a main target whose file imports a second target and a local package, unit tests
+// with a module only they use, all of which build for iOS and the Mac, and a probe target for iOS alone with the
+// one-target fixture's files, an Objective-C file and a file using a macro, whose deliberate errors no scheme the check
+// builds compiles (the workspace's shared settings turn xcodebuild's made-up schemes off, so that no scheme builds the
+// probe target, and the first in-memory window requires VSXcode's log to say so once and every build of the editor's to
+// be the selected scheme's). The second target's build waits in a script phase while a marker file outside the
+// workspace exists, so the check decides when a build ends (the main target has a script phase of the same kind at its
+// end, for a second marker this check never makes). The helper runs the steps the script hands it and writes what it
+// saw. A run launches VS Code once, which is the one time it takes the focus (measured: a new window comes to the
+// front, and so does another folder opened in the same window, even when launched with `open -g`; a reload does not).
+// So the run has one window and every scenario is a reload of it; below, "a window" is one such scenario. Between two
+// scenarios the window is parked: an empty folder stands in the workspace's place and the window is loaded on that,
+// with VSXcode not activated; VS Code is launched parked, too. A scenario begins with the window reloading onto the
+// folder, whose contents are back, and ends as a closed window does: the helper closes the editors, puts the folder's
+// contents aside, makes the empty folder in their place and reloads the window, so that VS Code deactivates VSXcode (a
+// reload does run `deactivate`, once the extension's activation has ended) and nothing of it or of the Swift extension
+// starts. The swap comes before the reload because VS Code starts the next extension host without waiting for the old
+// one: 0.36 to 1.36 s after it tells the old one to end (40 reloads), where an old one whose deactivation took 1 to 1.5
+// s was still there. The runner waits for the old host's exit and for the end of the parked one's startup: VS Code's
+// log of its extension hosts says "Eager extensions activated" once that host's `workspaceContains` searches are over
+// (read in VS Code 1.145's extension-host code), after which what the folder comes to hold activates nothing. Over 21
+// parked hosts of two runs the helper was activated 0.05 to 0.12 s after its host's start and the startup ended 0.02 to
+// 0.07 s after that, so contents put back on the helper's word alone could have started VSXcode in the parked window.
+// It also waits for the scenario's language servers (the old host's `sourcekit-lsp` children, VSXcode's and the Swift
+// extension's) to be gone. Then the contents go back, and only then does the runner look at the folder and prepare the
+// next scenario; each reload and the quit report that VSXcode was not activated in the parked window. A server of the
+// Swift extension goes on writing for a moment after the swap, so SwiftPM's build folder can come into the empty folder
+// (`.build` at its root, or in the local package's folder, where that extension held either as a package): that is
+// noted and goes with the folder, and anything else there fails the check. Runner and helper pass numbered orders and
+// answers through a folder outside the workspace. VS Code keeps one log folder for the run: an output channel gets a
+// new file with every extension host, while the client's message trace and the Swift extension's own log go on in one
+// file each, so a scenario's logs are what the files gained. The stand-in for `xcrun` (`scripts/lib/xcrun-shim.js`) is
+// first on the `PATH` for the whole run and takes what it does from a file beside it; the client's message trace is on
+// for the whole run; and the Swift extension is uninstalled from the window (`workbench.extensions.uninstallExtension`)
+// before the scenarios without it, which come last. With `npm run test:editor -- --package`, one window in a folder
+// that holds an outdated `Package.swift` of VSXcode's, as an existing workspace does: VSXcode's log must name package
+// mode by that manifest, the workspace must get the regenerated `Package.swift` and the `swift.buildArguments` block,
+// no build server or index folder may appear, the extension host must have loaded none of the in-memory mode's modules
+// but the build graph (`out/buildServer/buildGraph.js`, from which the generation reads each target's files), and a
+// Build made to fail must leave the failing file's error in the Problems view, once and with the source `swiftc` the
+// build tasks always gave, which the Build that succeeds takes away (the helper lists the view's entries by file name:
+// in the temp folder a build names a file under `/var` and the editor under `/private/var`). By default, ten scenarios
+// in the one window, in in-memory mode by the rule (the mode is read from VSXcode's log line). A first open with
+// nothing built, with the client library's message trace on (the client's log level at trace through `--log`, plus
+// `vsxcode.sourcekit-lsp.trace.server` in the profile, put every message into the file VS Code keeps for the client's
+// output channel): the editor's first build starts and waits, and the importing file has no diagnostics meanwhile;
+// VSXcode's Build command stops that build before its own starts, and while the user's Build runs, into its own folder,
+// the file still shows nothing, since the request waits for a build of the editor's that runs to its end; the Build
+// task ends with exit code 0, the editor's build starts again in the workspace's own folder, and after it the file is
+// clean with no edit, a function of the second target is known in it, and no further build follows; the lines the
+// editor's build printed give the four targets it compiled Xcode's own arguments and add the local package's target,
+// and nothing is kept of what the user's Build printed; a test file's import of a module only the tests use resolves;
+// the probe file's simulator-branch error and one hover result; a generated interface under `vsxcode-sourcekit-lsp`,
+// which the server gets under its own scheme; hover in Objective-C; no hover for a Swift file outside the folder and
+// nothing about it sent to the server; `initialize` naming the folder alone and declaring no formatting; the active
+// document reported; Expand Macro making the server name its expansions, the first of which opens with its text; a file
+// using a Core Data entity type-checked against the class momc generates; a compilation condition added in the project
+// file moving an error to the other branch of an `#if` while the build that change brought is still held on the marker,
+// and a file created in the synchronized folder getting hover, with the same server process; a killed server coming
+// back and answering; a function added to the second target and used in the importing file resolving once a build of
+// the editor's has ended; no `Package.swift`, `.build` or settings file in the folder; a file of the local package
+// getting hover on a type from the package's other file from VSXcode's own server, and its manifest one hover result on
+// `Package(` from it; no `xcodebuild` left when the window closes while a build of the editor's waits; SourceKit-LSP
+// and the build server's folder gone after the window closes; the index and the editor's build folder under
+// `~/Library/Developer/VSCode/Index`. A reopen, also with the message trace, where the stored selection lets the server
+// start beside the workspace setup (the time to the first diagnostics is printed): with the stamp a build of the window
+// before left, no request waits for a build, one build brings the output up to date, and open files are asked to look
+// again after it; the arguments kept by the window before are served from the start; and of the files the check puts
+// into the editor's build folder before this window (a package with its manifest under `SourcePackages/checkouts`, a
+// target for its two files filed by the module's own writer, and one file elsewhere), the one elsewhere gets no hover
+// and nothing about it is sent to the server, and the checkout's file and the local package's get hover on a type from
+// their target's other file from VSXcode's own server. A package's file is opened last in its window, and what
+// VSXcode's server answered is read from the message trace: with the Swift extension installed, opening such a file
+// makes that extension take the package's folder for its own (a server of its own there, an index build in the folder's
+// `.build`, answers for other Swift files too), which the check reports as a note and whose build folder it removes
+// before the next window; no editor is carried over to the next window, since with a package's file restored in front
+// the Swift extension would take the package before that window's first step. In the windows beside the Swift extension
+// the workspace's settings file holds the entry that keeps that extension off the local package
+// (`swift.excludePathsFromActivation`, `**/VSXcodeCheckPackage/**`) and nothing else, written in the first window once
+// VSXcode's client runs, as its log says. Two windows beside the Swift extension, with its subfolder search off and on
+// (set in the check's profile), and that entry there from their start: each opens with no folder held by that extension
+// and one hover result for a project file's own symbol; once a file of the local package is opened that extension takes
+// no folder and fires no folder event, one language server runs, both files have one hover result, and no notice is
+// shown. A window in package mode with the Swift extension, for which the check puts an outdated manifest of VSXcode's
+// in the folder, the entry the windows before left in the settings (what says that VSXcode wrote it is in the profile):
+// VSXcode removes it with no failed write or restart, the Swift extension's server runs with the workspace's
+// `swift.buildArguments`, as they are then, on its command line, and the local package's file has a hover result from
+// it. A window on the folder as 3.13.0 left it (VSXcode's outdated manifest, a `Package.resolved`, a `.build` and the
+// settings block): VSXcode offers to remove the generated package, the helper presses Remove and Reload and answers
+// before the reload VSXcode makes, and in the window that reload brings (the next order, another extension host) the
+// four are gone, also after the window's builds, the probe file's error comes from VSXcode's server, and one editor
+// build runs, none for what the removal took away nor for the Core Data classes the window generates anew. A window in
+// which Generate Package.swift is run, on a folder with nothing generated in it: no server of VSXcode's runs after the
+// command and no entry of its client is left for the probe file, the manifest carries VSXcode's marker, the log holds
+// no failed restart or write, and the Swift extension's server comes up with the workspace's `swift.buildArguments` on
+// its command line. Two windows in which the stand-in for `xcrun` changes the lookup of `sourcekit-lsp`, each on a
+// folder with nothing generated in it: with none to find the window is in package mode by its toolchain and generates
+// the package; with one that exits at once VSXcode logs why its start failed, runs no server and writes nothing in the
+// folder. Then three windows without the Swift extension. In in-memory mode a project file gets its diagnostics and one
+// hover result, the local package's file exactly one hover result and its folder no `.build`, a generated interface is
+// Swift, a Build made to fail leaves the failing file's error in the Problems view, the Restart Language Server command
+// brings another server process that serves the probe file again with no edit, and nothing is generated. A project-file
+// change and a device pick refresh the build graph and write nothing, and VSXcode's log holds no `[sourcekit-lsp]` line
+// (without the Swift extension VS Code would refuse a settings write anyway, so that line, which VSXcode logs once it
+// is past the point where the in-memory mode stops a pick, is what shows that it stopped there); it comes after the
+// window before it so that a pick of another kind of destination can't change what that one builds. The pick is My Mac,
+// the picker's first entry, for which nothing is built: the editor's build runs for the Mac, unsigned, into the same
+// folder, and after it a file of the main target shows the warning of its `#if os(macOS)` branch in place of the
+// other's, the importing file knows a function of the second target, and the probe file, whose target builds for iOS
+// alone, shows the device branch's error. In package mode, by an outdated manifest of VSXcode's the check puts in the
+// folder, with no settings, `Package.swift` is regenerated, no settings file appears, and VSXcode's log says that the
+// Swift extension isn't there and holds no failed write. At the end VS Code quits and its window closes. Both runs
+// press VSXcode's Build, which builds for real into `~/Library/Developer/VSCode/DerivedData/VSXcodeCheckMain`, the
+// folder of the fixture's scheme: the check refuses to run when a folder named `VSXcodeCheck…` is there already, and
+// removes the ones its run made. The editor's builds of the in-memory run go into the temp workspace's own folder under
+// `~/Library/Developer/VSCode/Index`, which is removed at the end. Requires VS Code's `code` launcher, the Swift
+// extension and LLDB DAP installed (the check copies both), and a full Xcode with Swift 6.4 or later. One VS Code
+// window opens for a run and takes the focus once, when it opens; leave it alone, and keep the Mac awake: a run that
+// was suspended (the lid closed 30 s into one, and every wait after that ran out) says so at its end, and what failed
+// in it may have failed because of that. VS Code draws no peek view in a window that isn't in front: the check then
+// says that the view was not looked at. **Re-run after every Xcode or VS Code upgrade.**
 'use strict';
 
 const fs = require('fs');

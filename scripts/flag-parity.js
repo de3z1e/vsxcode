@@ -13,6 +13,11 @@
  *
  * Usage: npm run test:flag-parity
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:flag-parity` — Build a fixture Xcode project with `xcodebuild`, generate a `Package.swift` from the
+// same pbxproj, build that with SwiftPM, and diff the semantics-affecting flags the two toolchains pass to the Swift
+// compiler. **Re-run after every Xcode upgrade**: the flag table in `src/types/swiftSettingFlags.ts` is transcribed
+// from Xcode's `Swift.xcspec` and rots when Apple changes it. Requires a full Xcode; runs entirely in a temp directory.
 'use strict';
 
 const fs = require('fs');

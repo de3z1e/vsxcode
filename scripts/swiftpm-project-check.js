@@ -51,6 +51,101 @@
  *
  * Usage: npm run test:swiftpm-project [-- <part of a scenario's name> …]
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:swiftpm-project` — Run the compiled extension's `activate()` in plain Node against a stubbed `vscode`
+// (the harness in `scripts/lib/extension-harness.js`, one child process per activation, shared with
+// `test:language-support`), on temp workspaces, to check the SwiftPM-generated project prompt and the mode a workspace
+// gets. The harness always puts its stand-in in place of the client library, so no scenario starts a real
+// SourceKit-LSP. The scenarios about package mode run with `scripts/lib/xcrun-shim.js` first on the child's `PATH`, an
+// `xcrun` that finds no `sourcekit-lsp`, so the rule gives package mode by the toolchain, as on an older Xcode; the
+// others run in the mode the rule gives their folder. A project with SwiftPM's `OBJ_n` ids gets a modal choice before
+// VSXcode changes anything: **Use VSXcode fully** backs up the files VSXcode would change and turns everything on;
+// **Keep it a SwiftPM package** leaves the workspace untouched and is remembered; dismissing asks again on the next
+// open. The Generate command offers the same choice, and an ordinary project behaves as before, including one created
+// deeper in the tree after the folder opens; a SwiftPM-generated project in the JSON format lists and backs up
+// `project.xcproj`. The same harness checks the extension's handling of the project file: a setting command writes only
+// a changed text, which `xcprojformatter` leaves as it is; a bundle id formula (as Xcode 27's untitled app projects
+// have) opens in the edit box as written, with the resolved id noted in its prompt; the selection's product name is the
+// one Xcode builds by (a target whose `productName` field says `MyApp` and whose `PRODUCT_NAME` is `$(TARGET_NAME)`
+// gets the target's name), a name stored by an earlier version is corrected when the workspace opens, and it follows a
+// `PRODUCT_NAME` edited in the project file; the device picker opened while the sidebar's data is dropped (a
+// project-file change with the view not drawn) still lists My Mac; picking a device keeps the sidebar's data in place;
+// a project file appearing in a package checkout, or the workspace project's own file saved atomically, changes
+// nothing; a second definition file in the bundle is reported once, in Xcode's words, after a 1 s re-check; and the
+// switch to the JSON file refreshes once. And the Swift extension being optional: with `vscode.extensions.getExtension`
+// giving nothing for it (the harness's `missingExtensions`), package mode generates `Package.swift`, writes none of the
+// settings that are the Swift extension's (a block an earlier version left in its server arguments stays where it is),
+// shows no warning and one notice with **Show Extension** and **Don't Show Again**, also after a second configuration
+// in the window; Show Extension runs `extension.open` with its id; Don't Show Again holds in a later activation (the
+// harness keeps global state in a file for that scenario); when the harness reports the extension as newly there the
+// settings block is written, once, and in a workspace kept as a SwiftPM package nothing is; a device picked there, or
+// the build-task wizard run there, with the Swift extension or without, stores the selection and writes no settings.
+// And package mode undoing what the in-memory mode wrote: the `swift.excludePathsFromActivation` entries VSXcode
+// remembers to have written go after the destination's arguments, beside an entry of the user's own, which stays, and
+// the pass restarts the Swift extension's server because the arguments changed; entries VSXcode did not write are left,
+// and the pass is as before; an entry the user set to false is left and forgotten; a removal VS Code refuses keeps the
+// memory; over a `Package.swift` of the user's own, where no settings pass runs, the entries go at activation. The
+// in-memory dialog for a SwiftPM-generated project lists the settings file too, the Swift extension being there. And a
+// manifest VSXcode did not write, in package mode: on the ordinary project with a `Package.swift` of the user's own
+// (given the Mac as a second platform, so that My Mac can be picked) and a block of VSXcode's already in the settings,
+// the opening, a project-file change, a model-contents change, a simulator pick, a pick of My Mac and the wizard leave
+// the manifest byte for byte, write no setting and restart nothing; the log says so once per window and a notice once
+// per workspace, whose button runs the Generate command; declined at the difference that command writes nothing;
+// accepted, it writes the block once, after the question and while the root's manifest is not yet VSXcode's, after
+// which the same events regenerate, write the block and, for the Mac, remove it; the Swift extension appearing writes
+// nothing there; and a SwiftPM-generated project used fully is not kept (the harness records with each setting whether
+// the root's manifest carried VSXcode's marker). And the manifest's settings: for the ordinary project with a
+// definition that has a value, references among its conditions and flags, and header search paths in quotes under
+// `$(SRCROOT)`, under the SDK and under a setting defined nowhere, the generated manifest holds the definition among C
+// settings written before the Swift ones, the evaluated conditions and flag, the path relative to the target's folder
+// and no `$(`, the log names the two paths left out and the entry a nested reference left, and `swift package
+// dump-package` accepts it. And local packages: for the ordinary project with folder references to packages (one a
+// target links, one nothing links, two that offer the same product) and a product no folder offers, the manifest
+// declares the linked folder and the first of the two by their paths, ties each product to its folder's name, leaves
+// the unoffered product out with a log line, and `swift package describe` accepts it; a package both referenced and
+// listed is declared once and named by its folder, not by the reference's path; and a product named like a declared
+// package keeps its entry. And the mode itself (`src/utils/languageMode.ts`): the rule for every combination of
+// manifest (none, the user's own, VSXcode's, by its marker line) and toolchain; a project with no `Package.swift` gets
+// none, no settings and VSXcode's own language support; with VSXcode's manifest in the folder everything is as before
+// and the client library is never asked; a manifest of the user's own stays byte for byte, also when the start fails,
+// which brings one warning with **Try Again** and **Generate Package.swift** and generates nothing, after which a
+// project-file change, a device pick and the wizard start nothing and the restart command starts; with nothing selected
+// (a target that builds for no listed destination) nothing starts or warns, and the selection the wizard stores starts
+// the support and with it the entries that keep the Swift extension off the workspace's packages, none of which was
+// written before; a project-file change delivered at the moment auto-configure stores its pick is read by activation's
+// own start, the only one; a Generate command in an in-memory window stops the support and writes the settings before
+// the manifest (the harness records with each setting whether the root held a `Package.swift`), after which the window
+// and the next one are in package mode, and declined at the diff prompt it changes nothing; a SwiftPM-generated project
+// used fully from memory is asked with two files, backs up those, leaves `Package.swift` and the settings, and keeps
+// the choice under a key of its own, so that a window in package mode asks again with the four files before it replaces
+// the manifest; Generate there asks with the four files and ends the mode, with "fully" as with "keep", each taking out
+// the entry the window wrote for a package folder; a workspace kept as a SwiftPM package, or dismissed, starts nothing,
+// and kept it does not look `sourcekit-lsp` up (the shim writes the lookups down); and the restart command in each
+// mode. And a stored simulator that is gone, in in-memory mode and in package mode: with the stored identifier replaced
+// by one no simulator has, the next window stores an identifier `simctl` lists as available, of a simulator of the same
+// name, keeps the project, target and scheme, writes no Swift setting and logs one line; a further window changes and
+// logs nothing; with the name gone too an iPhone is stored; a stored My Mac and a stored physical device stay as they
+// are. Requires a full Xcode, since activation runs `xcodebuild -list` and lists simulators (the last scenario needs
+// one available iOS simulator), and Xcode 27.2 or later for the JSON cases. And each target's files in package mode
+// (`src/generators/targetFiles.ts`): the keeper of a file several targets hold (the most files, then the project's
+// order), the folder that holds a target's files, what SwiftPM takes from a folder (a bundle's Swift files included, a
+// dot-folder's not), today's rule followed only where it gives exactly the target's files, a changed entry's sources (a
+// synchronized folder it owns as a folder, not one inside it or one holding none of its files, its other files one by
+// one) and exclusions (everything else, as high as it goes, inside the listed folder too), a hidden folder's file left
+// out, the escaping; and on the build-graph fixture SwiftPM loads the generated package (`swift package describe`),
+// every declared target holds exactly the build graph's files it keeps, less those in hidden folders, at a path that
+// exists, and a Swift file created afterwards in a folder one target owns and another draws a file from is the owner's
+// alone, the package still loading. And an existing workspace in package mode by VSXcode's manifest on a fit toolchain
+// (`generatedPackageRemovalBlocked`, `src/utils/languageMode.ts`, with the harness's `notices`, `dirtyDocuments` and
+// `userSettings`): the offer to remove the generated package; Remove and Reload deletes the manifest and VSXcode's
+// settings block (an emptied settings file too) and reloads, the next window removes `.build` and `Package.resolved` at
+// its start and is served from memory; Keep is remembered and the command still removes; a dismissed offer comes again;
+// with two files unsaved nothing changes and one warning says so; the user-level arguments VSXcode carried into the
+// workspace and a pre-3.12.1 block in `swift.sourcekit-lsp.serverArguments` go with the block; the command run while a
+// project-file change's generation is under way leaves nothing written after the removal; on an unfit toolchain no
+// offer comes and the command says why and removes nothing; after a Generate command the offer does not come; in a
+// window served from memory the command removes a leftover block alone and reloads nothing; a SwiftPM-generated project
+// managed fully gets no offer and the command removes nothing; and the rule itself for every manifest and choice.
 'use strict';
 
 const fs = require('fs');

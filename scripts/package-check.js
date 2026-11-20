@@ -14,6 +14,13 @@
  *
  * Usage: npm run test:package
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:package` — Check that the `.vsix` carries the runtime dependencies and nothing else from
+// `node_modules`: every production dependency folder npm reports (`npm ls --omit=dev --all --parseable`) must be under
+// an entry of `files` in `package.json` and in the list `vsce ls` prints, every `node_modules` entry of `files` must be
+// such a folder, nothing else under `node_modules` may be listed, and `vscode-jsonrpc/node` and
+// `vscode-languageclient/node` must resolve from `out/` to listed files. Run it after adding, removing or updating a
+// dependency: which folders nest inside another depends on what the dev tree hoists. Needs no Xcode.
 'use strict';
 
 const fs = require('fs');

@@ -45,6 +45,46 @@
  *        npm run test:build-graph -- --update    rewrites swift-settings.json and stops; review that diff
  *        VSXCODE_BUILD_GRAPH_CORPUS=<file> npm run test:build-graph    also checks the local projects the file lists
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:build-graph` — Check that the build graph (`src/buildServer/buildGraph.ts`) gives each target the
+// module name, Swift sources and compiler arguments Xcode itself uses. It builds for testing, with signing off: the
+// fixture in `scripts/fixtures/build-graph/` (an app, four frameworks, unit tests and a local package, in the JSON
+// format) for a simulator, for a generic iOS device and, through its multi-platform framework, for My Mac; the SwiftUI
+// fixture for a simulator and for My Mac; the flag-parity fixture at Swift 6.0 and 5.0. For every target of the project
+// Xcode compiled, its Swift driver line and file list must agree with the graph on the module name, the source set, the
+// semantic flags (flag parity's families plus `-parse-as-library` and `-enable-testing`), the SDK, the triple and every
+// search path, and `swiftc -typecheck` must pass with the graph's arguments; the fixture's files don't compile when a
+// file Xcode leaves out is added or a condition is missing. The fixture's recursive header search path is given more
+// folders than the 1,024 Xcode takes from one. It also holds Core Data model bundles in four places (a synchronized
+// folder its target owns, the same but in the target's exclusions, another target's folder that lists it for this one,
+// a version group in the Sources phase): for each target Xcode built, the bundles its log names in `DataModelCompile`
+// must be the graph's `dataModels`, momc must get the graph's module name, VSXcode's own momc run must generate the
+// files Xcode's did, and a file using a generated class must type-check with them and not without. Each target's
+// `synchronizedFolders` must be the folders it owns or is listed in. Then: Xcode's own conversion of the fixture to a
+// pbxproj must give the same graph; a target's dependencies must hold the targets whose product it uses without naming
+// them: on the converted fixture with no target naming three of its frameworks, built twice from nothing, Xcode must
+// build all three before their users where the app links two of them and one of those copies the third, and the graph
+// must give those edges after the named ones, while without the uses Xcode must fail to resolve the app's import and
+// the graph give none; and without a build, a product linked and copied is one dependency, a target's own product and a
+// reference no target makes give none, a target named and used is given once, a use that would close a circle is left
+// out and logged (the first target by name keeps its edge), and a product's membership of a Frameworks phase in the
+// JSON format gives the same edge; the module's list of folders that are one item to Xcode must be the folder-like
+// types of the selected Xcode's file-type specs plus three measured ones, and with a probe folder of every type
+// `xcodebuild -dumpPIF` must give the app target the graph's sources; Xcode's `c99extidentifier`, asked through
+// `-showBuildSettings` for a list of product names and for the edges of every range of the character table
+// (`src/utils/c99Identifier.ts`), must equal the module's; and `generateTargetSettings`' Swift and C entries and log
+// lines for every fixture target, for Debug and Release at three tools versions, with a fixed project, target and SDK
+// folder, must equal `scripts/fixtures/build-graph/swift-settings.json`; so must those of a derived project, the
+// SwiftUI fixture's with definitions that have values (plain, with an equals sign, with a quote, with a backslash, with
+// a nested reference), which no fixture holds. `npm run test:build-graph -- --update` rewrites that file and stops —
+// review that diff. Setting `VSXCODE_BUILD_GRAPH_CORPUS=<file>`, whose lines each name a project bundle's absolute
+// path, a tab and a scheme, also compares the graph with Xcode on those local projects: each is copied without `.git`
+// into the temp folder and built there for testing (with `build` where xcodebuild refuses the scheme for testing),
+// every project target Xcode compiled must be the graph's on module name, sources, semantic flags, SDK, triple and main
+// file, and SwiftPM must load the package package mode generates for the copy; only counts and line numbers are
+// printed, since such projects are private. Requires a full Xcode 27.2 or later and a simulator on iOS 27 or later;
+// **re-run after every Xcode upgrade**. The checks share `scripts/lib/xcodebuild.js`: how a Swift driver line is split
+// and which flags count as semantic, the simulator pick, and the reader of Xcode's file-type specs.
 'use strict';
 
 const fs = require('fs');

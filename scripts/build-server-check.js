@@ -26,6 +26,36 @@
  *
  * Usage: npm run test:build-server          needs a full Xcode with Swift 6.4 or later
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:build-server` — Check that the build server (`src/buildServer/server.ts`) serves the real SourceKit-LSP
+// from memory. The one-target fixture in `scripts/fixtures/build-server/` is laid out in a temp folder; its probe file
+// holds a different error in each branch of `#if targetEnvironment(simulator)`. The compiled server is started in the
+// check's process with the fixture's build graph for a simulator, and Xcode's `sourcekit-lsp` is launched with only
+// `XDG_DATA_HOME` pointing at the server's folder and driven over stdio as an editor that pulls diagnostics. It must
+// see: the folder (mode 700), the socket (mode 600, a path that fits a unix socket address) and the connection file
+// naming `nc`; the server reached; the simulator branch's error and no other; hover on a type from the other file;
+// preparing reaching the owner's callback and a refresh request after it returns (the server answers `{}`: with `null`
+// SourceKit-LSP skips that refresh); an equal model bringing no refresh; `changed()` making the next diagnostics
+// request ask to prepare again, which none did before it; the device model bringing a refresh, then the device branch's
+// error; a file outside the workspace that the target's sources and arguments name, as a source Xcode generates is,
+// compiled with the target (the probe document, changed in the editor only, uses what it declares) and, replaced by
+// another file under its name, read anew at the next diagnostics request with nothing sent and nothing asked; the index
+// written where the server said and the workspace folder unchanged; a clean shutdown; socket and folder gone after
+// dispose. The server's folder must carry its process id, and a start must remove a folder left by a process that is
+// gone while leaving those of live processes (the check's own, another's) and one whose name carries no id. And a file
+// two targets hold (the fixture's target served twice under two names, each with a condition of its own, the probe file
+// warning by the condition it sees): while both list it among their sources SourceKit-LSP takes the target whose name
+// sorts first, and passed through VSXcode's rule (`src/buildServer/sharedSources.ts`) it is taken as the one target
+// that still lists it, the selected one or the one a build has compiled. And the manifests of a workspace's packages
+// (`src/buildServer/packageManifests.ts`): the tools-version line read as SwiftPM reads it (ten forms it accepts and
+// four it refuses, measured with `swift package tools-version`), the language mode by tools version,
+// PackageDescription's minimum macOS version read from its interface as `vtool -show-build` gives the library's, 10.15
+// where the interface is missing, the package folders (relative, sorted, the root's left out) and the events that may
+// change them, the arguments (SwiftPM's, then the module cache, then the manifest) and the target (not buildable); then
+// manifests at tools 5.7, 6.0 and 6.2, a macro package's and one with an error, served to the real SourceKit-LSP: none
+// is prepared or indexed before a file is opened, each then has a hover result on `Package(` and no diagnostics but the
+// error, `swiftc -typecheck` agrees, and nothing comes into the package folders. Requires a full Xcode with Swift 6.4
+// or later; **re-run after every Xcode upgrade**.
 'use strict';
 
 const fs = require('fs');

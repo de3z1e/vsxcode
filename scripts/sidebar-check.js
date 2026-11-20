@@ -19,6 +19,15 @@
  *
  * Usage: npm run test:sidebar
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:sidebar` — Run the compiled sidebar provider in plain Node against a stubbed `vscode`, on a temp copy
+// of the JSON SyncApp fixture: two Swift version changes, each followed by the refresh the project-file watcher makes,
+// with chosen `xcodebuild -list` calls delayed so two loads overlap and the older finishes last (and the controls: the
+// newer last, no overlap). The Swift Language Version row must end on the value the file holds and never go blank, a
+// written value must show at once without a load, a command during a reload must wait for that load rather than start
+// one, one acting on the selection must wait for the newest running load, also one that overtakes the awaited one, and
+// no load may run more than one first-launch check; with no Xcode identity, a first-launch pass must not be shared.
+// Requires a full Xcode.
 'use strict';
 
 const fs = require('fs');

@@ -27,6 +27,42 @@
  *
  * Usage: npm run test:xcode-arguments
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:xcode-arguments` — Check that VSXcode reads the Swift driver's command lines out of a build's output,
+// keeps them, and serves them in place of the arguments it translates (`src/buildServer/xcodeArguments.ts`). Without
+// Xcode, over two excerpts recorded from real builds (`scripts/fixtures/xcode-arguments/`, the recording's temp folder
+// replaced by a placeholder): the reader gives each block whole, cut in two at every position and between the bytes of
+// a character, passes by the other tasks' headers and yields nothing for a block cut off; a block gives its target's
+// name as the model names it, its module name and its products folder, for a package's target and the project's own,
+// which is what a build's end knows of a target before its lines are filed; a command line and a file list are read as
+// Xcode wrote a path with spaces, quotes and glob characters; the lean form drops each flag about the build's outputs
+// and caches with its value and keeps what VSXcode doesn't know, a macro's plugin among them; the record is written and
+// read back, a file of another version reads as empty, and lines that say what is kept are not written again; a target
+// gets Xcode's arguments only under its own products folder and architecture and only while its fingerprint is that of
+// the translation, and the lines of a build for a device are filed under the device's products folder and serve a
+// target translated for it; a package target appears once, from the destination's folder or else the Mac's, and says
+// which of the two, for the Mac's own architecture of two, with its existing files spelled as the editor spells them,
+// tagged when they lie outside the workspace and dropped when none exists; a target with Xcode's arguments also gets,
+// after its own sources, the recorded files that exist in the intermediates of its build folder (the sources Xcode
+// generates), by their real path though the list spells them as xcodebuild does, but no Core Data class, no file that
+// is gone, none of another build folder's intermediates and none it holds already, and a target whose translation
+// changed gets none; lines for a DerivedData that isn't VSXcode's are ignored and those of two are filed apart; a store
+// stopped before its write began writes nothing, one stopped during the write resolves once the file is whole, and
+// nothing is filed afterwards; a target the record holds lines for counts as compiled also where they no longer fit its
+// translation, and not one translated for another products folder or one the record holds none for; and the rule for a
+// file several targets hold (`src/buildServer/sharedSources.ts`): a list without such a file comes back as it is, the
+// file stays with a holder a build has compiled, among those with the selected target, else with the first by name
+// (compared by code units), with three holders each file is decided by its own, a target left without sources stays in
+// the list, and nothing is changed in place; a holder the selected scheme builds keeps the file before every other
+// where those targets are known, and where the scheme builds no holder the rule is as before. With Xcode 27.2 or later
+// and a simulator on iOS 27 or later (reported as skipped otherwise): the multi-target fixture is built for testing,
+// its output read, the record applied to the build graph (computed as the language support computes it, with the Core
+// Data classes of VSXcode's own momc run), and `swiftc -typecheck` must pass for every target, the package's included;
+// the Core Data classes Xcode generated, which its file lists name in the intermediates, must not be served beside
+// VSXcode's own; a second build with nothing changed prints no line. With `VSXCODE_MACRO_CHECK=1` (needs the network:
+// the fixture's package depends on swift-syntax) a project using a macro from a local package is built and the file
+// using it served to the real SourceKit-LSP: no diagnostics with the applied arguments, the missing plugin with the
+// translated ones. **Re-run after every Xcode upgrade**: the block's form and the flags are Xcode's.
 'use strict';
 
 const fs = require('fs');

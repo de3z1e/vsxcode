@@ -31,6 +31,105 @@
  *
  * Usage: npm run test:prepare
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:prepare` — Check when VSXcode builds for the editor and what a prepare request of SourceKit-LSP waits
+// for. The compiled coordinator (`src/buildServer/prepare.ts`) runs with a build the check starts and ends by hand and
+// with stamps the check keeps: with nothing built the first request waits for a build, the one for testing, run in the
+// environment the coordinator is handed (the window's Xcode), and one that arrives meanwhile waits for the same; a
+// build that succeeded, or that failed after it compiled something, leaves its stamp; one that compiled nothing leaves
+// none, answers the request at its end, also when files changed while it ran, and is not started again while nothing
+// has changed; after a change it is tried again beside the reply, with no second wait in the same window, while a
+// coordinator started anew on the same folder waits for a build again; with a stamp a request is answered at once, so
+// is every request while the owed build runs, and open files are asked to look again when it ends; nothing is built
+// while a build or test run of the user's is under way: with a stamp a request is answered meanwhile and the owed build
+// follows, without one it waits across the user's build for the editor's that comes after it; a build of the user's
+// stops a running one and may start only once that one's process is gone, and makes the output neither older nor newer;
+// a build under way for another selection is stopped, not waited for; no build starts before the owner's word that the
+// stored selection has been checked, with and without a stamp, or before a limit the check sets short for a word that
+// never comes (a word that fails or cannot be asked for counts as given, it is asked for once, and a request that waits
+// for it is answered when the coordinator is disposed); a request, or an owed build, whose check before the build ends
+// to find the selection changed goes on for the selection as it then is, with no build for the one before; the output
+// is current for the command it was built by (another command makes it not current with no change counted, the first
+// again finds it current, a build for the other that still runs when the selection comes back is stopped and leaves the
+// output current for neither, and a build by another command is no follow-up of the last one's); a scheme xcodebuild
+// refuses for testing before anything is compiled (exit 70 with its line about the scheme, or with the line that finds
+// no destination for the action) is built by the same command with `build`, which the scheme keeps once that has
+// compiled or succeeded, while a refusal for both actions and an exit 70 with neither line (a device that is not there)
+// are followed by nothing and remember nothing; a build that ended with exit 74 before compiling runs once more with
+// `-skipPackageUpdates`, and no third time; a build that changes the workspace each time it runs gets two builds and no
+// more until something changes while none runs, also when the editor reports its writes just after it has ended, while
+// a change the language support reports itself (a changed translation or selection) is built whenever it comes; no
+// command or a pending first launch builds nothing, and with a stamp a request does not wait for the first-launch
+// check; after a build for the Mac, ended or stopped, the build's record of the apps it registered is handed on to be
+// taken out of the system's registry, and once more a moment later, at the latest when the coordinator is disposed,
+// while for another destination nothing is; dispose stops the build and waits for its process. Then the runner (a
+// stopped build is gone when it resolves, also one that ignores SIGTERM; a stop sends SIGTERM unless its caller names
+// another signal; it runs the build in the environment it is given), the object that counts what the user has under way
+// (`src/utils/userActivity.ts`), the task terminal (with nothing listening it spawns in the step `open` is called in;
+// closed while it waits for a build of the editor's to go, it never spawns; a process that can't be started ends its
+// activity; what its process prints reaches the terminal with its line ends turned), and the editor's build command
+// (`editorBuildCommandLine`: one shape for a simulator, a generic iOS device and the Mac, unsigned, into the
+// workspace's own folder, with no provisioning flag, no SDK and no bundle id override, each argument reaching
+// xcodebuild as it is whatever characters it holds; the stamp's and the record's paths). And where a build's output
+// goes: the runner hands on what a build prints, as bytes and in order; a failed build's log line names its first error
+// lines and a stopped one's the driver lines it had printed; the coordinator reads the output itself for whether a
+// compiler ran and whether xcodebuild refused the scheme, also across the pieces the output arrives in; a reader that
+// can't be made, or that fails when the build has ended, keeps no build from running or ending. And the modules VSXcode
+// makes where Xcode's build delivered none: the coordinator tells a build's reader how the build ended (stopped, the
+// exit code, whether a compiler ran) and says that the output is current with no build running only then; and
+// `src/buildServer/standInModules.ts`, with an emit the check stands in for and folders in a temp folder: after a build
+// that tried targets and left them without a module, a look makes the modules of the asked targets' dependencies, a
+// dependency's dependency first and each once where two depend on each other, through a response file in a staging
+// folder named with the process, which ends with the flag for one job over the whole module, and only the module's own
+// files leave that folder; none for a target the products folder holds a module of (plain, in a framework named
+// otherwise, behind the Mac's link), for one the build did not try, one without Swift sources, one whose arguments
+// import its own Objective-C module, or the asked target itself; a module is made again after a saved source, also one
+// saved while the module was being made, when it does not say what it was made from, when its arguments differ, when a
+// dependency's module was made again or holds other bytes, and not when that module was only written anew; one a look
+// finds beside a module Xcode has delivered since is removed, and what was made against it made again; an emit that
+// gives none, or runs into its limit, is not run again while nothing changed; a later build removes the module of a
+// target it delivered or did not try and keeps a still missing one's; after a build that failed before any compiler ran
+// a target without a module gets one untried, and the first build that compiles, or that ends well with nothing to
+// compile, removes it; after a build that left nothing missing, also one with nothing to compile, a look waits for
+// nothing, although an earlier destination's build left a target missing in a folder of its own; with something missing
+// it waits for the build's lines to be served; where nothing may be made it makes nothing and says so, a yield stops
+// the emit under way without its module being put in place, and the next look makes it; one emit at a time; a stop ends
+// it for good; at the start what an earlier window left for a delivered or unknown target goes, as do staging folders
+// of processes that are gone. And a package's targets: one a failed build tried and left without a module is made
+// before the project target whose sources import it; of two the one the other imports first, for fourteen forms of the
+// import line and whichever way the names sort, while a line commented out names none; a request for a package target
+// makes what it imports and not the target; a module made again makes its importers' be made again; a file's imports
+// are read again once it is saved, and never behind a module Xcode delivered; a target a failed build was the first to
+// compile, given as its block names it, is missing, and made once the targets hold it; a build that ended well leaves
+// nothing missing whatever it tried; an import is followed only to a package target built to the importer's own folder;
+// of a model's targets, modules are made for the project's and for the package targets taken from the destination's
+// folder, which alone get the folder first in their arguments; and a build's end takes a block's module name and folder
+// only for a target that is not held and is built to the destination's folder. And two commands, the selected scheme's
+// and one for the file in front: each keeps how new its output is, so going from one to the other and back with nothing
+// changed builds nothing and a change makes each be built when it is the command; a build that completes after the
+// command changed is followed by the new command's owed build and a stopped one owes nothing; a change reported just
+// after a follow-up moves that command's count alone; the coordinator says whether a build runs. The editor's command
+// with coverage and the three sanitizers off (coverage for testing alone) and `-skipPackageUpdates` still the word
+// before the action, and the listing's command line. The decision (`src/buildServer/frontScheme.ts`, with a listing the
+// check stands in for): the selected scheme's targets and what they depend on; a target outside gets the scheme of its
+// name, then those whose file names it in the order of their names, each only where its listing lists it or a target
+// depending on it; a scheme that lists nothing for testing is asked for the Build action; a candidate that lists
+// nothing is passed by, one whose build left no lines for the target is dropped; a target no scheme builds is named
+// once per window; while a candidate's answer is to come the decision is pending; failures (exit 74, no exit code, an
+// output that is no list) are asked once more and then passed by until a build ends well; the selected scheme's answer
+// that lists nothing counts as not known; after a change everything is asked anew with the old answers deciding
+// meanwhile, another selected scheme forgets them, and an answer from before either is not taken; no listing where none
+// may start, one at a time, a yield and a stop that end one under way. The scheme files and test plans
+// (`src/parsers/schemes.ts`), xcodebuild's listing read, the paths that make the schemes be asked anew, and the dwell.
+// And the modules per scheme: one scheme's good build leaves what another's failed build left missing, and "builds
+// compile nothing" holds while any scheme's last build ended so, which the modules' maker says once when it comes and
+// once when it ends. And a local package's own schemes (`src/buildServer/packageSchemes.ts`): a package's scheme files
+// (shared and the user's own, one of each name, the package's own targets, a test plan relative to the package's
+// folder), the package a file lies in (the nearest; not its manifest, its `.build` or `.swiftpm`; not a sibling folder
+// whose name begins alike; none outside the workspace folder), the candidates' order, what a build said (built; refused
+// by each of three lines; failed for a compile error, at planning, for packages, for a signal), drops per file, the
+// lines said once, forgetting; and the coordinator's `currentFor` (current for a command that need not be the one a
+// build would run now). Needs no Xcode.
 'use strict';
 
 const fs = require('fs');

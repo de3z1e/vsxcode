@@ -19,6 +19,16 @@
  *     also run the parsers and four writer edits over local projects. Output is counts and list indexes
  *     only, and the goldens directory must be outside the repository because it holds private project data.
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:pbxproj` — Run every exported pbxproj parser, plus a fixed set of pbxproj writer edits, over the
+// fixtures in `scripts/fixtures/pbxproj/` and diff the results against the reviewed goldens in
+// `scripts/fixtures/pbxproj/goldens/`. Each fixture must pass `plutil -lint` with and without its comments, every entry
+// must reproduce the commented golden when the comments are stripped (the script's `COMMENT_FREE` table lists the entry
+// families and must cover every one recorded), and every writer edit's output must lint. `npm run test:pbxproj --
+// --update` rewrites the goldens — review that diff. Setting `VSXCODE_PBXPROJ_CORPUS=<file listing project.pbxproj
+// paths>` and `VSXCODE_PBXPROJ_CORPUS_GOLDENS=<directory outside the repo>` also runs the parsers and four writer edits
+// over local projects, printing counts and list indexes only; those goldens hold private project data, so the script
+// refuses a directory inside the repository.
 'use strict';
 
 const fs = require('fs');

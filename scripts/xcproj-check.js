@@ -31,6 +31,30 @@
  * Usage: npm run test:xcproj                  check
  *        npm run test:xcproj -- --update      rewrite the goldens, then review the diff
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:xcproj` — Check that VSXcode's JSON5 reader (`src/parsers/xcprojText.ts`) reads Xcode 27.2's JSON
+// project file (`project.xcproj`) the way Xcode's own reader does. It runs over the fixtures in
+// `scripts/fixtures/xcproj/` (each pbxproj fixture converted by `xcodebuild -convert-project xcproj` and stored as
+// Xcode wrote it, plus `json5-syntax`, a hand-written project in the JSON5 syntax Xcode accepts) and over a table of
+// syntax cases embedded in a valid project. Every case must get the verdict `xcprojformatter` (Xcode's own reader)
+// gives, live, and every accepted value must match plutil's, except where plutil differs from Xcode: a duplicated key,
+// where Xcode keeps the first and plutil the last, and `Infinity`/`NaN`, which only Xcode accepts. Every node's offsets
+// must re-read to its value. Then the lowering into the project index (`src/parsers/xcprojIndex.ts`): for every valid
+// fixture, including `features` (every construct the lowering handles, in `xcprojformatter`'s canonical form), what
+// VSXcode reads from the index must equal what it reads from Xcode's own `xcodebuild -convert-project pbxproj` of the
+// file on a temp copy (offline; result bundles kept in the temp folder); every `invalid-*` fixture, one fault each,
+// must be refused by Xcode and by the reader, for the reason its header names; `json5-syntax` must lower exactly as its
+// canonical form does; and every parser's output must match the reviewed goldens in `scripts/fixtures/xcproj/goldens/`.
+// The JSON writer's cases (each operation, the sync's sequences, path edge cases, membership forms, declines undoing
+// only their change, new handles, a hand-written CRLF project, 300 adds into a 5,000-file project within 5 s) must each
+// read back with the expected change, keep every other id, be left unchanged by `xcprojformatter` and convert. So must
+// the Core Data cases (add, refresh, move, remove, declines) and the build-setting cases, whose values are read back
+// from Xcode's own conversion of the output, each differing from the input only inside its edited spans. Last, the
+// definition file (`src/utils/projectFile.ts`): which of `project.pbxproj` and `project.xcproj` a bundle resolves to
+// (both, neither, backups beside it ignored); `writeProjectFile` writing only into the file that was read and never
+// creating one (a switched, doubled, missing or vanishing file gives false and changes nothing, a shorter text
+// truncates); and whether a JSON project needs a newer Xcode than the selected one. `npm run test:xcproj -- --update`
+// rewrites the goldens — review that diff. Requires Xcode 27.2 or later; **re-run after every Xcode upgrade**.
 'use strict';
 
 const fs = require('fs');

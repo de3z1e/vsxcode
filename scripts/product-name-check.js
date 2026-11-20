@@ -18,6 +18,16 @@
  *
  * Usage: npm run test:product-name
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:product-name` — Check that VSXcode names a target's product as Xcode does (`src/utils/productName.ts`).
+// For sixteen variants of the Xcode 27 app fixture's `PRODUCT_NAME` (the template's `$(TARGET_NAME)`, literals, curly
+// braces, text around a reference, `$(PROJECT_NAME)`, `c99extidentifier`, a value set at the project only or inherited
+// from it, another setting of the target's or the project's, one value per configuration), each laid out under a
+// project file of another name, the selected Xcode is asked for the setting (`xcodebuild -showBuildSettings`) and
+// VSXcode must give the same, which is never the target's `productName` field (`MyApp` in that fixture). For the four
+// variants VSXcode cannot evaluate from the project file (a name defined nowhere in it, alone or with text;
+// `rfc1034identifier`; no value anywhere) it must give that field, and the check prints what Xcode says beside it.
+// Requires a full Xcode; **re-run after every Xcode upgrade**.
 'use strict';
 
 const fs = require('fs');

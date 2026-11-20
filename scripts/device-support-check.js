@@ -14,6 +14,12 @@
  *
  * Usage: npm run test:device-support
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:device-support` — Run the compiled device-symbols lookup (`src/utils/deviceSupport.ts`) over temp
+// folders in both layouts Xcode uses under `~/Library/Developer/Xcode/iOS DeviceSupport` (flat up to Xcode 26,
+// per-architecture from Xcode 27), the partial states a copy leaves behind, and every device folder in this Mac's real
+// tree; and the `xcodebuild -prepareDeviceSupport` output parser over transcripts recorded from Xcode 27.0 and 26.6,
+// whole and cut mid-line. Needs no Xcode.
 'use strict';
 
 const fs = require('fs');

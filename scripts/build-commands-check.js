@@ -16,6 +16,15 @@
  *
  * Usage: npm run test:build-commands
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:build-commands` — Check the xcodebuild flags the build commands pass for a destination
+// (`src/utils/destination.ts`, `src/generators/buildTasks.ts`): a simulator or a device is named by `-destination
+// "id=…"` alone, in the flag list and in each of the four command lines, with no `-sdk`; a device keeps
+// `-allowProvisioningUpdates`; My Mac's flags are unchanged. Then, under Xcode 27 or later, it builds the SwiftUI
+// fixture for a simulator with those flags and requires that the build request Xcode records overrides no `SDKROOT`
+// (the override reaches package macro targets and breaks them on the simulator); a control build with `-sdk
+// iphonesimulator` put back must show the override. The first half needs no Xcode; the build needs a full Xcode 27 or
+// later and a simulator on iOS 27 or later, and is reported as skipped under an older Xcode.
 'use strict';
 
 const fs = require('fs');

@@ -21,6 +21,17 @@
  *        VSXCODE_XCODE_APPS=/path/Xcode-27.app:/path/Xcode-26.app npm run test:sourcekit-lsp
  *        (colon-separated bundles, for Xcodes installed somewhere other than the defaults)
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:sourcekit-lsp` — Run the compiled SourceKit-LSP argument builder (`src/utils/sourceKitLSP.ts`): the
+// simulator list must stay what earlier versions wrote, the device list must name the iPhoneOS platform, and a stored
+// value must compare equal only to the same list. Merging into `swift.buildArguments` must strip every block VSXcode
+// wrote (any destination, Xcode or deployment version) and nothing else, keep the user's own arguments in order, carry
+// the user setting over while the workspace has no value, and leave a value that isn't a list of strings alone. Under
+// every Xcode found among `/Applications/Xcode.app` and `/Applications/Xcode_26.app` (override with a colon-separated
+// `VSXCODE_XCODE_APPS`), every path in both lists must exist, and probes type-checked with `swiftc`, the lists after a
+// host `-target` as SwiftPM passes them, must reach the `#else` of `#if targetEnvironment(simulator)` under the device
+// list only and resolve `import XCTest` under both with the test targets' simulator search paths. Requires a full
+// Xcode. **Re-run after every Xcode upgrade.**
 'use strict';
 
 const fs = require('fs');

@@ -10,6 +10,11 @@
  *
  * Usage: npm run test:agent-guide
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:agent-guide` — Run the compiled agent guide link builder (`src/utils/agentGuide.ts`) over the
+// repository URL forms `package.json` may use; check that this repository's `package.json` links `docs/AGENT_README.md`
+// at `v<version>` and that the guide exists at that path; and check the copied prompt stays on one line, naming the
+// selected project and scheme only when there is a selection. Needs no Xcode.
 'use strict';
 
 const fs = require('fs');

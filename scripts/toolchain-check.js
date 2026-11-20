@@ -19,6 +19,18 @@
  *        VSXCODE_XCODE_APPS=/path/Xcode-27.app:/path/Xcode-26.app npm run test:toolchain
  *        (colon-separated bundles, for Xcodes installed somewhere other than the defaults)
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:toolchain` — Run the compiled toolchain helpers in plain Node under every Xcode found among
+// `/Applications/Xcode.app` and `/Applications/Xcode_26.app` (override with a colon-separated `VSXCODE_XCODE_APPS`),
+// selecting each through `DEVELOPER_DIR`: the detected version, the simulator UI it picks (Device Hub from Xcode 27,
+// Simulator.app before) and the reveal snippet's shape; devicectl device-list parsing over placeholder documents in
+// both JSON shapes; and the supported-language-mode probe under both compiler wordings, live and recorded; and
+// `xcodebuild -prepareDeviceSupport` live under each Xcode (the capability is reported, an unknown device is rejected
+// once its search times out, an abort kills xcodebuild). And, with no Xcode involved, which simulator takes the place
+// of a stored one that the list of available simulators does not hold (`replacementSimulator`): none for an empty list
+// or while the stored identifier is listed; else the first of the same name, else the first whose name begins with
+// "iPhone", else the first; a selection stored with a name and no identifier gets the first simulator of its name.
+// Requires a full Xcode. **Re-run after every Xcode upgrade** together with `test:flag-parity`.
 'use strict';
 
 const fs = require('fs');

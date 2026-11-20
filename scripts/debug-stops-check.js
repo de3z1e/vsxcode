@@ -10,6 +10,12 @@
  *
  * Usage: npm run test:debug-stops
  */
+// What this check covers, in full (moved from CLAUDE.md):
+// `npm run test:debug-stops` — Run the compiled lldb-dap stop classifier (`src/utils/debugStops.ts`) over stop bodies
+// recorded from real sessions: the device-launch artifacts it must resume (SIGSTOP, negative-id internal breakpoints, a
+// no-reason initial-attach stop) and the user stops it must never resume (breakpoint, step, a pause that lldb-dap
+// reports exactly like the launch SIGSTOP, crashes, anything unrecognized), plus the pending-request transitions. Needs
+// no Xcode.
 'use strict';
 
 const path = require('path');
