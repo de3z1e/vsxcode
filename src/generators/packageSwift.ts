@@ -1,3 +1,4 @@
+import { swiftStringContents } from './targetFiles';
 import type {
     DeploymentTarget,
     ProductDefinition,
@@ -165,11 +166,16 @@ export function formatTargets(targets: TargetOutput[]): string {
                 }
             }
 
-            properties.push(`${indent(3)}path: "${target.path}"`);
+            properties.push(`${indent(3)}path: "${swiftStringContents(target.path)}"`);
 
             if (target.exclude && target.exclude.length > 0) {
-                const excludeItems = target.exclude.map((e) => `"${e}"`);
+                const excludeItems = target.exclude.map((e) => `"${swiftStringContents(e)}"`);
                 properties.push(formatTargetArray('exclude', excludeItems, 3));
+            }
+
+            // Swift requires the declared parameter order: after `exclude`, before `resources`.
+            if (target.sources && target.sources.length > 0) {
+                properties.push(formatTargetArray('sources', target.sources.map((source) => `"${swiftStringContents(source)}"`), 3));
             }
 
             if (target.resources && target.resources.length > 0) {

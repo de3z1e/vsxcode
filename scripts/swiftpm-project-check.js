@@ -56,7 +56,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 const { runSteps, hashFiles, changedFiles, SYNC_WATCHERS } = require('./lib/extension-harness.js');
 const { writeXcrunShim, shimEnvironment } = require('./lib/xcrun-shim.js');
 
@@ -230,6 +230,121 @@ function checkNoCrash(result, expect) {
 }
 
 const SCENARIOS = [
+    {
+        name: "package mode: each target from the project's real files (src/generators/targetFiles.ts), the rules",
+        run() {
+            const expect = expectations('target files');
+            const files = require(path.join(OUT, 'generators', 'targetFiles.js'));
+            // A file two targets hold goes to the one with the most files, the earlier in the project on a tie.
+            const { kept, shared } = files.keptSources([
+                { name: 'Small', sources: ['/w/Shared.swift', '/w/S.swift'] },
+                { name: 'Big', sources: ['/w/Shared.swift', '/w/B1.swift', '/w/B2.swift'] },
+                { name: 'Tie', sources: ['/w/T.swift', '/w/Both.swift'] },
+                { name: 'Later', sources: ['/w/L.swift', '/w/Both.swift'] },
+                { name: 'Empty', sources: [] }
+            ]);
+            expect.that(JSON.stringify(kept.get('Big')) === JSON.stringify(['/w/B1.swift', '/w/B2.swift', '/w/Shared.swift']) && JSON.stringify(kept.get('Small')) === JSON.stringify(['/w/S.swift'])
+                && kept.get('Tie').includes('/w/Both.swift') && !kept.get('Later').includes('/w/Both.swift') && kept.get('Empty').length === 0,
+                `the keepers: ${JSON.stringify([...kept])}`);
+            expect.that(shared.map((entry) => `${entry.file} ${entry.holders.join('+')} ${entry.keeper}`).join(', ') === '/w/Both.swift Tie+Later Tie, /w/Shared.swift Small+Big Big',
+                `the shared files: ${JSON.stringify(shared)}`);
+            expect.that(files.commonFolder('/w', ['/w/App/X/a.swift', '/w/App/Y/Z/b.swift']) === 'App' && files.commonFolder('/w', ['/w/a.swift', '/w/A/b.swift']) === '.',
+                'the folder that holds the files');
+            expect.that(files.swiftStringContents('a"b\\c') === 'a\\"b\\\\c', 'a path is written as a Swift string literal');
+
+            // On disk: what SwiftPM takes from a folder, today's rule, and the entry of a target it misses.
+            const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-swiftpm-project-files-')));
+            const write = (relative, text = '') => { fs.mkdirSync(path.dirname(path.join(root, relative)), { recursive: true }); fs.writeFileSync(path.join(root, relative), text); };
+            try {
+                for (const relative of ['App/A.swift', 'App/Sub/B.swift', 'App/.hidden/H.swift', 'App/Info.plist', 'App/Assets.xcassets/Contents.json', 'App/Thing.bundle/Inner.swift',
+                    'App/Model.xcdatamodeld/Model.xcdatamodel/contents', 'App/Empty/notes.md', 'Extras/E.swift', 'Extras/Other.swift', 'Other/O.swift', 'Package.swift']) {
+                    write(relative, relative.endsWith('.swift') ? 'struct X {}\n' : '');
+                }
+                const manifest = path.join(root, 'Package.swift');
+                const at = (relative) => path.join(root, relative);
+                const taken = files.swiftFilesUnder(at('App'), ['Sub'], manifest).map((file) => path.relative(root, file));
+                expect.that(taken.join(' ') === 'App/A.swift App/Thing.bundle/Inner.swift', `SwiftPM takes every Swift file but those in a dot-folder or excluded, a bundle's included: ${taken}`);
+                expect.that(files.followsFolderRule(at('App'), ['Sub', 'Thing.bundle'], [at('App/A.swift')], manifest) && !files.followsFolderRule(at('App'), ['Thing.bundle'], [at('App/A.swift')], manifest)
+                    && !files.followsFolderRule(at('App'), ['Sub', 'Thing.bundle'], [at('Extras/E.swift')], manifest),
+                    "today's rule is followed only where it gives SwiftPM exactly the target's files, the same number of other files not");
+                const keptFiles = ['App/A.swift', 'App/Sub/B.swift', 'App/.hidden/H.swift', 'Extras/E.swift'].map(at);
+                const layout = files.targetLayout(root, keptFiles, [at('App'), at('App/Sub'), at('Other')], manifest);
+                expect.that(layout.path === '.' && layout.sources.join(' ') === 'App Extras/E.swift'
+                    && layout.exclude.join(' ') === 'App/Assets.xcassets App/Empty App/Info.plist App/Model.xcdatamodeld App/Thing.bundle Extras/Other.swift Other'
+                    && layout.hidden.map((file) => path.relative(root, file)).join(' ') === 'App/.hidden/H.swift',
+                    `a target's entry: the folder that holds its files, a synchronized folder it owns as a folder (not one inside it, not one with none of its files), its other files one by one, everything else excluded as high up as it goes, inside the listed folder too, its file in a hidden folder left out: ${JSON.stringify(layout)}`);
+                const nested = files.targetLayout(root, ['App/Sub/B.swift'].map(at), [at('App')], manifest);
+                expect.that(nested.path === 'App/Sub' && nested.sources.join(' ') === 'B.swift', `a synchronized folder above the target's folder gives no entry: ${JSON.stringify(nested)}`);
+                // What SwiftPM can't take is set apart: a file in a hidden folder, and one outside the package's root.
+                const usable = files.usableFiles(at('App'), [at('App/A.swift'), at('App/.hidden/H.swift'), at('App/.Dot.swift'), at('Extras/E.swift')]);
+                expect.that(usable.files.join(' ') === at('App/A.swift') && usable.hidden.join(' ') === `${at('App/.hidden/H.swift')} ${at('App/.Dot.swift')}` && usable.outside.join(' ') === at('Extras/E.swift'),
+                    `a hidden file, a file in a hidden folder and one outside the package's root are set apart: ${JSON.stringify(usable)}`);
+                // A folder that holds the target's files through a link is never excluded; the folder it links to is.
+                fs.mkdirSync(at('Real'));
+                fs.writeFileSync(at('Real/K.swift'), 'struct K {}\n');
+                fs.symlinkSync(at('Real'), at('Linked'));
+                const linked = files.targetLayout(root, [at('Linked/K.swift'), at('Extras/E.swift')], [], manifest);
+                expect.that(linked.sources.includes('Linked/K.swift') && !linked.exclude.includes('Linked') && linked.exclude.includes('Real'),
+                    `a linked folder that holds the target's file is kept: ${JSON.stringify(linked)}`);
+            } finally {
+                fs.rmSync(root, { recursive: true, force: true });
+            }
+            return { problems: expect.problems, logs: [] };
+        }
+    },
+    {
+        name: "package mode: each target from the project's real files, on the build-graph fixture, as SwiftPM reads the manifest",
+        run() {
+            const expect = expectations('target files, SwiftPM');
+            const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-swiftpm-project-graph-')));
+            const work = path.join(root, 'work');
+            const workspace = { root: work, statePath: path.join(root, 'state.json') };
+            const sources = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'build-graph', 'sources.json'), 'utf8')).files;
+            const layoutFiles = { 'Graph.xcodeproj/project.xcproj': fs.readFileSync(path.join(FIXTURES, 'build-graph', 'Graph.xcproj.txt'), 'utf8'), ...sources };
+            for (const [relative, text] of Object.entries(layoutFiles)) {
+                fs.mkdirSync(path.dirname(path.join(work, relative)), { recursive: true });
+                fs.writeFileSync(path.join(work, relative), text);
+            }
+            let open;
+            try {
+                [open] = runPackage(workspace, [{ kind: 'activate' }]);
+                checkNoCrash(open, expect);
+                const manifest = fs.readFileSync(path.join(work, 'Package.swift'), 'utf8');
+                const { buildGraph } = require(path.join(OUT, 'buildServer', 'buildGraph.js'));
+                const { keptSources, hiddenToSwiftPM } = require(path.join(OUT, 'generators', 'targetFiles.js'));
+                const developerDir = execFileSync('xcode-select', ['-p'], { encoding: 'utf8' }).trim();
+                const graph = buildGraph({ contents: layoutFiles['Graph.xcodeproj/project.xcproj'], projectDir: work, configurationName: 'Debug', destination: 'simulator', developerDir,
+                    productsRoot: path.join(root, 'Products'), moduleCachePath: path.join(root, 'ModuleCache'), toolchainSwiftVersion: '6.4', hostArchitecture: os.arch() === 'x64' ? 'x86_64' : 'arm64' });
+                const { kept } = keptSources(graph);
+                const describe = () => {
+                    const run = spawnSync('xcrun', ['swift', 'package', '--package-path', work, '--scratch-path', path.join(root, 'build'), 'describe', '--type', 'json'], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 600000 });
+                    let json;
+                    try { json = JSON.parse(run.stdout.slice(run.stdout.indexOf('{'))); } catch { json = undefined; }
+                    return { status: run.status, json, error: (run.stderr || '').split('\n').find((line) => /error/.test(line)) };
+                };
+                const described = describe();
+                expect.that(described.status === 0 && described.json !== undefined, `SwiftPM does not load the generated package: ${described.error}`);
+                const wrong = [];
+                for (const target of (described.json || { targets: [] }).targets) {
+                    if (!kept.has(target.name)) { continue; }
+                    const base = path.isAbsolute(target.path) ? target.path : path.join(work, target.path);
+                    const taken = (target.sources || []).map((source) => path.join(base, source)).sort();
+                    const wanted = kept.get(target.name).filter((file) => !hiddenToSwiftPM(work, file)).sort();
+                    if (JSON.stringify(taken) !== JSON.stringify(wanted) || !fs.existsSync(base)) { wrong.push(`${target.name}: ${taken.length} taken, ${wanted.length} wanted`); }
+                }
+                expect.that(described.json !== undefined && wrong.length === 0, `a declared target does not hold exactly the build graph's files it keeps, less those in hidden folders, at a path that exists: ${wrong.join('; ')}`);
+                expect.that(/name: "Kit",[\s\S]*?sources:/.test(manifest) || /name: "App",[\s\S]*?sources: \[/.test(manifest), 'no target entry names its files');
+                // A Swift file created afterwards in Kit, which Kit owns and App gets a file from: Kit's alone, and the package still loads.
+                fs.writeFileSync(path.join(work, 'Kit', 'AddedLater.swift'), 'public struct AddedLater {}\n');
+                const again = describe();
+                const holders = again.json ? again.json.targets.filter((target) => (target.sources || []).some((source) => source.endsWith('AddedLater.swift'))).map((target) => target.name) : [];
+                expect.that(again.status === 0 && holders.join(',') === 'Kit', `a Swift file created afterwards in Kit went to ${holders.join(', ') || 'no target'} (exit ${again.status}: ${again.error})`);
+            } finally {
+                fs.rmSync(root, { recursive: true, force: true });
+            }
+            return { problems: expect.problems, logs: open ? [open] : [] };
+        }
+    },
     {
         name: 'ordinary project: no dialog, everything as before',
         run() {
@@ -1096,7 +1211,9 @@ const SCENARIOS = [
             expect.that(open.changed.includes('Package.swift') && manifest.length > 0, 'Package.swift was not generated');
             for (const [entry, what] of [
                 ['.define("FEATURE_LEVEL", to: "3")', 'the definition with a value'],
-                ['.headerSearchPath("../Vendor/include")', "the header search path under the project's folder, from the target's folder"],
+                // From the target's folder, which is the project's root: its files are SyncApp/ and Extras/, so its entry names their common folder.
+                ['.headerSearchPath("Vendor/include")', "the header search path under the project's folder, from the target's folder"],
+                ['path: "."', "the target's folder: the one that holds all its files"],
                 ['.define("ONE")', 'the first condition another setting names'],
                 ['.define("TWO")', 'the second condition another setting names'],
                 ['.unsafeFlags(["-DFLAG_SyncApp"])', "the flag with the target's name"]

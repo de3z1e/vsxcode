@@ -79,8 +79,8 @@ In package mode, unless the workspace root holds a `Package.swift` that VSXcode 
 
 - Detects the first `.xcodeproj` in the workspace (or lets you pick when multiple exist) and reads its project file, `project.pbxproj` or `project.xcproj`.
 - Extracts Swift tools version, platform deployment targets, targets, and product metadata.
-- Resolves target source paths on disk, including `productName` directory lookup.
-- Resolves resource file paths on disk relative to the target directory.
+- Gives each target the Swift files the project gives it: a target whose folder holds exactly those keeps its folder, as before; another names the folder that holds its files, lists them (a synchronized folder as a folder, so a file you create there joins it) and excludes the rest. A file two targets share goes to the one with the most files.
+- Resolves resource file paths on disk relative to the target directory, for a target that keeps its folder.
 - Declares the Swift packages the project uses and ties each product a target links to its package: remote ones with their requirement, local ones by their path, also a local package the project lists as a plain folder (as Xcode shows one dragged into the project).
 - Includes per-target Swift settings translated from the target's build settings — `.swiftLanguageMode`, `.define`, `.enableUpcomingFeature`, `.enableExperimentalFeature`, `.defaultIsolation`, `.strictMemorySafety`, `.treatWarning`, `.treatAllWarnings` and `.interoperabilityMode`, falling back to `.unsafeFlags` where the tools version has no first-class form — plus preprocessor definitions with a value (as C settings), linked system frameworks, resources, header search paths, target dependencies, and excluded files. Build-setting references in these values (`$(SRCROOT)`, a setting of your own) are followed as Xcode follows them, and a setting SwiftPM would refuse the whole manifest for is left out, with a line in the output channel.
 - Runs Core Data class generation (momc) for targets with `.xcdatamodeld` models and wires the generated sources into the manifest, so codegen types resolve in IntelliSense.

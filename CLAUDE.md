@@ -143,7 +143,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   scheme, writes no Swift setting and logs one line; a further window changes and logs nothing; with the name gone
   too an iPhone is stored; a stored My Mac and a stored physical device stay as they are. Requires a full Xcode,
   since activation runs `xcodebuild -list` and lists simulators (the last scenario needs one available iOS
-  simulator), and Xcode 27.2 or later for the JSON cases.
+  simulator), and Xcode 27.2 or later for the JSON cases. And each target's files in package mode
+  (`src/generators/targetFiles.ts`): the keeper of a file several targets hold (the most files, then the project's
+  order), the folder that holds a target's files, what SwiftPM takes from a folder (a bundle's Swift files included,
+  a dot-folder's not), today's rule followed only where it gives exactly the target's files, a changed entry's sources
+  (a synchronized folder it owns as a folder, not one inside it or one holding none of its files, its other files one
+  by one) and exclusions (everything else, as high as it goes, inside the listed folder too), a hidden folder's file
+  left out, the escaping; and on the build-graph fixture SwiftPM loads the generated package (`swift package
+  describe`), every declared target holds exactly the build graph's files it keeps, less those in hidden folders, at
+  a path that exists, and a Swift file created afterwards in a folder one target owns and another draws a file from is
+  the owner's alone, the package still loading.
 - `npm run test:sidebar` — Run the compiled sidebar provider in plain Node against a stubbed `vscode`, on a temp copy of
   the JSON SyncApp fixture: two Swift version changes, each followed by the refresh the project-file watcher makes, with
   chosen `xcodebuild -list` calls delayed so two loads overlap and the older finishes last (and the controls: the newer
@@ -462,7 +471,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   folder that holds an outdated `Package.swift` of VSXcode's, as an existing workspace does: VSXcode's log must name
   package mode by that manifest, the workspace must get the regenerated `Package.swift` and the
   `swift.buildArguments` block, no build server or index folder may appear,
-  the extension host must have loaded none of the in-memory mode's modules, and a Build made to fail must leave the
+  the extension host must have loaded none of the in-memory mode's modules but the build graph (`out/buildServer/buildGraph.js`,
+  from which the generation reads each target's files), and a Build made to fail must leave the
   failing file's error in the Problems view, once and with the source `swiftc` the build tasks always gave, which
   the Build that succeeds takes away (the helper lists the view's entries by file name: in the temp folder a build
   names a file under `/var` and the editor under `/private/var`). By default, ten scenarios in the one window, in

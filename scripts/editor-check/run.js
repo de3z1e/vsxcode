@@ -197,6 +197,8 @@ const GENERATED = ['Package.swift', 'Package.resolved', '.build', '.vscode'];
 /** The project's shared settings with xcodebuild's made-up schemes turned off. */
 const WORKSPACE_SETTINGS = '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n\t<key>IDEWorkspaceSharedSettings_AutocreateContextsIfNeeded</key>\n\t<false/>\n</dict>\n</plist>\n';
 
+/** The one module of the in-memory mode a package-mode window loads: the generation reads the targets' files from the build graph. */
+const PACKAGE_MODE_GRAPH = path.join(REPO, 'out', 'buildServer', 'buildGraph.js');
 /** What only the in-memory mode needs: the client module, the build server and graph, the scheme files' reader, and the two libraries. */
 const IN_MEMORY_MODULES = [
     path.join(REPO, 'out', 'providers', 'languageClient.js'),
@@ -1386,7 +1388,7 @@ async function checkPackage(setup) {
             // The settings are written right before the manifest.
             { do: 'waitForLog', name: 'package', pattern: 'destination arguments changed', timeoutMs: 120000 },
             { do: 'wait', ms: 3000 },
-            { do: 'loaded', name: 'loaded', modules: IN_MEMORY_MODULES },
+            { do: 'loaded', name: 'loaded', modules: IN_MEMORY_MODULES, except: [PACKAGE_MODE_GRAPH] },
             // What a build reports reaches the Problems view through VSXcode's own matcher.
             { do: 'append', file: KIT, text: BROKEN_LINE },
             { do: 'command', name: 'failedBuild', command: 'vsxcode.sidebar.build' },
@@ -1397,7 +1399,7 @@ async function checkPackage(setup) {
         ]
     });
     report(PACKAGE_BY_MANIFEST.test(log), "the window is in package mode by VSXcode's manifest in the folder", (/\[language\] (in-memory|package) mode: [^\n]*/.exec(log) || [])[0]);
-    report(Array.isArray(result('loaded').loaded) && result('loaded').loaded.length === 0, "and the host loads none of the in-memory mode's modules",
+    report(Array.isArray(result('loaded').loaded) && result('loaded').loaded.length === 0, "and the host loads none of the in-memory mode's modules but the build graph, from which the generation reads the targets' files",
         (result('loaded').loaded || []).map((file) => path.relative(REPO, file)).join(', '));
     report(result('package').found === true && hasPackage(setup) && fs.readFileSync(path.join(setup.workspace, 'Package.swift'), 'utf8') !== OUTDATED_MANIFEST,
         'the outdated Package.swift is regenerated');

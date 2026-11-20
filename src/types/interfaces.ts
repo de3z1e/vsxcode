@@ -68,6 +68,8 @@ export interface TargetOutput {
     name: string;
     path: string;
     dependencies?: string[];
+    /** The target's sources, relative to its path, where they are named: folders and files. */
+    sources?: string[];
     resources?: ResourceOutput[];
     swiftSettings?: string[];
     linkerSettings?: string[];

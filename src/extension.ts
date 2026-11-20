@@ -3,11 +3,13 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { promises as fsp } from 'fs';
 import { promisify } from 'util';
-import { execFile as execFileCallback } from 'child_process';
+import { execFile as execFileCallback, execFileSync } from 'child_process';
+import * as os from 'os';
 
 const execFile = promisify(execFileCallback);
 
 import type {
+    NativeTarget,
     TargetDefinition,
     TargetOutput,
     ProductDefinition,
@@ -18,6 +20,9 @@ import { DEFAULT_SWIFT_VERSION } from './types/constants';
 import { detectSwiftToolsVersion, detectMacOSVersion, isXcodeFirstLaunchNeeded, isXcodeFirstLaunchComplete } from './utils/version';
 import { determineTargetPath } from './utils/path';
 import { parseNativeTargets, isTestTarget, mapProductType, parseTargetDependencies, parseBuildPhaseIds } from './parsers/targets';
+import { followsFolderRule, keptSources, targetLayout, usableFiles } from './generators/targetFiles';
+import type { TargetLayout } from './generators/targetFiles';
+import { readProject, resolvedPath } from './parsers/projectIndex';
 import { findLocalPackageFolders, parseSwiftPackageReferences, parseSwiftPackageProductDependencies } from './parsers/packages';
 import { getBuildSettingsForTarget, getProjectBuildSettings, resolveConfigurationListId, platformsSupported } from './parsers/buildSettings';
 import { parseDefaultLocalization, parseDeploymentTargets, parseExcludedFiles, parseSwiftVersion, usesSwiftPMObjectIds } from './parsers/project';
@@ -389,6 +394,91 @@ function generatePackageSwift(rootPath: string, configurationName: string = 'Deb
     return run;
 }
 
+/** Lines about the targets' files, said once per window: a generation runs at every change of the project file. */
+const targetFilesSaid = new Set<string>();
+function sayTargetFilesOnce(logger: (message: string) => void, line: string): void {
+    if (!targetFilesSaid.has(line)) {
+        targetFilesSaid.add(line);
+        logger(line);
+    }
+}
+
+/** The Swift files each target keeps, the synchronized folders it lists as folders, and the model bundles Xcode compiles for it. */
+interface ProjectTargetFiles {
+    kept: Map<string, string[]>;
+    owned: Map<string, string[]>;
+    dataModels: Map<string, string[]>;
+}
+
+/**
+ * Undefined, said once, where the graph can't be computed. `buildGraph` is required here, only when a generation runs:
+ * package mode loads no other module of the in-memory support.
+ */
+function projectTargetFiles(rootPath: string, contents: string, configurationName: string, destination: DestinationType, swiftVersion: string, nativeTargets: readonly NativeTarget[], logger: (message: string) => void): ProjectTargetFiles | undefined {
+    const unchanged = 'every target is declared by its folder, as before';
+    let developerDir: string;
+    try {
+        developerDir = execFileSync('xcode-select', ['-p'], { encoding: 'utf8' }).trim();
+    } catch {
+        sayTargetFilesOnce(logger, `[package] the targets' files could not be read: no developer folder from xcode-select -p; ${unchanged}`);
+        return undefined;
+    }
+    let graph: ReturnType<typeof import('./buildServer/buildGraph')['buildGraph']>;
+    let index: ReturnType<typeof readProject>;
+    try {
+        const { buildGraph } = require('./buildServer/buildGraph') as typeof import('./buildServer/buildGraph');
+        graph = buildGraph({
+            contents, projectDir: rootPath, configurationName, destination, developerDir,
+            // The sources depend on neither; nothing is written there.
+            productsRoot: path.join(os.tmpdir(), 'vsxcode-package-mode-products'), moduleCachePath: path.join(os.tmpdir(), 'vsxcode-package-mode-module-cache'),
+            toolchainSwiftVersion: swiftVersion, hostArchitecture: os.arch() === 'x64' ? 'x86_64' : 'arm64'
+        });
+        index = readProject(contents);
+    } catch (error) {
+        sayTargetFilesOnce(logger, `[package] the targets' files could not be read: ${(error as { message?: string }).message || String(error)}; ${unchanged}`);
+        return undefined;
+    }
+    if (typeof graph === 'string' || typeof index === 'string') {
+        sayTargetFilesOnce(logger, `[package] the targets' files could not be read: ${typeof graph === 'string' ? graph : index}; ${unchanged}`);
+        return undefined;
+    }
+    const { kept: graphKept, shared } = keptSources(graph);
+    // What SwiftPM can't take is set apart before anything is decided: a target left with none of its files is not declared.
+    const kept = new Map<string, string[]>();
+    for (const [name, files] of graphKept) {
+        const usable = usableFiles(rootPath, files);
+        kept.set(name, usable.files);
+        if (usable.hidden.length > 0) {
+            sayTargetFilesOnce(logger, `[package] ${name}: ${usable.hidden.length} file(s) in hidden folders left out, which SwiftPM never takes: ${usable.hidden.map((file) => path.relative(rootPath, file)).join(', ')}`);
+        }
+        if (usable.outside.length > 0) {
+            sayTargetFilesOnce(logger, `[package] ${name}: ${usable.outside.length} file(s) outside the workspace folder left out, which SwiftPM refuses: ${usable.outside.map((file) => path.relative(rootPath, file)).join(', ')}`);
+        }
+    }
+    for (const entry of shared) {
+        sayTargetFilesOnce(logger, `[package] ${path.relative(rootPath, entry.file)} is in ${entry.holders.join(', ')}: given to ${entry.keeper}, which has the most Swift files`);
+    }
+    // One lister per synchronized folder: a folder two targets list gives a file created there later to both, which SwiftPM refuses.
+    const rank = new Map(graph.map((target, position) => [target.name, position]));
+    const before = (left: string, right: string): number =>
+        (kept.get(right)?.length ?? 0) - (kept.get(left)?.length ?? 0) || (rank.get(left) ?? 0) - (rank.get(right) ?? 0);
+    const ownersOf = new Map<string, string[]>();
+    for (const target of nativeTargets) {
+        for (const id of target.fileSystemSynchronizedGroupIds) {
+            const folder = resolvedPath(index, id, rootPath);
+            if (folder !== undefined) {
+                ownersOf.set(folder, [...(ownersOf.get(folder) ?? []), target.name]);
+            }
+        }
+    }
+    const owned = new Map<string, string[]>();
+    for (const [folder, owners] of ownersOf) {
+        const first = [...owners].sort(before)[0];
+        owned.set(first, [...(owned.get(first) ?? []), folder]);
+    }
+    return { kept, owned, dataModels: new Map(graph.map((target) => [target.name, target.dataModels])) };
+}
+
 async function generatePackageSwiftSerialized(rootPath: string, configurationName: string, silent: boolean, destinationType: DestinationType, logger: (message: string) => void, options: GenerationOptions): Promise<void> {
     if (options.onlyIf && !options.onlyIf()) {
         return;
@@ -454,6 +544,16 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
         throw noTargetsError('No native targets found in the Xcode project.', projectFile, pbxContents);
     }
 
+    const targetFiles = projectTargetFiles(rootPath, pbxContents, configurationName, destinationType, swiftVersion, nativeTargets, logger);
+    const leftWithout = new Set(nativeTargets.map((target) => target.name).filter((name) => targetFiles?.kept.get(name)?.length === 0));
+    for (const name of leftWithout) {
+        sayTargetFilesOnce(logger, `[package] ${name} keeps no Swift file of its own: it is not declared`);
+    }
+    const declaredTargets = nativeTargets.filter((target) => !leftWithout.has(target.name));
+    const manifestPath = path.join(rootPath, 'Package.swift');
+    /** The model bundles of the targets whose entry changed: their Core Data classes come from the graph's, not from declared resources. */
+    const graphModels = new Map<string, string[]>();
+
     const packageName = path.basename(selectedProject, '.xcodeproj');
 
     // A local package the project lists as a plain folder: the dependencies on its products name no package.
@@ -513,7 +613,7 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
         return `.product(name: "${product}", package: "${packageIdentity(declared)}")`;
     };
 
-    const targetDefinitions: TargetDefinition[] = nativeTargets.map((target) => {
+    const targetDefinitions: TargetDefinition[] = declaredTargets.map((target) => {
         const testTarget = isTestTarget(target.productType);
         const targetPackageDependencies =
             target.packageProductDependencyIds && target.packageProductDependencyIds.length > 0
@@ -526,7 +626,7 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
                       .filter((entry): entry is string => entry !== undefined)
                 : [];
 
-        const nativeTargetDeps = targetDependencies.get(target.name) || [];
+        const nativeTargetDeps = (targetDependencies.get(target.name) || []).filter((dep) => !leftWithout.has(dep.targetName));
         const targetDepStrings = nativeTargetDeps.map(
             (dep) => `.target(name: "${dep.targetName}")`
         );
@@ -546,6 +646,11 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
     const productMap = new Map<string, ProductDefinition>();
     for (const target of targetDefinitions) {
         if (target.isTest) {
+            continue;
+        }
+        // SwiftPM refuses the package where a library product holds a main.swift target, and gives one its own executable product (measured).
+        if (targetFiles?.kept.get(target.name)?.some((file) => path.basename(file) === 'main.swift')) {
+            sayTargetFilesOnce(logger, `[package] ${target.name} holds a main.swift, which SwiftPM makes an executable: it gets no library product`);
             continue;
         }
         const type = mapProductType(target.productType);
@@ -596,14 +701,27 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
     const swiftMajorByTarget = new Map<string, string>();
     // One set for the whole pass: an unmapped project-level setting logs once, not per target.
     const reportedSwiftSettings = new Set<string>();
-    const targetOutputs: TargetOutput[] = nativeTargets.map((nativeTarget) => {
+    const targetOutputs: TargetOutput[] = declaredTargets.map((nativeTarget) => {
         const targetDef = targetDefinitions.find((t) => t.name === nativeTarget.name)!;
         const buildPhases = parseBuildPhaseIds(pbxContents, nativeTarget.name);
         const targetSettings = nativeTarget.buildConfigurationListId
             ? getBuildSettingsForTarget(pbxContents, nativeTarget.buildConfigurationListId, configurationName)
             : null;
 
-        const targetAbsolutePath = path.join(rootPath, targetDef.path);
+        const todayAbsolutePath = path.join(rootPath, targetDef.path);
+        const todayResources = parseResourcesForTarget(pbxContents, buildPhases.resourcesBuildPhaseId, todayAbsolutePath);
+        const excluded = parseExcludedFiles(pbxContents, nativeTarget.name);
+        const isSynchronized = nativeTarget.fileSystemSynchronizedGroupIds.length > 0;
+        const { additionalExcludes, additionalResources } = scanForUnhandledFiles(
+            todayAbsolutePath, todayResources, excluded, isSynchronized
+        );
+        const kept = targetFiles?.kept.get(nativeTarget.name);
+        let layout: TargetLayout | undefined;
+        if (targetFiles && kept && !followsFolderRule(todayAbsolutePath, [...excluded, ...additionalExcludes], kept, manifestPath)) {
+            layout = targetLayout(rootPath, kept, targetFiles.owned.get(nativeTarget.name) ?? [], manifestPath);
+            graphModels.set(nativeTarget.name, targetFiles.dataModels.get(nativeTarget.name) ?? []);
+        }
+        const targetAbsolutePath = layout ? path.join(rootPath, layout.path) : todayAbsolutePath;
         const { swiftSettings, cSettings } = generateTargetSettings({
             projectSettings: projectBuildSettings,
             targetSettings,
@@ -618,15 +736,9 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
             targetDir: targetAbsolutePath
         });
         const linkedFrameworks = parseLinkedFrameworksForTarget(pbxContents, buildPhases.frameworksBuildPhaseId);
-        const resources = parseResourcesForTarget(pbxContents, buildPhases.resourcesBuildPhaseId, targetAbsolutePath);
-        const excluded = parseExcludedFiles(pbxContents, nativeTarget.name);
-
-        const isSynchronized = nativeTarget.fileSystemSynchronizedGroupIds.length > 0;
-        const { additionalExcludes, additionalResources } = scanForUnhandledFiles(
-            targetAbsolutePath, resources, excluded, isSynchronized
-        );
-        const allResources = [...resources, ...additionalResources];
-        const allExcludes = [...excluded, ...additionalExcludes];
+        // A changed entry declares no resources: a name looked up under a folder this wide is a guess.
+        const allResources = layout ? [] : [...todayResources, ...additionalResources];
+        const allExcludes = layout ? layout.exclude : [...excluded, ...additionalExcludes];
 
         // momc needs a concrete language version; NaN means the project named none.
         const majorVersion = effectiveSwiftMajor(targetSettings, projectBuildSettings, swiftVersion);
@@ -646,8 +758,9 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
         return {
             spmType: targetDef.spmType,
             name: targetDef.name,
-            path: targetDef.path,
+            path: layout ? layout.path : targetDef.path,
             dependencies: targetDef.dependencies.length > 0 ? targetDef.dependencies : undefined,
+            sources: layout ? layout.sources : undefined,
             resources: allResources.length > 0 ? allResources : undefined,
             swiftSettings: swiftSettings.length > 0 ? swiftSettings : undefined,
             cSettings: cSettings.length > 0 ? cSettings : undefined,
@@ -664,7 +777,7 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
     const codegenTargets = targetOutputs
         .map((targetOutput) => ({
             targetOutput,
-            modelPaths: (targetOutput.resources ?? [])
+            modelPaths: graphModels.get(targetOutput.name) ?? (targetOutput.resources ?? [])
                 .filter((resource) => resource.path.toLowerCase().endsWith('.xcdatamodeld'))
                 .map((resource) => path.join(rootPath, targetOutput.path, resource.path))
         }))

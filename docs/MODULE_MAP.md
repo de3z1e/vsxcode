@@ -58,6 +58,10 @@ src/
 │                                  dialect as xcprojformatter accepts and rejects it, first-wins duplicate keys,
 │                                  offsets for every value and key; nodeAt, valueOf, duplicateKeys (no vscode import)
 ├── generators/
+│   ├── targetFiles.ts           — each target's Swift files in Package.swift: who keeps a file several targets hold,
+│   │                              whether today's folder rule gives SwiftPM exactly a target's files, and the folder,
+│   │                              sources and exclusions of an entry that follows the project's real files (no vscode
+│   │                              import)
 │   ├── packageSwift.ts          — Main Package.swift builder (platforms, products, deps, targets)
 │   ├── swiftSettings.ts         — generateTargetSettings: a target's Swift and C settings for the manifest from
 │   │                              its build settings as Xcode evaluates them (language mode, .define(),

@@ -187,8 +187,8 @@ async function runSteps(root, check, startedAt) {
                     break;
                 }
                 case 'loaded':
-                    // The extension host's modules, extensions' included, are in one cache.
-                    result.loaded = step.modules.filter((module) => Object.keys(require.cache).some((file) => file.startsWith(module)));
+                    // The extension host's modules, extensions' included, are in one cache; `except` names files a module's folder may hold loaded.
+                    result.loaded = step.modules.filter((module) => Object.keys(require.cache).some((file) => file.startsWith(module) && !(step.except || []).includes(file)));
                     break;
                 case 'open': {
                     const document = await vscode.workspace.openTextDocument(uriOf(step.file));
