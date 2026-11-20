@@ -63,6 +63,20 @@ export interface LanguageModeDecision {
     toolchain?: LanguageToolchain;
 }
 
+/** Why the generated package may not be removed, or undefined; a SwiftPM-generated project's manifest and `.build` are its own. */
+export function generatedPackageRemovalBlocked(manifest: RootManifest, swiftPMChoice: string | undefined): string | undefined {
+    if (swiftPMChoice === 'full' || swiftPMChoice === 'keep') {
+        return 'the project was generated from a Swift package, whose Package.swift, Package.resolved and .build are its own';
+    }
+    if (manifest === 'none') {
+        return 'the workspace root holds no Package.swift';
+    }
+    if (manifest === 'own') {
+        return 'the Package.swift here is not one VSXcode generated';
+    }
+    return undefined;
+}
+
 /** VSXcode's own manifest in the root means package mode without asking the toolchain (`probe` undefined); otherwise the toolchain decides. */
 export function decideLanguageMode(manifest: RootManifest, probe: ToolchainProbe | undefined): LanguageModeDecision {
     if (manifest === 'managed') {

@@ -98,6 +98,10 @@
                 "title": "VSXcode: Restart Language Server"
             },
             {
+                "command": "vsxcode.removeGeneratedPackageFiles",
+                "title": "VSXcode: Remove Generated Package Files"
+            },
+            {
                 "command": "vsxcode.sidebar.changeProject",
                 "title": "Change Project"
             },

@@ -37,6 +37,10 @@
  *
  * An `extensions` step makes extensions appear (`appear`) or go (`disappear`), and tells VS Code's listeners.
  *
+ * `dirtyDocuments` gives the window that many open documents with unsaved changes, and `userSettings` user-level
+ * values of settings (what `get` falls back to and `inspect` gives as `globalValue`). `workbench.action.reloadWindow`
+ * is recorded among the commands.
+ *
  * What the extension runs through the shell (`/bin/zsh -c`, as the editor's builds are run) is recorded with its
  * command line and the `DEVELOPER_DIR` of its environment, as `shell` events.
  *
@@ -112,7 +116,7 @@ function changedFiles(before, after) {
 
 // ── Child: one activation against the stub ───────────────────────────────────────────
 
-function runChild({ root, statePath, steps, languageClient, missingExtensions, globalStatePath, failingSettings, persistSettings, limitMs }) {
+function runChild({ root, statePath, steps, languageClient, missingExtensions, globalStatePath, failingSettings, persistSettings, dirtyDocuments, userSettings, limitMs }) {
     const events = [];
     let lastActivity = Date.now();
     const record = (type, detail) => {
@@ -215,13 +219,19 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
         workspace: {
             workspaceFolders: [{ uri: { fsPath: root, path: root, scheme: 'file' }, name: path.basename(root), index: 0 }],
             workspaceFile: undefined,
+            // `dirtyDocuments` open documents with unsaved changes; none otherwise.
+            textDocuments: Array.from({ length: dirtyDocuments || 0 }, (_, index) => {
+                const fsPath = path.join(root, `Unsaved${index}.swift`);
+                return { isDirty: true, uri: { fsPath, path: fsPath, scheme: 'file' }, fileName: fsPath, languageId: 'swift' };
+            }),
             getConfiguration: (section) => ({
                 get: (key, fallback) => {
-                    const value = readSettings()[`${section}.${key}`];
+                    const value = readSettings()[`${section}.${key}`] ?? (userSettings || {})[`${section}.${key}`];
                     return value === undefined ? fallback : value;
                 },
                 has: () => false,
-                inspect: (key) => ({ key: `${section}.${key}`, globalValue: undefined, workspaceValue: readSettings()[`${section}.${key}`] }),
+                // `userSettings` holds the user-level values a scenario gives; none otherwise.
+                inspect: (key) => ({ key: `${section}.${key}`, globalValue: (userSettings || {})[`${section}.${key}`], workspaceValue: readSettings()[`${section}.${key}`] }),
                 update: async (key, value, target) => {
                     const setting = `${section}.${key}`;
                     if (failing.has(setting)) {
@@ -356,7 +366,7 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
             executeCommand: async (id, ...args) => {
                 // What shows or installs another extension is recorded, and a restart of the Swift extension's
                 // language server; every other command is taken and dropped.
-                if (/^(extension\.open$|workbench\.extensions\.|swift\.restartLSPServer$)/.test(String(id))) { record('command', { id: String(id), args }); }
+                if (/^(extension\.open$|workbench\.extensions\.|swift\.restartLSPServer$|workbench\.action\.reloadWindow$)/.test(String(id))) { record('command', { id: String(id), args }); }
                 // The two commands of VSXcode's own that a button of its warning runs are run, and recorded.
                 if (/^vsxcode\.(restartLanguageServer|createFromXcodeproj)$/.test(String(id)) && commands.has(String(id))) {
                     record('command', { id: String(id), args });
@@ -640,6 +650,7 @@ function runSteps(workspace, steps, options = {}) {
     const child = spawnSync(process.execPath, [__filename, '--child', JSON.stringify({
         ...workspace, steps, languageClient: options.languageClient || {}, missingExtensions: options.missingExtensions, globalStatePath: options.globalStatePath,
         failingSettings: options.failingSettings, persistSettings: options.persistSettings,
+        dirtyDocuments: options.dirtyDocuments, userSettings: options.userSettings,
         // The run ends itself before the limit below, which only holds for a run that can't.
         limitMs: (options.timeoutMs || 240000) - 10000
     })], {

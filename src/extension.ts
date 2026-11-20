@@ -26,7 +26,7 @@ import { readProject, resolvedPath } from './parsers/projectIndex';
 import { findLocalPackageFolders, parseSwiftPackageReferences, parseSwiftPackageProductDependencies } from './parsers/packages';
 import { getBuildSettingsForTarget, getProjectBuildSettings, resolveConfigurationListId, platformsSupported } from './parsers/buildSettings';
 import { parseDefaultLocalization, parseDeploymentTargets, parseExcludedFiles, parseSwiftVersion, usesSwiftPMObjectIds } from './parsers/project';
-import { createSwiftPMProjects } from './utils/swiftPMProject';
+import { SWIFTPM_PROJECT_CHOICES_KEY, createSwiftPMProjects } from './utils/swiftPMProject';
 import type { SwiftPMProjectChoice, SwiftPMProjectDecision, SwiftPMProjectPrompt } from './utils/swiftPMProject';
 import { parseLinkedFrameworksForTarget } from './parsers/frameworks';
 import { parseResourcesForTarget, scanForUnhandledFiles } from './parsers/resources';
@@ -72,7 +72,7 @@ import { XcodeDebugConfigProvider } from './providers/debugConfigProvider';
 import { SidebarProvider, autoConfigureBuildTasks, promptXcodeFirstLaunch } from './providers/sidebarProvider';
 import { XCTestController } from './providers/testController';
 import type { LanguageSelection, LanguageSupport } from './providers/languageClient';
-import { decideLanguageMode, probeLanguageToolchain, rootManifest } from './utils/languageMode';
+import { decideLanguageMode, generatedPackageRemovalBlocked, probeLanguageToolchain, rootManifest } from './utils/languageMode';
 import type { LanguageMode, LanguageModeDecision, LanguageToolchain } from './utils/languageMode';
 import { updateBuildSetting } from './writers/projectEdit';
 import { createSwiftFileWatcher, reconcileSwiftFiles } from './sync/swiftFileSync';
@@ -175,6 +175,8 @@ function restartSourceKitLSP(logger: (message: string) => void): void {
 
 /** `in-memory`: VSXcode's own server and client serve the workspace and package mode's automatic writes are off; entered only at activation. */
 let languageMode: LanguageMode = 'package';
+/** Set while the generated package is removed: a generation finding no Package.swift would write it and the settings block anew. */
+let packageWritesStopped = false;
 /** The in-memory support, running or starting, stopped on close; yields nothing after a failed start, undefined while none was begun. */
 let languageSupport: Promise<LanguageSupport | undefined> | undefined;
 /** Begins the start when none was begun and a selection is stored; a no-op until activation, finding nothing selected, arms it. */
@@ -210,7 +212,7 @@ function refreshLanguageSupport(reason: string): void {
  * Not `serverArguments`: changing it prompts, and it is machine-scoped in newer Swift extensions.
  */
 async function configureSourceKitLSP(dest: DestinationType, platforms: DeploymentTarget[], logger: (message: string) => void): Promise<void> {
-    if (languageMode === 'in-memory') {
+    if (languageMode === 'in-memory' || packageWritesStopped) {
         // No settings are written in this mode: a changed selection refreshes the build graph where it is stored.
         return;
     }
@@ -233,11 +235,19 @@ async function configureSourceKitLSP(dest: DestinationType, platforms: Deploymen
             return;
         }
     }
+    if (packageWritesStopped) {
+        // Removed meanwhile: a pick's pass is on no generation chain that the removal waits for.
+        return;
+    }
 
     // Only changed values are written: rewriting one would restart the server for nothing, and removing
     // a setting that isn't present still creates an empty .vscode/settings.json.
     let changed = false;
     const write = async (section: string, key: string, value: string[] | undefined): Promise<boolean> => {
+        if (packageWritesStopped) {
+            // The generated package is being removed: what it would write here goes with it.
+            return false;
+        }
         try {
             await vscode.workspace.getConfiguration(section).update(key, value, vscode.ConfigurationTarget.Workspace);
             changed = true;
@@ -253,7 +263,7 @@ async function configureSourceKitLSP(dest: DestinationType, platforms: Deploymen
     const nextBuild = destinationBuildArguments(build?.workspaceValue, build?.globalValue, block);
     if (nextBuild === null) {
         logger('[sourcekit-lsp] the workspace swift.buildArguments is not a list of strings; leaving it alone');
-    } else if (!sameArguments(build?.workspaceValue, nextBuild) && !(await write('swift', 'buildArguments', nextBuild))) {
+    } else if (!sameArguments(build?.workspaceValue, nextBuild) && !(await write('swift', 'buildArguments', nextBuild)) && !packageWritesStopped) {
         vscode.window.showWarningMessage('Could not configure SourceKit-LSP: VSXcode could not write swift.buildArguments to the workspace settings.');
     }
 
@@ -266,6 +276,9 @@ async function configureSourceKitLSP(dest: DestinationType, platforms: Deploymen
 
     // After the arguments: the entries VSXcode wrote in in-memory mode would take the local packages' files from this
     // server, the only one here. Removing one starts or restarts nothing, so the restart follows the arguments alone.
+    if (packageWritesStopped) {
+        return;
+    }
     await removeSwiftExclusionsFor(logger);
     if (changed) {
         restartSourceKitLSP(logger);
@@ -480,7 +493,7 @@ function projectTargetFiles(rootPath: string, contents: string, configurationNam
 }
 
 async function generatePackageSwiftSerialized(rootPath: string, configurationName: string, silent: boolean, destinationType: DestinationType, logger: (message: string) => void, options: GenerationOptions): Promise<void> {
-    if (options.onlyIf && !options.onlyIf()) {
+    if (packageWritesStopped || (options.onlyIf && !options.onlyIf())) {
         return;
     }
     const entries = await fsp.readdir(rootPath, { withFileTypes: true });
@@ -1817,10 +1830,153 @@ export function activate(context: vscode.ExtensionContext): void {
     /** The check of the selection the window opened with against the simulators there are; none where nothing was stored. */
     let destinationChecked: Promise<void> | undefined;
 
+    // ── A workspace still in package mode by VSXcode's manifest, on a toolchain that serves it from memory ──
+    /** Workspace state: Keep was chosen, or a Generate command run: the offer to remove the generated package does not come again. */
+    const GENERATED_PACKAGE_KEPT_KEY = 'generatedPackageKept';
+    /** Workspace state: VSXcode removed its generated package; the root's `.build` and `Package.resolved` go at the next start. */
+    const GENERATED_PACKAGE_REMOVED_KEY = 'generatedPackageRemoved';
+    const swiftPMChoiceOf = (projectFile: string | undefined): string | undefined =>
+        projectFile ? context.workspaceState.get<Record<string, string>>(SWIFTPM_PROJECT_CHOICES_KEY)?.[projectFile] : undefined;
+
+    /** Renamed out of the workspace first so the deletion events (`.build` is a build input) land before the first build (measured). */
+    const removeLeftovers = async (): Promise<void> => {
+        if (!context.workspaceState.get<boolean>(GENERATED_PACKAGE_REMOVED_KEY)) {
+            return;
+        }
+        await context.workspaceState.update(GENERATED_PACKAGE_REMOVED_KEY, undefined);
+        const moved: string[] = [];
+        for (const name of ['.build', 'Package.resolved']) {
+            const place = path.join(projectRoot, name);
+            if (!fs.existsSync(place)) {
+                continue;
+            }
+            const away = path.join(os.tmpdir(), `vsxcode-removed-${process.pid}-${Date.now()}-${name.replace(/^\./, '')}`);
+            try {
+                fs.renameSync(place, away);
+                void fsp.rm(away, { recursive: true, force: true }).catch(() => undefined);
+            } catch {
+                await fsp.rm(place, { recursive: true, force: true }).catch(() => undefined);
+            }
+            moved.push(name);
+        }
+        log(`[package] what the removed Package.swift left is gone: ${moved.join(', ') || 'nothing was there'}`);
+    };
+
+    /** Also drops the user-level arguments the settings pass copied into the workspace and pre-3.12.1 `serverArguments` blocks. */
+    const removeSettingsBlocks = async (): Promise<boolean> => {
+        let removed = false;
+        const swift = vscode.workspace.getConfiguration('swift');
+        const build = swift.inspect<unknown>('buildArguments');
+        const rest = destinationBuildArguments(build?.workspaceValue, build?.globalValue, undefined);
+        if (build?.workspaceValue !== undefined && rest !== null && !sameArguments(build.workspaceValue, rest)) {
+            try {
+                await swift.update('buildArguments', rest, vscode.ConfigurationTarget.Workspace);
+                removed = true;
+            } catch (error) {
+                log(`[package] could not write swift.buildArguments: ${(error as { message?: string }).message || String(error)}`);
+            }
+        }
+        const lsp = vscode.workspace.getConfiguration('swift.sourcekit-lsp');
+        const server = lsp.inspect<unknown>('serverArguments')?.workspaceValue;
+        const serverOwn = withoutDestinationArguments(server);
+        if (Array.isArray(server) && serverOwn !== null && serverOwn.length < server.length) {
+            try {
+                await lsp.update('serverArguments', serverOwn.length > 0 ? serverOwn : undefined, vscode.ConfigurationTarget.Workspace);
+                removed = true;
+            } catch (error) {
+                log(`[package] could not write swift.sourcekit-lsp.serverArguments: ${(error as { message?: string }).message || String(error)}`);
+            }
+        }
+        if (removed && !vscode.workspace.workspaceFile) {
+            const settingsFile = path.join(projectRoot, '.vscode', 'settings.json');
+            try {
+                if (Object.keys(JSON.parse(fs.readFileSync(settingsFile, 'utf8')) as object).length === 0) {
+                    fs.rmSync(settingsFile);
+                    if (fs.readdirSync(path.dirname(settingsFile)).length === 0) {
+                        fs.rmdirSync(path.dirname(settingsFile));
+                    }
+                }
+            } catch {
+                // Not there, or not one VSXcode can read: it stays.
+            }
+        }
+        return removed;
+    };
+
+    /** Refused while a file is unsaved: a reload lost an unsaved edit in a window running a development extension (measured). */
+    const removeGeneratedPackage = async (from: 'notice' | 'command'): Promise<void> => {
+        if (languageMode === 'in-memory') {
+            const removed = await removeSettingsBlocks();
+            log(`[package] remove generated package files: ${removed ? "VSXcode's settings block removed" : 'nothing of VSXcode\'s was left'}`);
+            void vscode.window.showInformationMessage(removed
+                ? "VSXcode removed the SourceKit-LSP settings it had written for the generated package."
+                : 'Nothing VSXcode generated for a package is left in this workspace.');
+            return;
+        }
+        const blocked = generatedPackageRemovalBlocked(rootManifest(projectRoot), swiftPMChoiceOf(firstXcodeProject()));
+        if (blocked) {
+            log(`[package] remove generated package files: nothing removed, ${blocked}`);
+            void vscode.window.showInformationMessage(`Nothing was removed: ${blocked}.`);
+            return;
+        }
+        if (from === 'command') {
+            const probe = await probeLanguageToolchain();
+            if ('unfit' in probe) {
+                log(`[package] remove generated package files: nothing removed, ${probe.unfit}`);
+                void vscode.window.showInformationMessage(
+                    `Nothing was removed: ${probe.unfit}. With this toolchain the next window would generate the package again.`);
+                return;
+            }
+        }
+        // A notebook's cells are its own documents: the notebook is counted once.
+        const unsaved = vscode.workspace.textDocuments.filter((document) => document.isDirty && document.uri.scheme !== 'vscode-notebook-cell').length
+            + (vscode.workspace.notebookDocuments ?? []).filter((notebook) => notebook.isDirty).length;
+        if (unsaved > 0) {
+            log(`[package] remove generated package files: nothing removed, ${unsaved} file(s) unsaved`);
+            void vscode.window.showWarningMessage(
+                `${unsaved} file(s) have unsaved changes, which reloading the window would lose. Save or close them, then remove the generated package again (VSXcode: Remove Generated Package Files).`);
+            return;
+        }
+        packageWritesStopped = true;
+        await (packageGenerationChains.get(path.resolve(projectRoot)) ?? Promise.resolve());
+        if (rootManifest(projectRoot) === 'managed') {
+            await fsp.rm(path.join(projectRoot, 'Package.swift'), { force: true });
+        }
+        await removeSettingsBlocks();
+        await context.workspaceState.update(GENERATED_PACKAGE_REMOVED_KEY, true);
+        log("[package] removed the generated Package.swift and VSXcode's settings block; .build and Package.resolved go when the window starts again");
+        void vscode.commands.executeCommand('workbench.action.reloadWindow');
+    };
+
+    /** The offer, once per workspace until it is answered with Keep: VSXcode's manifest, on a toolchain that serves the project from memory. */
+    const offerRemoval = async (): Promise<void> => {
+        if (context.workspaceState.get<boolean>(GENERATED_PACKAGE_KEPT_KEY)
+            || generatedPackageRemovalBlocked(rootManifest(projectRoot), swiftPMChoiceOf(firstXcodeProject()))) {
+            return;
+        }
+        const probe = await probeLanguageToolchain();
+        if ('unfit' in probe || languageMode !== 'package' || packageWritesStopped || rootManifest(projectRoot) !== 'managed') {
+            return;
+        }
+        log('[package] offering to remove the generated package: the toolchain serves the project from memory');
+        const choice = await vscode.window.showInformationMessage(
+            'This workspace uses a Package.swift that VSXcode generated. With this Xcode, VSXcode can serve the project from memory instead, with nothing generated in the folder. Remove the generated package and reload the window?',
+            'Remove and Reload', 'Keep'
+        );
+        if (choice === 'Keep') {
+            await context.workspaceState.update(GENERATED_PACKAGE_KEPT_KEY, true);
+            log('[package] the generated package is kept: the offer to remove it does not come again here (VSXcode: Remove Generated Package Files does it)');
+        } else if (choice === 'Remove and Reload') {
+            await removeGeneratedPackage('notice');
+        }
+    };
+
     // Once the workspace is managed, auto-configure, then generate Package.swift for the resolved
     // destination — sequenced so SourceKit-LSP matches the auto-picked device
     // (e.g. cleared to the host SDK for a macOS-only project). Non-blocking.
     void (async () => {
+        // Before the in-memory mode starts: the events for what goes come before the window's first build.
+        await removeLeftovers();
         // Asked lazily: a workspace kept as a SwiftPM package is settled without it, so no probe runs there.
         let decided: Promise<LanguageModeDecision> | undefined;
         const decideMode = (): Promise<LanguageModeDecision> => {
@@ -1843,6 +1999,9 @@ export function activate(context: vscode.ExtensionContext): void {
         // Before managing, whose file sync would otherwise regenerate Package.swift while the start is under way.
         const { mode, why, toolchain } = await decideMode();
         log(`[language] ${why}`);
+        if (mode === 'package') {
+            void offerRemoval().catch((error) => log(`[package] ${(error as { message?: string }).message || String(error)}`));
+        }
         if (mode === 'in-memory' && toolchain) {
             languageToolchain = toolchain;
             languageMode = 'in-memory';
@@ -2134,6 +2293,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
     /** A SwiftPM-generated project asks first, and the answer then applies to the workspace. */
     const generateFromCommand = async (rootPath: string, configurationName: string): Promise<void> => {
+        void context.workspaceState.update(GENERATED_PACKAGE_KEPT_KEY, true);
         const asked: { decision?: SwiftPMProjectDecision } = {};
         const generation = generatePackageSwift(rootPath, configurationName, false, currentDestinationType(context.workspaceState), log, {
             swiftPMChoice: async (projectFile) => {
@@ -2197,6 +2357,8 @@ export function activate(context: vscode.ExtensionContext): void {
     );
 
     // ── Restart Language Server ───────────────────────────────
+
+    const removeGeneratedPackageCommand = vscode.commands.registerCommand('vsxcode.removeGeneratedPackageFiles', () => removeGeneratedPackage('command'));
 
     const restartLanguageServerCommand = vscode.commands.registerCommand(
         'vsxcode.restartLanguageServer',
@@ -3688,7 +3850,7 @@ export function activate(context: vscode.ExtensionContext): void {
     // ── Register all disposables ──────────────────────────────
 
     context.subscriptions.push(
-        generateCommand, generateWithOptionsCommand, generateBuildTasksCommand, restartLanguageServerCommand,
+        generateCommand, generateWithOptionsCommand, generateBuildTasksCommand, restartLanguageServerCommand, removeGeneratedPackageCommand,
         taskProvider, debugProvider, treeView, testController,
         changeProjectCmd, changeTargetCmd, changeSchemeCmd, changeBundleIdCmd,
         toggleDevBundleIdCmd, enableDevBundleIdCmd, disableDevBundleIdCmd, uninstallStaleAppsCmd,

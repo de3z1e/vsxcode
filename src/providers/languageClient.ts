@@ -473,6 +473,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     let packagesHeld: { key: string; targets: ModelTarget[] } | undefined;
     /** What VSXcode translates from the project file, as of the last computation: the model before Xcode's arguments. */
     let translated: BuildGraphTarget[] = [];
+    /** The graph without VSXcode's own Core Data classes, which Xcode's build does not read: what the build's output follows. */
     let translation = '';
     /** How many of the model's targets have Xcode's arguments, as of the last computation. */
     let fromXcode = 0;
@@ -734,12 +735,13 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             return graph;
         };
         let graph = graphWith();
+        const withoutClasses = JSON.stringify(graph);
         const classes = await coreDataClasses(root, graph, generate, log);
         if (classes.generated.size > 0) {
             graph = graphWith(classes.generated);
         }
         translated = graph;
-        translation = JSON.stringify(graph);
+        translation = withoutClasses;
         localPackages =findLocalPackageFolders(contents, root).map((found) => found.folder);
         const record: ArgumentsRecord = recorded.record(derivedData) ?? emptyRecord();
         const applying = {

@@ -607,6 +607,52 @@ async function ensureWindow(setup) {
  * VSXcode's or the Swift extension's running. `lookup` is what the stand-in for xcrun answers for sourcekit-lsp;
  * `withoutSwift` has the Swift extension uninstalled from the window first, for this scenario and those after it.
  */
+/**
+ * A window whose first steps end with an action after which VSXcode reloads the window itself (Remove and Reload):
+ * the helper answers those steps before the reload ends its host, and the host the reload starts takes the next order,
+ * the second steps, in the window VSXcode reloaded into. Then the window is parked as `openWindow` parks it.
+ */
+async function openWindowAcrossReload(setup, label, { first, second }) {
+    console.log(`\n${label}`);
+    setShimLookup(setup.shim, undefined);
+    const results = {};
+    let ended = false;
+    let before = {};
+    if (await ensureWindow(setup)) {
+        before = logSizes(setup);
+        const reloading = order(setup, { do: 'reload', watch: EXTENSION_ID });
+        const firstAnswer = order(setup, { do: 'steps', steps: first, logs: setup.logs, logsBefore: before, channel: CHANNEL_FILE, scheme: EDITOR_SCHEME });
+        const reloaded = await answered(reloading, 60000);
+        const one = reloaded === undefined ? undefined : await answered(firstAnswer, 240000);
+        // Written once the first half's host is gone: a host still alive takes the next order, and the reload then ends
+        // it before it answers, while the host the reload starts waits for the order after that.
+        const goneBy = Date.now() + 60000;
+        while (one !== undefined && isRunning(one.host) && Date.now() < goneBy) { await sleep(100); }
+        const secondAnswer = order(setup, { do: 'steps', steps: second, logs: setup.logs, logsBefore: logSizes(setup), channel: CHANNEL_FILE, scheme: EDITOR_SCHEME });
+        const two = one === undefined ? undefined : await answered(secondAnswer, 360000);
+        Object.assign(results, { one, two });
+        if (two !== undefined) {
+            const servers = languageServers(two.host);
+            const parking = await answered(order(setup, { do: 'park', held: setup.held }), 60000);
+            const swapped = parking !== undefined && !parking.error;
+            const goneBy = Date.now() + 30000;
+            while (swapped && isRunning(two.host) && Date.now() < goneBy) { await sleep(100); }
+            const serversBy = Date.now() + 10000;
+            while (swapped && servers.some(isRunning) && Date.now() < serversBy) { await sleep(100); }
+            ended = swapped && !isRunning(two.host) && await parked(setup, 60000);
+        }
+        if (!ended) { await killWindow(setup); }
+    }
+    report(results.one !== undefined && results.two !== undefined, 'the helper finishes both halves of its steps, on either side of the reload VSXcode makes',
+        results.one === undefined ? 'the first half got no answer' : results.two === undefined ? 'the second half got no answer' : '');
+    report(ended, "the scenario's extension host ends when the window reloads onto an empty folder");
+    unpark(setup);
+    const of = (half, name) => ((results[half] && results[half].results) || []).find((entry) => entry.name === name) || {};
+    const errors = ['one', 'two'].flatMap((half) => ((results[half] && results[half].results) || []).filter((entry) => entry.error));
+    report(errors.length === 0, 'every step ran', errors.map((entry) => `${entry.do}: ${entry.error.split('\n')[0]}`).join(' | '));
+    return { one: results.one, two: results.two, result: of, log: logged(setup, before, (name) => /VSXcode\.log$/.test(name)) };
+}
+
 async function openWindow(setup, label, { steps, lookup, withoutSwift = false }) {
     console.log(`\n${label}`);
     setShimLookup(setup.shim, lookup);
@@ -1175,6 +1221,49 @@ async function checkInMemory(setup) {
     // Opening the package's file makes the Swift extension take its folder, with an index build in its `.build`, which
     // the in-memory windows after this one must not find there.
     removeSwiftExtensionBuild(setup, serverBack);
+
+    // ── An existing workspace in package mode by VSXcode's manifest: Remove and Reload, across the reload VSXcode makes ──
+    // As 3.13.0 left it: VSXcode's manifest, its Package.resolved and .build, and the block, which the window before wrote.
+    for (const name of GENERATED.filter((name) => name !== '.vscode')) { fs.rmSync(path.join(setup.workspace, name), { recursive: true, force: true }); }
+    fs.writeFileSync(path.join(setup.workspace, 'Package.swift'), OUTDATED_MANIFEST);
+    fs.writeFileSync(path.join(setup.workspace, 'Package.resolved'), '{ "pins" : [ ], "version" : 3 }\n');
+    fs.mkdirSync(path.join(setup.workspace, '.build', 'debug'), { recursive: true });
+    fs.writeFileSync(path.join(setup.workspace, '.build', 'debug', 'built.o'), 'object');
+    const blockBefore = (workspaceSettings(setup) || {})['swift.buildArguments'];
+    const moved = await openWindowAcrossReload(setup, "an existing workspace with VSXcode's Package.swift: Remove and Reload", {
+        first: [
+            { do: 'process', name: 'process' },
+            { do: 'waitForLog', name: 'offered', pattern: 'offering to remove the generated package', timeoutMs: 120000 },
+            { do: 'wait', ms: 1000 },
+            // The offer's first button, Remove and Reload: VSXcode removes and reloads the window after this answer.
+            { do: 'acceptNotice' }
+        ],
+        second: [
+            { do: 'waitForLog', name: 'gone', pattern: "what the removed Package\\.swift left is gone", timeoutMs: 120000 },
+            { do: 'files', name: 'files' },
+            { do: 'open', file: 'One/Probe.swift' },
+            { do: 'diagnostics', name: 'diagnostics', file: 'One/Probe.swift', lines: [simulatorLine], timeoutMs: 180000 },
+            { do: 'waitForLog', name: 'ended', pattern: ENDED, timeoutMs: 300000 },
+            // Long enough for a second build, were the removal to have made the output older.
+            { do: 'wait', ms: 8000 },
+            { do: 'logCount', name: 'builds', patterns: { started: STARTED } },
+            // Still gone after the window's builds: the Swift extension's server of the window before can write for a moment after its end.
+            { do: 'files', name: 'filesAfter' }
+        ]
+    });
+    report(Array.isArray(blockBefore) && blockBefore.length > 0 && moved.result('one', 'offered').found === true,
+        "the window in package mode by VSXcode's manifest, on this Xcode, offers to remove the generated package", `${(blockBefore || []).length} argument(s) in the block before`);
+    const leftOf = (name) => (moved.result('two', name).files || ['?']).filter((file) => file === '?' || /^(Package\.swift|Package\.resolved|\.build\/)/.test(file));
+    const afterSettings = workspaceSettings(setup) || {};
+    report(moved.one && moved.two && moved.one.host !== moved.two.host && moved.result('two', 'gone').found === true
+        && leftOf('files').length === 0 && leftOf('filesAfter').length === 0 && !('swift.buildArguments' in afterSettings),
+        "Remove and Reload: the window reloads, and the generated Package.swift, its Package.resolved and .build, and the settings block are gone, also after the window's builds",
+        `at the start ${leftOf('files').join(', ') || 'none of them'}, at the end ${leftOf('filesAfter').join(', ') || 'none of them'}; settings ${Object.keys(afterSettings).join(', ') || 'none'}`);
+    report(moved.result('two', 'diagnostics').matched === true && IN_MEMORY_BY_RULE.test(moved.log),
+        "and the window it reloads into is served from memory: the probe file's error comes from VSXcode's server", (moved.result('two', 'diagnostics').found || []).map((entry) => entry.message).join(' | ').slice(0, 120));
+    // The removal's events and the Core Data classes generated anew (package mode records no inputs with its own) come with it.
+    report((moved.result('two', 'builds').counts || {}).started === 1, 'and one editor build runs there, the one a new window owes: none for what the removal took away, nor for the Core Data classes generated anew',
+        `${(moved.result('two', 'builds').counts || {}).started} build(s) started`);
 
     // ── Generate Package.swift in an in-memory window: the way into package mode ──
     // On a folder with nothing generated in it: the window starts in in-memory mode, writes its entry beside the Swift

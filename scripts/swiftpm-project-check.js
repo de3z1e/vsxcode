@@ -346,6 +346,155 @@ const SCENARIOS = [
         }
     },
     {
+        name: 'where the generated package may be removed (src/utils/languageMode.ts), the rule',
+        run() {
+            const expect = expectations('removal rule');
+            const { generatedPackageRemovalBlocked } = require(path.join(OUT, 'utils', 'languageMode.js'));
+            const cases = [['managed', undefined, false], ['own', undefined, true], ['none', undefined, true], ['managed', 'full', true], ['managed', 'keep', true]];
+            for (const [manifest, choice, blocked] of cases) {
+                const reason = generatedPackageRemovalBlocked(manifest, choice);
+                expect.that((reason !== undefined) === blocked, `${manifest} manifest${choice ? `, a SwiftPM-generated project chosen ${choice}` : ''}: ${reason === undefined ? 'removable' : `blocked (${reason})`}`);
+            }
+            return { problems: expect.problems, logs: [] };
+        }
+    },
+    {
+        name: "a workspace still in package mode by VSXcode's manifest, on a fit toolchain: the offer to remove the generated package, and the command",
+        run() {
+            const expect = expectations('remove generated');
+            const { sourceKitLSPArguments } = require(path.join(OUT, 'utils', 'sourceKitLSP.js'));
+            const developerDir = execFileSync('xcode-select', ['-p'], { encoding: 'utf8' }).trim();
+            const BLOCK = sourceKitLSPArguments('simulator', developerDir, '18.0');
+            const OFFER = 'Package.swift that VSXcode generated';
+            const REMOVE = { answer: 'Remove and Reload', when: OFFER };
+            // Each step waits for what it starts: the offer asks the toolchain first, and the steps end at a quiet moment.
+            const OFFERED = 'offering to remove the generated package';
+            const PERSIST = { persistSettings: true };
+            // The offer is a notice, answered from `notices`; a modal dialog's answers are `answers`.
+            const removing = (notices = [REMOVE]) => ({ kind: 'activate', notices, untilLog: 'removed the generated Package\\.swift', timeoutMs: 120000 });
+            const offered = (notices) => ({ kind: 'activate', notices, untilLog: OFFERED, timeoutMs: 120000 });
+            const settled = [{ kind: 'activate', untilLog: '\\[language\\] (package|in-memory) mode', timeoutMs: 120000 }, { kind: 'wait', ms: 3000 }];
+            const KEPT = 'generatedPackageKept';
+            const MARK = 'generatedPackageRemoved';
+            const made = [];
+            // A workspace as 3.13.0 left it: VSXcode's manifest, its Package.resolved and .build, the block in the settings.
+            const thirteen = (settings = { 'swift.buildArguments': BLOCK }, kind = 'managed') => {
+                const workspace = makeWorkspace(kind);
+                fs.mkdirSync(path.join(workspace.root, '.vscode'), { recursive: true });
+                fs.writeFileSync(path.join(workspace.root, '.vscode', 'settings.json'), JSON.stringify(settings, null, 4));
+                fs.writeFileSync(path.join(workspace.root, 'Package.resolved'), '{ "pins" : [ ], "version" : 3 }\n');
+                fs.mkdirSync(path.join(workspace.root, '.build', 'debug'), { recursive: true });
+                fs.writeFileSync(path.join(workspace.root, '.build', 'debug', 'built.o'), 'object');
+                made.push(workspace);
+                return workspace;
+            };
+            const there = (workspace, relative) => fs.existsSync(path.join(workspace.root, relative));
+            const state = (workspace) => { try { return JSON.parse(fs.readFileSync(workspace.statePath, 'utf8')); } catch { return {}; } };
+            const settingsOf = (workspace) => { try { return JSON.parse(fs.readFileSync(path.join(workspace.root, '.vscode', 'settings.json'), 'utf8')); } catch { return undefined; } };
+            const offers = (result) => of(result, 'info').filter((event) => event.message.includes(OFFER));
+            const reloads = (result) => of(result, 'command').filter((event) => event.id === 'workbench.action.reloadWindow');
+            const writesAfterRemoval = (result) => {
+                const events = result.events || [];
+                const at = events.findIndex((event) => event.type === 'log' && /\[package\] removed the generated Package\.swift/.test(event.line));
+                return at < 0 ? [] : events.slice(at + 1).filter((event) => event.type === 'setting' || (event.type === 'log' && /Package\.swift (?:written|generated)/.test(event.line)));
+            };
+
+            // Remove: the manifest and the block go at once, the reload follows; .build and Package.resolved at the next start.
+            const removed = thirteen();
+            const [answered] = runSteps(removed, [removing()], PERSIST);
+            checkNoCrash(answered, expect);
+            // The emptied settings file goes; the folder stays, holding the fixture's .swift-format.
+            expect.that(offers(answered).length === 1 && !there(removed, 'Package.swift') && settingsOf(removed) === undefined && !there(removed, '.vscode/settings.json') && there(removed, '.vscode/.swift-format')
+                && reloads(answered).length === 1 && there(removed, '.build') && there(removed, 'Package.resolved') && state(removed)[MARK] === true,
+                `Remove and Reload: ${JSON.stringify({ offers: offers(answered).length, manifest: there(removed, 'Package.swift'), settings: settingsOf(removed), reloads: reloads(answered).length, build: there(removed, '.build'), resolved: there(removed, 'Package.resolved'), mark: state(removed)[MARK] })}`);
+            expect.that(writesAfterRemoval(answered).length === 0, `something was written after the removal: ${JSON.stringify(writesAfterRemoval(answered)).slice(0, 300)}`);
+            const [next] = runSteps(removed, [{ kind: 'activate', untilLog: 'what the removed Package\\.swift left is gone', timeoutMs: 120000 }, { kind: 'wait', ms: 2000 }], PERSIST);
+            checkNoCrash(next, expect);
+            expect.that(!there(removed, '.build') && !there(removed, 'Package.resolved') && state(removed)[MARK] === undefined && !there(removed, 'Package.swift')
+                && language(next, 'started').length === 1 && logLines(next, "[package] what the removed Package.swift left is gone: .build, Package.resolved").length === 1,
+                `the next window: ${JSON.stringify({ build: there(removed, '.build'), resolved: there(removed, 'Package.resolved'), mark: state(removed)[MARK], started: language(next, 'started').length })}`);
+
+            // Keep: nothing changes, and the offer does not come again; the command still removes.
+            const kept = thirteen();
+            const [keep] = runSteps(kept, [{ kind: 'activate', notices: [{ answer: 'Keep', when: OFFER }], untilLog: 'the generated package is kept', timeoutMs: 120000 }], PERSIST);
+            checkNoCrash(keep, expect);
+            const [afterKeep] = runSteps(kept, settled, PERSIST);
+            expect.that(state(kept)[KEPT] === true && there(kept, 'Package.swift') && offers(afterKeep).length === 0, 'Keep: the offer came again, or something changed');
+            const [, , byCommand] = runSteps(kept, [...settled, { kind: 'command', id: 'vsxcode.removeGeneratedPackageFiles' }], PERSIST);
+            expect.that(!there(kept, 'Package.swift') && reloads(byCommand).length === 1, 'the command did not remove the generated package after Keep');
+
+            // Dismissed: nothing changes, and the offer comes again.
+            const dismissed = thirteen();
+            const [closed] = runSteps(dismissed, [offered([null]), { kind: 'wait', ms: 1000 }], PERSIST);
+            const [again] = runSteps(dismissed, [offered([null]), { kind: 'wait', ms: 1000 }], PERSIST);
+            expect.that(offers(closed).length === 1 && offers(again).length === 1 && there(dismissed, 'Package.swift') && state(dismissed)[KEPT] === undefined,
+                'a dismissed offer changed something, or did not come again');
+
+            // Unsaved files: nothing changes, one warning, no reload.
+            const unsaved = thirteen();
+            const [guarded] = runSteps(unsaved, [{ kind: 'activate', notices: [REMOVE], untilLog: 'file\\(s\\) unsaved', timeoutMs: 120000 }], { ...PERSIST, dirtyDocuments: 2 });
+            expect.that(there(unsaved, 'Package.swift') && settingsOf(unsaved) !== undefined && reloads(guarded).length === 0
+                && of(guarded, 'notice').filter((event) => event.message.startsWith('2 file(s) have unsaved changes')).length === 1,
+                'with two files unsaved, Remove changed something or did not warn once');
+
+            // The user-level arguments VSXcode carried into the workspace go with the block; a legacy block too.
+            const carried = thirteen({ 'swift.buildArguments': [...BLOCK, '-Xswiftc', '-DUSER_FLAG'], 'swift.sourcekit-lsp.serverArguments': [...BLOCK, '--log-level', 'debug'] });
+            runSteps(carried, [removing()], { ...PERSIST, userSettings: { 'swift.buildArguments': ['-Xswiftc', '-DUSER_FLAG'] } });
+            expect.that(JSON.stringify(settingsOf(carried)) === JSON.stringify({ 'swift.sourcekit-lsp.serverArguments': ['--log-level', 'debug'] }),
+                `the carried user arguments or the legacy block were left: ${JSON.stringify(settingsOf(carried))}`);
+
+            // A generation in flight when the command runs: nothing is written back after the deletion.
+            const flight = thirteen();
+            const [, , , inFlight] = runSteps(flight, [
+                offered([null]),
+                { kind: 'fire', glob: '**/*.pbxproj', event: 'change', relative: 'SyncApp.xcodeproj/project.pbxproj' },
+                { kind: 'wait', ms: 50 },
+                { kind: 'command', id: 'vsxcode.removeGeneratedPackageFiles' },
+                { kind: 'wait', ms: 3000 }
+            ], PERSIST);
+            expect.that(!there(flight, 'Package.swift') && settingsOf(flight) === undefined && writesAfterRemoval(inFlight).length === 0,
+                `a generation under way wrote after the removal: ${JSON.stringify({ manifest: there(flight, 'Package.swift'), settings: settingsOf(flight) })}`);
+
+            // No offer on an unfit toolchain, and the command there changes nothing and says why.
+            const unfit = thirteen();
+            const [old, , oldCommand] = runPackage(unfit, [...settled, { kind: 'command', id: 'vsxcode.removeGeneratedPackageFiles' }], PERSIST);
+            expect.that(offers(old).length === 0 && there(unfit, 'Package.swift') && reloads(oldCommand).length === 0
+                && of(oldCommand, 'info').some((event) => event.message.startsWith('Nothing was removed: in-memory mode needs')),
+                'on an unfit toolchain the offer came, or the command removed something or did not say why');
+
+            // A Generate command counts as Keep.
+            const generated = thirteen();
+            runSteps(generated, [offered([null]), { kind: 'command', id: 'vsxcode.createFromXcodeproj' }, { kind: 'wait', ms: 1000 }], PERSIST);
+            const [afterGenerate] = runSteps(generated, settled, PERSIST);
+            expect.that(state(generated)[KEPT] === true && offers(afterGenerate).length === 0, 'after a Generate command the offer came again');
+
+            // In a window served from memory the command removes a leftover block alone and reloads nothing.
+            const leftover = makeWorkspace('fresh');
+            made.push(leftover);
+            fs.mkdirSync(path.join(leftover.root, '.vscode'), { recursive: true });
+            fs.writeFileSync(path.join(leftover.root, '.vscode', 'settings.json'), JSON.stringify({ 'swift.buildArguments': BLOCK, 'editor.tabSize': 4 }, null, 4));
+            fs.writeFileSync(path.join(leftover.root, 'Package.resolved'), '{ "pins" : [ ], "version" : 3 }\n');
+            const [, , memory] = runSteps(leftover, [...settled, { kind: 'command', id: 'vsxcode.removeGeneratedPackageFiles' }], PERSIST);
+            expect.that(JSON.stringify(settingsOf(leftover)) === JSON.stringify({ 'editor.tabSize': 4 }) && there(leftover, 'Package.resolved') && reloads(memory).length === 0,
+                `in an in-memory window: ${JSON.stringify({ settings: settingsOf(leftover), resolved: there(leftover, 'Package.resolved'), reloads: reloads(memory).length })}`);
+
+            // A SwiftPM-generated project managed fully: no offer, and the command changes nothing.
+            const sample = makeWorkspace('swiftpm');
+            made.push(sample);
+            runSteps(sample, [{ kind: 'activate', answers: [FULLY] }]);
+            runPackage(sample, [{ kind: 'activate', answers: [FULLY] }]);
+            const [full, , fullCommand] = runSteps(sample, [...settled, { kind: 'command', id: 'vsxcode.removeGeneratedPackageFiles' }], PERSIST);
+            expect.that(offers(full).length === 0 && offers(fullCommand).length === 0 && there(sample, 'Package.swift') && reloads(fullCommand).length === 0,
+                'a SwiftPM-generated project got the offer, or the command removed its manifest');
+
+            for (const workspace of made.slice(1)) {
+                fs.rmSync(workspace.root, { recursive: true, force: true });
+                fs.rmSync(workspace.statePath, { force: true });
+            }
+            return { workspace: made[0], problems: expect.problems, logs: [answered, next] };
+        }
+    },
+    {
         name: 'ordinary project: no dialog, everything as before',
         run() {
             const workspace = makeWorkspace('ordinary-fresh');

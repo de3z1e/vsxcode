@@ -152,7 +152,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   left out, the escaping; and on the build-graph fixture SwiftPM loads the generated package (`swift package
   describe`), every declared target holds exactly the build graph's files it keeps, less those in hidden folders, at
   a path that exists, and a Swift file created afterwards in a folder one target owns and another draws a file from is
-  the owner's alone, the package still loading.
+  the owner's alone, the package still loading. And an existing workspace in package mode by VSXcode's manifest on a
+  fit toolchain (`generatedPackageRemovalBlocked`, `src/utils/languageMode.ts`, with the harness's `notices`,
+  `dirtyDocuments` and `userSettings`): the offer to remove the generated package; Remove and Reload deletes the
+  manifest and VSXcode's settings block (an emptied settings file too) and reloads, the next window removes `.build`
+  and `Package.resolved` at its start and is served from memory; Keep is remembered and the command still removes; a
+  dismissed offer comes again; with two files unsaved nothing changes and one warning says so; the user-level arguments
+  VSXcode carried into the workspace and a pre-3.12.1 block in `swift.sourcekit-lsp.serverArguments` go with the block;
+  the command run while a project-file change's generation is under way leaves nothing written after the removal; on
+  an unfit toolchain no offer comes and the command says why and removes nothing; after a Generate command the offer
+  does not come; in a window served from memory the command removes a leftover block alone and reloads nothing; a
+  SwiftPM-generated project managed fully gets no offer and the command removes nothing; and the rule itself for every
+  manifest and choice.
 - `npm run test:sidebar` — Run the compiled sidebar provider in plain Node against a stubbed `vscode`, on a temp copy of
   the JSON SyncApp fixture: two Swift version changes, each followed by the refresh the project-file watcher makes, with
   chosen `xcodebuild -list` calls delayed so two loads overlap and the older finishes last (and the controls: the newer
@@ -522,7 +533,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   manifest of VSXcode's in the folder, the entry the windows before left in the settings (what says that VSXcode
   wrote it is in the profile): VSXcode removes it with no failed write or restart, the Swift extension's server
   runs with the workspace's `swift.buildArguments`, as they are then, on its command line, and the local package's
-  file has a hover result from it. A window in which Generate Package.swift is run, on a folder with nothing
+  file has a hover result from it. A window on the folder as 3.13.0 left it (VSXcode's outdated manifest, a
+  `Package.resolved`, a `.build` and the settings block): VSXcode offers to remove the generated package, the helper
+  presses Remove and Reload and answers before the reload VSXcode makes, and in the window that reload brings (the next
+  order, another extension host) the four are gone, also after the window's builds, the probe file's error comes from
+  VSXcode's server, and one editor build runs, none for what the removal took away nor for the Core Data classes the
+  window generates anew. A window in which Generate Package.swift is run, on a folder with nothing
   generated in it: no server of VSXcode's runs after the command and no
   entry of its client is left for the probe file, the manifest carries VSXcode's marker, the log holds no failed
   restart or write, and the Swift extension's server comes up with the workspace's `swift.buildArguments` on its
