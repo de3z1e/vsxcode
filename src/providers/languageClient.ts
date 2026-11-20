@@ -13,6 +13,7 @@ import type { DestinationType } from '../types/interfaces';
 import { buildGraph } from '../buildServer/buildGraph';
 import type { BuildGraphTarget } from '../buildServer/buildGraph';
 import { createPrepare } from '../buildServer/prepare';
+import { oneHolderPerSource } from '../buildServer/sharedSources';
 import type { BackgroundBuild, BuildOutcome, BuildOutput } from '../buildServer/prepare';
 import { createStandIns, triedTargets, withStandIns } from '../buildServer/standInModules';
 import type { StandInTarget } from '../buildServer/standInModules';
@@ -486,7 +487,12 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             folderFor: (productsFolder) => standIns.folderFor(productsFolder)
         });
         standInTargets = served.standIns;
-        return { model: { projectDir: root, targets: served.targets }, destination: selection.destination, pending: classes.pending };
+        // After withStandIns, whose targets need every source; a package target is in the model only from a build's lines.
+        const targets = oneHolderPerSource(served.targets, {
+            compiled: new Set([...applied.built, ...packagesHeld.targets.map((target) => target.name)]),
+            selected: selection.targetName
+        });
+        return { model: { projectDir: root, targets: [...targets] }, destination: selection.destination, pending: classes.pending };
     };
 
     const first = await computeModel(false);

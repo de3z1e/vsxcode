@@ -12,6 +12,10 @@
  * it was. After the session the server must remove its socket and folder. Its folder carries its process id, and at
  * its start it must remove a folder whose process is gone while leaving the folders of live processes alone.
  *
+ * And a file that two targets hold: SourceKit-LSP takes the target whose name sorts first while both list the file
+ * among their sources, and the one target that lists it once the other's list has lost it
+ * (src/buildServer/sharedSources.ts), which is what VSXcode's rule for such files rests on.
+ *
  * Usage: npm run test:build-server          needs a full Xcode with Swift 6.4 or later
  */
 'use strict';
@@ -30,6 +34,7 @@ const SOCKET_PATH_LIMIT = 104;
 
 const { buildGraph } = require(path.join(OUT, 'buildServer/buildGraph.js'));
 const { startBuildServer } = require(path.join(OUT, 'buildServer/server.js'));
+const { oneHolderPerSource } = require(path.join(OUT, 'buildServer/sharedSources.js'));
 const { compareVersions } = require('./lib/xcodebuild.js');
 const { LanguageServer, until, sleep } = require('./lib/language-server.js');
 
@@ -80,6 +85,72 @@ function environmentOrExit() {
         developerDir: execFileSync('xcode-select', ['-p'], { encoding: 'utf8' }).trim(),
         architecture: os.arch() === 'x64' ? 'x86_64' : 'arm64'
     };
+}
+
+/**
+ * The fixture's target served twice under two names, each with a compilation condition of its own; the probe file
+ * warns by the condition it sees, so its diagnostics say which target SourceKit-LSP took for it.
+ */
+async function takenAs(environment, arrange) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-build-server-shared-')));
+    const workspace = path.join(root, 'One');
+    const storage = path.join(root, 'storage');
+    const projectText = fs.readFileSync(path.join(FIXTURE, 'One.xcproj.txt'), 'utf8');
+    fs.mkdirSync(path.join(workspace, 'One.xcodeproj'), { recursive: true });
+    fs.writeFileSync(path.join(workspace, 'One.xcodeproj', 'project.xcproj'), projectText);
+    fs.mkdirSync(path.join(workspace, 'One'), { recursive: true });
+    const probe = path.join(workspace, 'One', 'Probe.swift');
+    fs.writeFileSync(probe, '#if FIRST\n#warning("taken as First")\n#elseif SECOND\n#warning("taken as Second")\n#else\n#warning("taken as neither")\n#endif\nstruct ProbeThing {}\n');
+    fs.writeFileSync(path.join(workspace, 'One', 'Other.swift'), 'struct OtherThing {}\n');
+    const [one] = buildGraph({
+        contents: projectText, projectDir: workspace, configurationName: 'Debug', destination: 'simulator',
+        developerDir: environment.developerDir, productsRoot: path.join(storage, 'Products'),
+        moduleCachePath: path.join(storage, 'ModuleCache'), toolchainSwiftVersion: environment.swiftVersion,
+        hostArchitecture: environment.architecture
+    });
+    const copy = (name, condition) => ({ ...one, name, moduleName: name, compilerArguments: [...one.compilerArguments.map((argument) => (argument === one.moduleName ? name : argument)), `-D${condition}`] });
+    const server = await startBuildServer({ projectDir: workspace, targets: [...arrange([copy('First', 'FIRST'), copy('Second', 'SECOND')])] }, {
+        version: '0.0.0-check', indexStorePath: path.join(storage, 'index-store'), indexDatabasePath: path.join(storage, 'index-db'),
+        prepare: async () => undefined, logger: () => undefined
+    });
+    const languageServer = new LanguageServer(environment.sourcekitLSP, { cwd: workspace, env: { ...process.env, XDG_DATA_HOME: server.dataHome } });
+    const rootUri = pathToFileURL(workspace).href;
+    let seen = 'no diagnostics';
+    try {
+        await languageServer.request('initialize', {
+            processId: process.pid, rootUri, rootPath: workspace, workspaceFolders: [{ uri: rootUri, name: 'One' }],
+            initializationOptions: { backgroundIndexing: true, backgroundPreparationMode: 'enabled' },
+            capabilities: {
+                general: { positionEncodings: ['utf-16'] },
+                textDocument: { publishDiagnostics: { relatedInformation: true }, diagnostic: { dynamicRegistration: true, relatedDocumentSupport: true } },
+                workspace: { workspaceFolders: true, configuration: true, diagnostics: { refreshSupport: true } },
+                window: { workDoneProgress: true }
+            }
+        });
+        languageServer.notify('initialized', {});
+        const uri = pathToFileURL(probe).href;
+        languageServer.notify('textDocument/didOpen', { textDocument: { uri, languageId: 'swift', version: 1, text: fs.readFileSync(probe, 'utf8') } });
+        for (let attempt = 0; attempt < 40 && seen === 'no diagnostics'; attempt += 1) {
+            const pulled = await languageServer.request('textDocument/diagnostic', { textDocument: { uri } }, 60000).catch(() => undefined);
+            const messages = ((pulled && pulled.items) || []).map((item) => item.message);
+            if (messages.length > 0) { seen = messages.join(' | '); } else { await sleep(500); }
+        }
+    } finally {
+        await languageServer.stop().catch(() => undefined);
+        await server.dispose();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+    return seen;
+}
+
+async function checkSharedFile(environment) {
+    console.log('a file two targets hold');
+    const asGiven = await takenAs(environment, (targets) => targets);
+    report(/taken as First/i.test(asGiven), 'while both list it among their sources, SourceKit-LSP takes the target whose name sorts first', asGiven);
+    const selected = await takenAs(environment, (targets) => oneHolderPerSource(targets, { compiled: new Set(), selected: 'Second' }));
+    report(/taken as Second/i.test(selected), "served by VSXcode's rule with the other target selected, it is taken as that one, which alone lists it", selected);
+    const compiled = await takenAs(environment, (targets) => oneHolderPerSource(targets, { compiled: new Set(['Second']), selected: 'First' }));
+    report(/taken as Second/i.test(compiled), 'and as the one a build has compiled, where the other is selected', compiled);
 }
 
 async function main() {
@@ -279,6 +350,8 @@ async function main() {
         for (const folder of Object.values(leftovers)) { fs.rmSync(folder, { recursive: true, force: true }); }
         bystander.kill();
     }
+
+    await checkSharedFile(environment);
 
     if (failures > 0) {
         console.log(`        work folder kept in ${root}`);

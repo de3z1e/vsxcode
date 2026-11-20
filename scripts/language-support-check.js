@@ -49,6 +49,8 @@
  * registry no longer knows afterwards, and a stored device selection gets it for any iOS device, with no phone named.
  * And a stored simulator that is gone, on that fixture: the window selects an available one in its place before
  * anything is built for the editor, so no build names the one that is gone, with nothing built and with a stamp.
+ * And a file several targets hold, on the check's project with a second target that holds the main target's folder:
+ * the server lists such a file under one of them, a target a build has compiled before the selected one.
  *
  * momc, xcodebuild -list and those builds run for real, so a full Xcode with Swift 6.4 or later is required. What the
  * temp workspaces get under ~/Library/Developer/VSCode (the index folder with the editor's build folder in it, the
@@ -1360,6 +1362,124 @@ function editorBuildsForMacAndDevice() {
     report(fs.existsSync(userFolder) === userFolderBefore, "and nothing went into the scheme's folder among the user's own build folders");
 }
 
+// ── A file several targets hold ──
+
+function fileSeveralTargetsHold() {
+    console.log('a file several targets hold');
+    // SourceKit-LSP takes, for a file two targets list among their sources, the one whose name sorts first. The check's
+    // project gets a second target that holds the main target's folder and one file of its own, under a name that
+    // sorts before the main target's; no scheme the check builds compiles it.
+    const { workspace, project } = fixtureWorkspace();
+    const MAIN = 'VSXcodeCheckMain';
+    const ALSO = 'VSXcodeCheckAlso';
+    const SHARED = ['Main/Platform.swift', 'Main/UsesKit.swift'];
+    const OWN = 'Also/Own.swift';
+    let withAlso = replaceOnce(project, '{ "kind": "folder", "path": "Main", "target-membership": [ "VSXcodeCheckMain" ] },',
+        '{ "kind": "folder", "path": "Main", "target-membership": [ "VSXcodeCheckMain", "VSXcodeCheckAlso" ] },\n    { "kind": "folder", "path": "Also", "target-membership": [ "VSXcodeCheckAlso" ] },');
+    withAlso = replaceOnce(withAlso, '{ "path": "<PRODUCTS>/VSXcodeCheckMain.framework", "id": "AA00000000000000000000A1", "type": "wrapper.framework", "index": false },',
+        '{ "path": "<PRODUCTS>/VSXcodeCheckMain.framework", "id": "AA00000000000000000000A1", "type": "wrapper.framework", "index": false },\n'
+        + '        { "path": "<PRODUCTS>/VSXcodeCheckAlso.framework", "id": "AA00000000000000000000A9", "type": "wrapper.framework", "index": false },');
+    withAlso = replaceOnce(withAlso, '    }, {\n      "name": "VSXcodeCheckKit",', `    }, {
+      "name": "VSXcodeCheckAlso",
+      "id": "AA00000000000000000000B9",
+      "product": "Products/VSXcodeCheckAlso.framework",
+      "product-type": "framework",
+      "dependencies": [
+        "VSXcodeCheckKit",
+        { "kind": "package", "package": "VSXcodeCheckPackage", "product-name": "VSXcodeCheckPackage" },
+      ],
+      "build-phases": [
+        "compile-sources",
+        "frameworks",
+        "resources",
+      ],
+      "package-product-members": [
+        {
+          "package": "VSXcodeCheckPackage",
+          "product-name": "VSXcodeCheckPackage",
+          "build-phase": { "build-phase": "frameworks" },
+        },
+      ],
+      "build-settings": {
+        "DEFINES_MODULE": "YES",
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "PRODUCT_BUNDLE_IDENTIFIER": "com.example.check.also",
+        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "SWIFT_VERSION": "5.0",
+      },
+    }, {
+      "name": "VSXcodeCheckKit",`);
+    workspace.write(FIXTURE_PROJECT_FILE, withAlso);
+    workspace.write(OWN, 'public struct AlsoOwn {}\n');
+    // The main target with one more compilation condition: what VSXcode translates for it changes.
+    const mainChanged = replaceOnce(withAlso, '"PRODUCT_BUNDLE_IDENTIFIER": "com.example.check.main",',
+        '"PRODUCT_BUNDLE_IDENTIFIER": "com.example.check.main",\n        "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "EXTRA $(inherited)",');
+    const RECORDED = '\\[xcode-arguments\\]: build graph refreshed';
+    const stored = () => JSON.parse(fs.readFileSync(workspace.statePath, 'utf8'));
+    // The selection a window opens with is the check's, not auto-configure's: the target, with the main target's scheme.
+    const select = (targetName) => {
+        const state = stored();
+        state.buildTaskConfig = { ...state.buildTaskConfig, targetName, schemeName: FIXTURE_SCHEME };
+        fs.writeFileSync(workspace.statePath, JSON.stringify(state));
+    };
+    const lastView = (result) => events(result || {}, 'view').map((event) => event.targets).pop() || [];
+    const of = (view, name) => view.find((entry) => entry.name === name) || { sources: [], arguments: [] };
+    const naming = (entry) => SHARED.filter((file) => (entry.arguments || []).some((argument) => argument.endsWith(`/${file}`))).length;
+    const shape = (view) => `${MAIN}: ${[...of(view, MAIN).sources].sort().join(' ') || 'none'} | ${ALSO}: ${[...of(view, ALSO).sources].sort().join(' ') || 'none'}`;
+    const underMain = (view) => sameSources(of(view, MAIN).sources, SHARED) && sameSources(of(view, ALSO).sources, [OWN]);
+    const underAlso = (view) => sameSources(of(view, MAIN).sources, []) && sameSources(of(view, ALSO).sources, [OWN, ...SHARED]);
+    const all = [];
+    // A window is looked at once its language support serves: with nothing selected yet that follows `xcodebuild -list`,
+    // which can take longer than the quiet time that ends a step.
+    const SERVES = "serves .* from VSXcode's build server";
+    const open = { kind: 'activate', untilLog: SERVES, timeoutMs: 120000 };
+
+    // A window to have a selection stored at all.
+    all.push(...run(workspace, [open]));
+
+    // Nothing built, the main target selected; then the second target picked in the same window.
+    select(MAIN);
+    let results = run(workspace, [
+        open,
+        { kind: 'command', id: 'vsxcode.sidebar.changeTarget', inputs: [ALSO] }
+    ], { fullArguments: true });
+    all.push(...results);
+    noCrash(results, 'a file several targets hold, nothing built');
+    const [opened, picked] = results;
+    report(stored().buildTaskConfig.schemeName === FIXTURE_SCHEME && underMain(lastView(opened)) && naming(of(lastView(opened), ALSO)) === SHARED.length && shells(opened).length === 0,
+        "with nothing built, the files two targets hold are listed under the selected one, and the other, whose name sorts first, lists its own file alone and keeps them among its arguments",
+        shape(lastView(opened)));
+    report(stored().buildTaskConfig.targetName === ALSO && underAlso(lastView(picked)) && events(picked, 'notice').length === 1 && shells(picked).length === 0
+        && (picked.log || []).some((line) => /\[selection\]: build graph refreshed, .* changed/.test(line)),
+        'the other target picked in that window takes them, with one notice and no build', `${shape(lastView(picked))}; ${events(picked, 'notice').length} notice(s)`);
+
+    // The editor's build compiles the main target alone of the two.
+    select(MAIN);
+    results = run(workspace, [{ kind: 'activate', untilLog: RECORDED, timeoutMs: 300000 }], { prepareAtStart: 1, fullArguments: true });
+    all.push(...results);
+    noCrash(results, 'a file several targets hold, after a build');
+    const built = lastView(results[0]);
+    report(of(built, MAIN).fromXcode === true && of(built, ALSO).fromXcode === false && underMain(built) && naming(of(built, ALSO)) === SHARED.length,
+        "after the editor's build, which compiles the main target alone of the two, the files are under the main target", shape(built));
+
+    // The second target selected: a target a build has compiled keeps the files all the same. Then the main target's
+    // translation changes, and its arguments from Xcode are put aside until a build: the files do not move for that.
+    select(ALSO);
+    results = run(workspace, [
+        open,
+        { kind: 'fire', write: { relative: FIXTURE_PROJECT_FILE, contents: mainChanged }, glob: '**/*.xcproj', event: 'change', relative: FIXTURE_PROJECT_FILE, untilLog: 'build graph refreshed', timeoutMs: 60000 }
+    ], { fullArguments: true });
+    all.push(...results);
+    noCrash(results, 'a file several targets hold, the other target selected');
+    const [reopened, changed] = results;
+    report(stored().buildTaskConfig.targetName === ALSO && of(lastView(reopened), MAIN).fromXcode === true && underMain(lastView(reopened)),
+        'with the other target selected they stay under the one a build has compiled', shape(lastView(reopened)));
+    report(of(lastView(changed), MAIN).fromXcode === false && (of(lastView(changed), MAIN).conditions || []).includes('EXTRA') && underMain(lastView(changed)),
+        "and still when a project-file change puts the main target's translation back until the next build", shape(lastView(changed)));
+    const left = written(all, [FIXTURE_PROJECT_FILE, 'VSXcodeCheck.xcodeproj/project.xcworkspace']);
+    report(left.length === 0, 'nothing is written in the workspace but the project file the check changed', left.join(', '));
+}
+
 // ── A stored simulator that is gone ──
 
 /** The available iOS simulators' identifiers, as simctl lists them. Never printed. */
@@ -1397,8 +1517,9 @@ function storedSimulatorGone() {
     const answers = (result) => events(result, 'prepare answered');
     const lines = (result, pattern) => (result.log || []).filter((line) => pattern.test(line));
 
-    // A first window stores a selection. Nothing asks to prepare, so nothing is built.
-    let results = run(workspace, [{ kind: 'activate' }]);
+    // A first window stores a selection. Nothing asks to prepare, so nothing is built. It is looked at once its
+    // language support serves, which follows the selection: `xcodebuild -list` can take longer than a step's quiet time.
+    let results = run(workspace, [{ kind: 'activate', untilLog: "serves .* from VSXcode's build server", timeoutMs: 120000 }]);
     noCrash(results, 'a first window');
     const chosen = stored();
     const stamp = editorBuildStampPath(root, SCHEME, 'simulator');
@@ -1581,6 +1702,7 @@ function main() {
         modulesXcodeDidNotDeliver();
         editorBuildsForMacAndDevice();
         storedSimulatorGone();
+        fileSeveralTargetsHold();
         packageMode();
         unusedTrees();
     } finally {

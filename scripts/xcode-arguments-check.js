@@ -12,7 +12,9 @@
  * the graph gets Xcode's arguments only under its own products folder and architecture and only while the project
  * file says what it said when they were recorded; a package target appears once, with its files spelled as the editor
  * spells them; lines for a DerivedData that isn't VSXcode's are ignored; once the store has stopped nothing is filed
- * or written.
+ * or written. And two things the model's last step rests on: which targets the record holds lines for at all, also
+ * lines that no longer fit the translation (a build has compiled those), and the rule by which a file that several
+ * targets hold is listed under one of them (src/buildServer/sharedSources.ts).
  *
  * With Xcode 27.2 or later and a simulator on iOS 27 or later (reported as skipped otherwise) it builds the
  * multi-target fixture for testing, reads the output, applies the record to the build graph (computed as the language
@@ -42,6 +44,7 @@ const MINIMUM_IOS = '27.0';
 
 const xcodeArguments = require(path.join(OUT, 'buildServer/xcodeArguments.js'));
 const { triedTargets } = require(path.join(OUT, 'buildServer/standInModules.js'));
+const { oneHolderPerSource } = require(path.join(OUT, 'buildServer/sharedSources.js'));
 const {
     applyRecord, createArgumentsStore, createDriverReader, emptyRecord, fileBlock, leanArguments, packageTargets,
     readFileList, readRecord, recordFile, splitCommandLine, translationFingerprint, writeRecord
@@ -197,6 +200,39 @@ function translatedTarget(root, name, folder, triple, sources, packageProducts =
     };
 }
 
+/** A file that several targets hold is served under one of them (src/buildServer/sharedSources.ts). */
+function checkSharedSources() {
+    console.log('a file several targets hold');
+    const target = (name, sources) => ({ name, sources, compilerArguments: ['-module-name', name, ...sources] });
+    const listed = (targets) => targets.map((entry) => `${entry.name}: ${entry.sources.join(' ') || 'none'}`).join(' | ');
+    const apart = [target('Alpha', ['/w/a.swift']), target('Beta', ['/w/b.swift'])];
+    report(oneHolderPerSource(apart, { compiled: new Set(), selected: 'Beta' }) === apart, 'a list in which no file is held twice comes back as it is, the same list');
+
+    const shared = () => [target('Alpha', ['/w/a.swift', '/w/shared.swift', '/w/z.swift']), target('Beta', ['/w/shared.swift', '/w/b.swift'])];
+    const rule = (targets, compiled, selected) => oneHolderPerSource(targets, { compiled: new Set(compiled), selected });
+    report(listed(rule(shared(), ['Beta'], 'Alpha')) === 'Alpha: /w/a.swift /w/z.swift | Beta: /w/shared.swift /w/b.swift',
+        'a file two targets hold stays with the one a build has compiled, though the other is selected and its name sorts first', listed(rule(shared(), ['Beta'], 'Alpha')));
+    report(listed(rule(shared(), ['Alpha', 'Beta'], 'Beta')) === 'Alpha: /w/a.swift /w/z.swift | Beta: /w/shared.swift /w/b.swift',
+        'with both compiled it stays with the selected one', listed(rule(shared(), ['Alpha', 'Beta'], 'Beta')));
+    report(listed(rule(shared(), [], 'Beta')) === 'Alpha: /w/a.swift /w/z.swift | Beta: /w/shared.swift /w/b.swift',
+        'and with neither compiled', listed(rule(shared(), [], 'Beta')));
+    report(listed(rule(shared(), [], 'Gamma')) === 'Alpha: /w/a.swift /w/shared.swift /w/z.swift | Beta: /w/b.swift' && listed(rule(shared(), [], undefined)) === listed(rule(shared(), [], 'Gamma')),
+        'where the selection holds it not, or nothing is selected, with the first by name', listed(rule(shared(), [], 'Gamma')));
+    report(listed(rule([target('Zeta', ['/w/shared.swift']), target('Alpha', ['/w/shared.swift'])], [], undefined)) === 'Zeta: none | Alpha: /w/shared.swift',
+        "by name, not by place in the list: a target left without sources stays in the list");
+    report(listed(rule([target('alpha', ['/w/shared.swift']), target('Beta', ['/w/shared.swift'])], [], undefined)) === 'alpha: none | Beta: /w/shared.swift',
+        'names are compared by code units: a capital letter comes before a small one');
+    const three = [target('Alpha', ['/w/shared.swift', '/w/a.swift']), target('Beta', ['/w/shared.swift', '/w/two.swift']), target('Gamma', ['/w/two.swift', '/w/shared.swift'])];
+    report(listed(rule(three, ['Beta', 'Gamma'], 'Gamma')) === 'Alpha: /w/a.swift | Beta: none | Gamma: /w/two.swift /w/shared.swift',
+        'three holders: each file is decided by its own holders', listed(rule(three, ['Beta', 'Gamma'], 'Gamma')));
+    report(listed(rule(three, ['Beta'], 'Gamma')) === 'Alpha: /w/a.swift | Beta: /w/shared.swift /w/two.swift | Gamma: none',
+        'and a compiled holder comes before the selected one that is not', listed(rule(three, ['Beta'], 'Gamma')));
+    const before = shared();
+    const after = rule(before, ['Beta'], 'Alpha');
+    report(same(before, shared()) && after.every((entry, index) => same(entry.compilerArguments, before[index].compilerArguments)) && after[1] === before[1],
+        "nothing is changed in place, every target keeps its arguments, and a target that loses nothing is the same object");
+}
+
 async function checkRecord(firstText, secondText) {
     console.log('the record');
     const { root, first, second } = layout(firstText, secondText);
@@ -260,6 +296,17 @@ async function checkRecord(firstText, secondText) {
         'a target whose translation changed since keeps the translation');
     const otherPlace = applyRecord([translatedTarget(root, 'App', 'Debug-iphoneos', 'arm64-apple-ios17.0', app.sources)], record, packages, options).targets[0];
     report(!otherPlace.compilerArguments.includes('-working-directory'), 'and so does one translated for another products folder');
+    {
+        // Which targets a build has compiled: the record holds lines for them, whether or not the lines still fit.
+        const whole = applyRecord(graph, record, packages, options);
+        const withAnotherTranslation = applyRecord([{ ...app, compilerArguments: [...app.compilerArguments, '-DMORE'] }], record, packages, options);
+        const elsewhere = applyRecord([translatedTarget(root, 'App', 'Debug-iphoneos', 'arm64-apple-ios17.0', app.sources)], record, packages, options);
+        const unknown = applyRecord([translatedTarget(root, 'NeverBuilt', 'Debug-iphonesimulator', 'arm64-apple-ios17.0-simulator', app.sources)], record, packages, options);
+        report(whole.built.has('App') && whole.recorded.has('App') && withAnotherTranslation.built.has('App') && !withAnotherTranslation.recorded.has('App'),
+            'a target the record holds lines for counts as compiled, also where the lines no longer fit its translation', [...withAnotherTranslation.built].join(', '));
+        report(!elsewhere.built.has('App') && !unknown.built.has('NeverBuilt'),
+            'not one translated for another products folder than its lines were filed under, nor one the record holds none for');
+    }
     // The same lines as a build for a device prints them: under the device's products folder, with its triple.
     const deviceRoot = temp('record-device');
     cleanups.push(deviceRoot);
@@ -562,6 +609,7 @@ async function checkMacro(environment) {
         checkReader(first, second);
         checkLines(first);
         await checkRecord(first, second);
+        checkSharedSources();
         const environment = xcodeOrSkip();
         if (environment) {
             await checkLive(environment);

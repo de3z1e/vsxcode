@@ -400,7 +400,8 @@ export function packageTargets(record: ArgumentsRecord, options: ApplyOptions): 
  * also gets the sources Xcode generates for it, after its own. A graph target that names a package product depends
  * on every package target, so a changed package file marks it out of date in SourceKit-LSP.
  * `fromXcode` counts the targets whose arguments are Xcode's: the graph's that got them, and the packages';
- * `recorded` names the graph's.
+ * `recorded` names the graph's. `built` names the graph's targets the record holds lines for at all, also lines
+ * that no longer fit the translation: a build has compiled those, which stays so while their arguments are put aside.
  * Looks at the disk for the generated sources alone, each time: one that is gone is left out by the next call.
  */
 export function applyRecord(
@@ -408,10 +409,11 @@ export function applyRecord(
     record: ArgumentsRecord,
     packages: readonly ModelTarget[],
     options: ApplyOptions
-): { targets: ModelTarget[]; fromXcode: number; recorded: Set<string> } {
+): { targets: ModelTarget[]; fromXcode: number; recorded: Set<string>; built: Set<string> } {
     const packageNames = packages.map((target) => target.name);
     let fromXcode = packages.length;
     const recorded = new Set<string>();
+    const built = new Set<string>();
     let intermediatesAt: string | null | undefined;
     const intermediates = (): string | undefined => {
         if (intermediatesAt === undefined) {
@@ -425,6 +427,9 @@ export function applyRecord(
         const withPackages = target.packageProducts.length > 0 && packageNames.length > 0
             ? { ...target, dependencies: [...target.dependencies, ...packageNames] }
             : target;
+        if (entry) {
+            built.add(target.name);
+        }
         if (!entry || entry.fingerprint !== translationFingerprint(target)) {
             return withPackages;
         }
@@ -433,7 +438,7 @@ export function applyRecord(
         const sources = [...target.sources, ...generatedSources(entry, target.sources, intermediates)];
         return { ...withPackages, sources, compilerArguments: [...entry.arguments, '-module-cache-path', options.moduleCachePath, ...sources] };
     });
-    return { targets: [...applied, ...packages], fromXcode, recorded };
+    return { targets: [...applied, ...packages], fromXcode, recorded, built };
 }
 
 function realPath(file: string): string | undefined {
