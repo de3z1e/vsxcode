@@ -2,7 +2,7 @@
 
 Lightweight Xcode project integration for VS Code — IntelliSense, build tasks, full debugging with breakpoints and console output on simulators, physical devices, and your Mac, and native swift-format code formatting. Single dependency: [LLDB DAP](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.lldb-dap), for debugging. With Xcode 27 or later it answers Xcode's own SourceKit-LSP from the project file, with nothing generated in your folder; with older Xcodes it generates a `Package.swift`, which gives the [Swift extension](https://marketplace.visualstudio.com/items?itemName=swiftlang.swift-vscode) SourceKit-LSP support for the project. It also configures build tasks that let you build, run, and debug iOS and macOS apps directly from VS Code.
 
-### What's new in 3.14.0
+### What's new in 4.0.0
 
 **Swift language support with nothing generated in your folder.** With Xcode 27 or later, VSXcode runs Xcode's own SourceKit-LSP and answers it from the project file: which target each file belongs to, and the compiler arguments Xcode uses for it. No `Package.swift`, `.build` folder or SourceKit-LSP settings are written into your project; beside the Swift extension, the one thing written is an entry per local package folder in the workspace's settings (see **Beside the Swift extension** below). Completion, diagnostics, hover and go-to-definition work across your targets, test targets, local and remote packages, macros, Core Data classes and the sources Xcode generates, such as asset symbols, with or without the Swift extension. Older Xcodes keep the generated package.
 
@@ -149,7 +149,7 @@ Working with an AI coding assistant in a Swift project that uses VSXcode? Click 
 ### Installation
 
 - Install from the VS Code Marketplace (search for `VSXcode`).
-- Install the bundled package directly: `code --install-extension vsxcode-3.14.0.vsix`.
+- Install the bundled package directly: `code --install-extension vsxcode-4.0.0.vsix`.
 - VS Code UI alternative: **Extensions → … → Install from VSIX…** and pick the packaged file.
 
 #### Build from source
@@ -157,5 +157,5 @@ Working with an AI coding assistant in a Swift project that uses VSXcode? Click 
 ```bash
 npm install              # install dependencies
 npm run package          # runs tsc build and produces vsxcode-<version>.vsix
-code --install-extension vsxcode-3.14.0.vsix
+code --install-extension vsxcode-4.0.0.vsix
 ```
