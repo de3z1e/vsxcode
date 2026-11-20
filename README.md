@@ -1,14 +1,20 @@
 # VSXcode
 
-Lightweight Xcode project integration for VS Code — IntelliSense, build tasks, full debugging with breakpoints and console output on simulators, physical devices, and your Mac, and native swift-format code formatting. Single dependency: [LLDB DAP](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.lldb-dap), for debugging. Automatically generates `Package.swift`, which gives the [Swift extension](https://marketplace.visualstudio.com/items?itemName=swiftlang.swift-vscode) full SourceKit-LSP support for the project, and configures build tasks that let you build, run, and debug iOS and macOS apps directly from VS Code.
+Lightweight Xcode project integration for VS Code — IntelliSense, build tasks, full debugging with breakpoints and console output on simulators, physical devices, and your Mac, and native swift-format code formatting. Single dependency: [LLDB DAP](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.lldb-dap), for debugging. With Xcode 27 or later it answers Xcode's own SourceKit-LSP from the project file, with nothing generated in your folder; with older Xcodes it generates a `Package.swift`, which gives the [Swift extension](https://marketplace.visualstudio.com/items?itemName=swiftlang.swift-vscode) SourceKit-LSP support for the project. It also configures build tasks that let you build, run, and debug iOS and macOS apps directly from VS Code.
 
-### What's new in 3.13.0
+### What's new in 3.14.0
 
-**Xcode's JSON project format.** Xcode 27.2 saves new projects as `project.xcproj`, a JSON file, in place of `project.pbxproj`. VSXcode now works with these projects as it does with any other: it generates `Package.swift` from them, keeps them in sync as you add, rename, move and delete Swift files and Core Data models, and writes the sidebar's bundle id, Swift version and strict concurrency into them. Its edits follow Xcode's own formatting, so the file stays the way Xcode writes it. A change VSXcode can't make safely — inside an entry someone edited by hand to repeat a key, say — is left out and explained in the VSXcode output panel, and everything else still goes through. Switching a project between the two formats in Xcode while VS Code is open is picked up automatically. If the project ever holds both files, VSXcode shows Xcode's own message about it, and if the selected Xcode is older than 27, which can't open the JSON format, it tells you once per session.
+**Swift language support with nothing generated in your folder.** With Xcode 27 or later, VSXcode runs Xcode's own SourceKit-LSP and answers it from the project file: which target each file belongs to, and the compiler arguments Xcode uses for it. No `Package.swift`, `.build` folder or SourceKit-LSP settings are written into your project; beside the Swift extension, the one thing written is an entry per local package folder in the workspace's settings (see **Beside the Swift extension** below). Completion, diagnostics, hover and go-to-definition work across your targets, test targets, local and remote packages, macros, Core Data classes and the sources Xcode generates, such as asset symbols, with or without the Swift extension. Older Xcodes keep the generated package.
 
-**A faster, steadier sidebar.** A setting, device, target or scheme you pick now shows in the sidebar at once instead of after a second or so, and the sidebar no longer gets stuck on an earlier value when you switch back and forth quickly. A sidebar command clicked while the sidebar is still loading waits for it instead of doing nothing, and the device picker no longer drops **My Mac** while the sidebar is hidden. When the app's bundle id is a formula, as in Xcode 27's untitled app projects (`devplaceholder.$(PROJECT_UNIQUE_VALUE:identifier)…`), the Bundle ID row shows the id a build actually produces, and its edit box keeps the formula and notes the resolved id.
+**Background builds for the editor.** So that imports of your other targets and packages resolve, VSXcode builds the project for the editor in the background: unsigned, into a folder of its own under `~/Library/Developer/VSCode`, alike for a simulator, a device and My Mac. Once a target has been built, the editor uses the compiler arguments Xcode used for it. It never touches your own build folder or a debug session, and waits while a build or test run of yours is under way. A file of a target your selected scheme doesn't build gets a scheme that builds it, and a test file of a local package gets the package's own test scheme, so those files get full support too.
 
-**Safer project file writes.** For every project, a write never brings back a project file that has just been removed, so a format switch can't leave Xcode with two of them. Changing the bundle id, Swift version or strict concurrency waits for any file sync in progress and leaves the project file untouched when nothing changed. When the files of two missing folders end up in one folder, **Sync Project Files** picks which group to re-point by path, so the same repair gives the same result in either format.
+**Moving an existing workspace.** A workspace that still holds the `Package.swift` VSXcode generated offers once to be served from memory instead: **Remove and Reload** deletes the generated `Package.swift`, its `.build` and `Package.resolved`, and VSXcode's SourceKit-LSP settings; **Keep** leaves everything as it is. **VSXcode: Remove Generated Package Files** does the same later.
+
+**Beside the Swift extension.** The Swift extension is now optional. When it is installed, VSXcode keeps that extension's own server off your project's local packages with one entry per package folder in the workspace settings, so each file gets one set of answers.
+
+**Package mode, for older Xcodes.** The generated `Package.swift` now lists each target's real files from the project, declares the local packages the project lists as folders, and writes only settings SwiftPM accepts, so it loads for projects where it used to fail. A `Package.swift` VSXcode didn't write is never replaced without asking, and a workspace you keep as a SwiftPM package gets no settings written.
+
+**Smaller changes.** When an Xcode update removes the selected simulator, VSXcode selects one of the same name. The built app is named by its `PRODUCT_NAME`. Simulator builds no longer force the SDK, which broke package macros. **Clean DerivedData** offers the editor's build folder and index as a pick of its own, and the editor's folders of workspaces you haven't opened for 30 days are removed.
 
 ### How It Works
 
@@ -143,7 +149,7 @@ Working with an AI coding assistant in a Swift project that uses VSXcode? Click 
 ### Installation
 
 - Install from the VS Code Marketplace (search for `VSXcode`).
-- Install the bundled package directly: `code --install-extension vsxcode-3.13.0.vsix`.
+- Install the bundled package directly: `code --install-extension vsxcode-3.14.0.vsix`.
 - VS Code UI alternative: **Extensions → … → Install from VSIX…** and pick the packaged file.
 
 #### Build from source
@@ -151,5 +157,5 @@ Working with an AI coding assistant in a Swift project that uses VSXcode? Click 
 ```bash
 npm install              # install dependencies
 npm run package          # runs tsc build and produces vsxcode-<version>.vsix
-code --install-extension vsxcode-3.13.0.vsix
+code --install-extension vsxcode-3.14.0.vsix
 ```
