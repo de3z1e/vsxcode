@@ -17,7 +17,8 @@ package-lock.json
 out
 
 # Ignore claude settings folder
-.claude
+.claude/*
+!.claude/rules/
 
 # Ignore plan files
 plans/
