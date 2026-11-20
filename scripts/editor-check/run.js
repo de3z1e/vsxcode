@@ -56,7 +56,8 @@
  *    `#if` while the build that change brought is still waiting, and a file created in the synchronized folder is
  *    served, with the same server process; a killed server comes back and answers again; a function added to the
  *    second target and used in the importing file resolves once a build of the editor's has ended; the workspace
- *    folder gets no Package.swift, .build or settings file; closing the window while a build of the editor's waits
+ *    folder gets no Package.swift and no .build, and its settings file holds the one entry that keeps the Swift
+ *    extension off the local package (`swift.excludePathsFromActivation`) and nothing else; closing the window while a build of the editor's waits
  *    leaves no xcodebuild, ends SourceKit-LSP and removes the build server's folder; the index and the editor's
  *    build folder are kept under ~/Library/Developer/VSCode/Index.
  *  - A reopen, where the selection is already stored and the server starts beside the workspace setup: with the
@@ -68,21 +69,20 @@
  *    second through VSXcode's client, the file elsewhere gets none and nothing about it reaches the server. This
  *    window has the message trace on as well.
  *    A package's file is opened last in its window, and what VSXcode's own server answered is read from the trace:
- *    with the Swift extension installed, opening such a file makes that extension take the package's folder for
- *    its own (a server of its own there, an index build in the folder's `.build`, answers for other Swift files
- *    too). The check says which folder it took and removes that build folder before the next window. No editor
+ *    with the Swift extension installed, VSXcode's entry keeps that extension from taking the package's folder; where
+ *    it takes one all the same, the check says which and removes its build folder before the next window. No editor
  *    is carried over to the next window: with a package's file restored in front, the Swift extension would take
  *    the package before that window's first step.
- *  - A window beside the Swift extension. It opens with no folder held by that extension and one hover result for a
- *    project file's own symbol. Once a file of the local package is opened that extension takes the folder and the
- *    symbol has two; its next folder event follows within 3 s, VSXcode's notice still open, so VSXcode's listener
- *    holds nothing up. The helper presses the notice's first button: the workspace settings then hold
- *    `swift.sourcekit-lsp.disable: true` and nothing else, and the symbol has one result again. The check removes
- *    the settings file afterwards; what says that VSXcode wrote the entry stays in the profile.
+ *  - Two windows beside the Swift extension, with its subfolder search off and on (set in the check's profile), the
+ *    entry for the local package there from their start (the first window wrote it once VSXcode's client ran, as its
+ *    log says). In each: the workspace settings hold it and nothing else; the window
+ *    opens with no folder held by that extension and one hover result for a project file's own symbol; once a file of
+ *    the local package is opened that extension takes no folder and fires no folder event, one language server runs,
+ *    both files have one hover result, and no notice is shown.
  *  - A window in package mode with the Swift extension, for which the check puts an outdated manifest of VSXcode's
- *    in the folder and the entry back as the notice's choice left it: VSXcode removes the entry it wrote and
- *    restarts nothing, and the Swift extension's server runs with the workspace's swift.buildArguments, as they are
- *    then, on its command line.
+ *    in the folder, the entry the windows before left in the settings: VSXcode removes the entry it wrote, the Swift
+ *    extension's server runs with the workspace's swift.buildArguments, as they are then, on its command line, and
+ *    the local package's file has a hover result from it, which the entry would have taken away.
  *  - A window in which Generate Package.swift is run, on a folder with nothing generated in it (after the one
  *    above, whose mark that command's settings pass would clear): VSXcode's own server stops and no entry of its
  *    client is left, the manifest is written with VSXcode's marker and the destination's settings with it, the log
@@ -165,7 +165,6 @@ const ELSEWHERE = ['SourcePackages', 'elsewhere', 'NotServed.swift'];
 const BROKEN_LINE = '\nlet brokenForTheCheck: Int = "text"\n';
 const SWIFT_EXTENSION = 'swiftlang.swift-vscode';
 /** The Swift extension's switch for its own language server, and the local package's folder as that extension names it. */
-const SERVER_OFF = 'swift.sourcekit-lsp.disable';
 const PACKAGE_FOLDER = 'VSXcodeCheckPackage';
 /** VSXcode's log lines about its background builds. */
 const STARTED = 'background build started';
@@ -223,6 +222,17 @@ const EXTRA_FILES = {
 };
 /** What the steps of the first window write themselves, and what xcodebuild keeps in a local package's folder. */
 const WRITTEN_BY_STEPS = ['One/Later.swift'];
+/** Beside the Swift extension, the in-memory mode's one write in the folder: the entry that keeps that extension off the local package. */
+const EXCLUDE = 'swift.excludePathsFromActivation';
+const SETTINGS_FILE = '.vscode/settings.json';
+const EXCLUSION_ENTRY = `**/${'VSXcodeCheckPackage'}/**`;
+/** The workspace settings as they are now, or undefined where there is no file. */
+const workspaceSettings = (setup) => { try { return JSON.parse(fs.readFileSync(path.join(setup.workspace, SETTINGS_FILE), 'utf8')); } catch { return undefined; } };
+/** Whether the workspace settings hold the entry for the local package and nothing else. */
+const holdsEntryAlone = (setup) => {
+    const settings = workspaceSettings(setup);
+    return settings !== undefined && Object.keys(settings).length === 1 && JSON.stringify(settings[EXCLUDE]) === JSON.stringify({ [EXCLUSION_ENTRY]: true });
+};
 const XCODES_OWN = ['VSXcodeCheckPackage/.swiftpm/'];
 const OUTSIDE_FILE = 'struct OutsideTheWorkspace {\n    let value = 1\n}\n';
 const { writeXcrunShim, shimEnvironment, setShimLookup } = require('../lib/xcrun-shim.js');
@@ -848,6 +858,9 @@ async function checkInMemory(setup) {
             { do: 'open', file: USES },
             { do: 'hover', name: 'added', file: USES, find: 'addedLater()', offset: 2, atLeast: 1, timeoutMs: 90000 },
             { do: 'diagnostics', name: 'addedClean', file: USES, lines: [], timeoutMs: 60000 },
+            // Xcode can deliver the second target's module before its build ends, so the hover can come first (measured
+            // 0.7 s before the end line): until that build has ended.
+            { do: 'waitForLog', name: 'addedBuilt', pattern: `${ENDED}: exit 0`, above: { name: 'beforeAdded', key: 'built' }, timeoutMs: 120000 },
             { do: 'logCount', name: 'afterAdded', patterns: { built: `${ENDED}: exit 0` } },
             { do: 'files', name: 'files' },
             { do: 'loaded', name: 'loaded', modules: IN_MEMORY_MODULES },
@@ -984,12 +997,17 @@ async function checkInMemory(setup) {
     const builtBefore = (result('beforeAdded').counts || {}).built;
     const builtAfter = (result('afterAdded').counts || {}).built;
     report(result('added').count >= 1 && /addedLater/.test(result('added').text || '') && builtAfter > builtBefore && (result('build').tasks || []).length === 1,
-        'a function added to the second target resolves in the importing file once a build of the editor\'s has ended, with no build of the user\'s',
+        'a function added to the second target resolves in the importing file through a build of the editor\'s, which ends with exit 0, with no build of the user\'s',
         `${builtAfter - builtBefore} background build(s) ended with exit 0; hover: ${(result('added').text || '').slice(0, 60)}`);
     report(result('addedClean').matched === true, 'and the importing file is clean', messages('addedClean'));
 
     const files = result('files').files || [];
-    report(files.length > 0 && written(files).length === 0, 'the workspace folder gets no Package.swift, .build or settings file', written(files).join(', '));
+    const others = written(files).filter((file) => file !== SETTINGS_FILE);
+    report(files.length > 0 && others.length === 0 && holdsEntryAlone(setup),
+        `the workspace folder gets no Package.swift and no .build, and its settings file holds the entry that keeps the Swift extension off the local package (${EXCLUSION_ENTRY}) and nothing else`,
+        `${others.join(', ')}; ${JSON.stringify(workspaceSettings(setup))}`);
+    report(/\[swift-extension\] the language support started: the Swift extension is kept off the workspace's packages, added \*\*\/VSXcodeCheckPackage\/\*\*/.test(log),
+        "VSXcode's log says it wrote the entry once its client ran");
     const packageHovers = hoversThrough(trace, GREETER);
     report(result('packageHover').count >= 1 && packageHovers.some((text) => /enum PackageWords/.test(text)),
         "a file of the local package gets hover on a type from the package's other file, answered by VSXcode's own server",
@@ -1061,90 +1079,95 @@ async function checkInMemory(setup) {
     const packageHoversAgain = hoversThrough(reopened.trace, GREETER);
     report(reopened.result('packageHover').count >= 1 && packageHoversAgain.some((text) => /enum PackageWords/.test(text)),
         "and so does a file of the local package", `${reopened.result('packageHover').count} result(s) in the window; VSXcode's: ${(packageHoversAgain[0] || 'none').replace(/\s+/g, ' ').slice(0, 60)}`);
-    report((reopened.result('files').files || []).every((file) => !GENERATED.some((name) => file === name || file.startsWith(`${name}/`))),
-        'still nothing generated in the workspace folder');
+    report((reopened.result('files').files || []).every((file) => file === SETTINGS_FILE || !GENERATED.some((name) => file === name || file.startsWith(`${name}/`))) && holdsEntryAlone(setup),
+        'still nothing generated in the workspace folder, and the settings file holds that entry alone');
     await reportClosed(servedProcess(reopened.log), foldersBefore);
     removeSwiftExtensionBuild(setup, reopened);
 
-    // ── Beside the Swift extension: once it takes the local package its own server answers too, and VSXcode offers to turn it off ──
-    foldersBefore = buildServerFolders();
-    const beside = await openWindow(setup, "the Swift extension's server starts beside VSXcode's", {
-        steps: [
-            { do: 'swiftFolders', name: 'atStart' },
-            { do: 'hover', name: 'served', file: USES, find: 'UsesKit', offset: 2, atLeast: 1, timeoutMs: 120000 },
-            // Long enough for a second server to answer, were one running.
-            { do: 'wait', ms: 4000 },
-            { do: 'hover', name: 'before', file: USES, find: 'UsesKit', offset: 2 },
-            { do: 'open', file: GREETER },
-            { do: 'hover', name: 'doubled', file: USES, find: 'UsesKit', offset: 2, atLeast: 2, timeoutMs: 30000 },
-            // The folder event that follows the one the notice answers; a listener that waited for the notice's
-            // answer would hold it back until the button is pressed, so the step would run into its limit.
-            { do: 'swiftFolders', name: 'taken', awaitEvent: { operation: 'focus', folder: PACKAGE_FOLDER }, timeoutMs: 10000 },
-            { do: 'acceptNotice', name: 'pressed' },
-            { do: 'waitForFile', name: 'settings', file: '.vscode/settings.json', timeoutMs: 15000 },
-            { do: 'hover', name: 'after', file: USES, find: 'UsesKit', offset: 2, exactly: 1, timeoutMs: 20000 },
-            { do: 'wait', ms: 1000 }
-        ]
-    });
-    const heldAtStart = beside.result('atStart').held;
-    report(Array.isArray(heldAtStart) && heldAtStart.length === 0 && beside.result('before').count === 1,
-        "the window opens with no folder held by the Swift extension, and a project file's own symbol has one hover result",
-        `${JSON.stringify(heldAtStart)}; ${beside.result('before').count} result(s)`);
-    const folderEvents = beside.result('taken').events || [];
-    const taken = folderEvents.find((event) => event.operation === 'add' && event.folder === PACKAGE_FOLDER);
-    const focused = taken && folderEvents.find((event) => event.operation === 'focus' && event.folder === PACKAGE_FOLDER && event.at >= taken.at);
-    report(taken !== undefined && beside.result('doubled').count === 2,
-        'once a file of the local package is opened the Swift extension takes its folder, and the same symbol has two',
-        `${beside.result('doubled').count} result(s); ${folderEvents.map((event) => event.operation).join(', ') || 'no folder event'}`);
-    report(/\[swift-extension\] the Swift extension holds a folder here and its language server is on/.test(beside.log), 'VSXcode sees it and says so');
-    report(focused !== undefined && focused.at - taken.at <= 3000 && focused.at < (beside.result('pressed').at || 0),
-        "the Swift extension's next folder event is not held up by the notice, which is still open",
-        focused ? `${focused.at - taken.at} ms after it took the folder, ${seconds((beside.result('pressed').at || 0) - focused.at)} before the notice was answered` : 'no focus event for the folder');
-    let besideSettings;
-    try { besideSettings = JSON.parse(fs.readFileSync(path.join(setup.workspace, '.vscode', 'settings.json'), 'utf8')); } catch { /* reported below */ }
-    report(beside.result('settings').found === true && besideSettings !== undefined && besideSettings[SERVER_OFF] === true && Object.keys(besideSettings).length === 1,
-        `the notice's first choice writes ${SERVER_OFF} to the workspace settings and nothing else`, besideSettings ? Object.keys(besideSettings).join(', ') : 'no settings file');
-    report(new RegExp(`\\[swift-extension\\] wrote ${SERVER_OFF.replace(/\./g, '\\.')} to the workspace settings`).test(beside.log), "VSXcode's log says so");
-    report(beside.result('after').count === 1, 'and the symbol has one hover result again', `${beside.result('after').count} result(s)`);
-    await reportClosed(servedProcess(beside.log), foldersBefore);
-    // The scenarios after find the folder as before: the entry goes (VSXcode's own mark of it stays in the profile,
-    // for the package-mode scenario that follows, which puts the entry back itself), and so does what the Swift
-    // extension built.
-    fs.rmSync(path.join(setup.workspace, '.vscode'), { recursive: true, force: true });
-    removeSwiftExtensionBuild(setup, beside);
+    // ── Beside the Swift extension: VSXcode's entry keeps it off the local package, so one server answers ──
+    // Twice, with that extension's subfolder search off (its default) and on, set in the profile as its user would:
+    // with the search on it takes every nested package as the window opens, unless excluded.
+    const SEARCH = 'swift.searchSubfoldersForPackages';
+    const profileSettings = path.join(setup.userData, 'User', 'settings.json');
+    const profileAsLaunched = fs.readFileSync(profileSettings, 'utf8');
+    for (const search of [false, true]) {
+        const label = `its subfolder search ${search ? 'on' : 'off'}`;
+        fs.writeFileSync(profileSettings, JSON.stringify({ ...JSON.parse(profileAsLaunched), [SEARCH]: search }, null, 2));
+        foldersBefore = buildServerFolders();
+        const beside = await openWindow(setup, `beside the Swift extension, which VSXcode keeps off the local package (${label})`, {
+            steps: [
+                { do: 'hover', name: 'served', file: USES, find: 'UsesKit', offset: 2, atLeast: 1, timeoutMs: 120000 },
+                { do: 'waitForFile', name: 'settings', file: SETTINGS_FILE, timeoutMs: 15000 },
+                { do: 'swiftFolders', name: 'atStart' },
+                { do: 'open', file: GREETER },
+                // Long enough for the Swift extension to take the package and a second server to answer, were either to happen.
+                { do: 'wait', ms: 6000 },
+                { do: 'swiftFolders', name: 'after' },
+                { do: 'hover', name: 'project', file: USES, find: 'UsesKit', offset: 2 },
+                { do: 'hover', name: 'package', file: GREETER, find: 'PackageWords', offset: 2, atLeast: 1, timeoutMs: 60000 },
+                { do: 'languageServers', name: 'servers' }
+            ]
+        });
+        report(Array.isArray(beside.result('atStart').held) && beside.result('atStart').held.length === 0 && beside.result('served').count === 1,
+            `${label}: the window opens with no folder held by the Swift extension, and a project file's own symbol has one hover result`,
+            `${JSON.stringify(beside.result('atStart').held)}; ${beside.result('served').count} result(s)`);
+        // Written in the first window, the entry is there from this window's start, so no write is logged here.
+        report(beside.result('settings').found === true && holdsEntryAlone(setup) && !/could not keep the Swift extension off|could not write/.test(beside.log),
+            `${label}: the workspace settings hold ${EXCLUSION_ENTRY} for the local package and nothing else, with no failed write`, JSON.stringify(workspaceSettings(setup)));
+        const besideEvents = beside.result('after').events || [];
+        report(Array.isArray(beside.result('after').held) && beside.result('after').held.length === 0 && besideEvents.length === 0
+            && beside.result('project').count === 1 && beside.result('package').count === 1 && (beside.result('servers').servers || []).length === 1,
+            `${label}: a file of the local package opened, the Swift extension takes no folder and fires no folder event, one language server runs, and both files have one hover result`,
+            `${JSON.stringify(beside.result('after').held)}; ${besideEvents.map((event) => `${event.operation} ${event.folder}`).join(', ') || 'no folder event'}; ${beside.result('project').count} and ${beside.result('package').count} result(s); ${(beside.result('servers').servers || []).length} server(s)`);
+        report(!/Swift extension's language server is running|Turn Its Server Off/.test(beside.log), `${label}: and no notice is shown`);
+        await reportClosed(servedProcess(beside.log), foldersBefore);
+        removeSwiftExtensionBuild(setup, beside);
+    }
+    fs.writeFileSync(profileSettings, profileAsLaunched);
 
-    // ── Package mode with the Swift extension, after VSXcode turned its server off in in-memory mode ──
+    // ── Package mode with the entry an in-memory window wrote: it goes, after the destination's arguments ──
     // The folder as an existing workspace has it, an outdated manifest of VSXcode's, by which the window is in package
-    // mode; and the entry as the notice's choice left it. What says that VSXcode wrote it is in the profile since the
-    // scenario before this one.
-    for (const name of GENERATED) { fs.rmSync(path.join(setup.workspace, name), { recursive: true, force: true }); }
+    // mode, and the entry the in-memory windows left in the settings; what says that VSXcode wrote it is in the profile.
+    for (const name of GENERATED.filter((name) => name !== '.vscode')) { fs.rmSync(path.join(setup.workspace, name), { recursive: true, force: true }); }
     fs.writeFileSync(path.join(setup.workspace, 'Package.swift'), OUTDATED_MANIFEST);
-    fs.mkdirSync(path.join(setup.workspace, '.vscode'), { recursive: true });
-    fs.writeFileSync(path.join(setup.workspace, '.vscode', 'settings.json'), JSON.stringify({ [SERVER_OFF]: true }, null, 4));
-    const serverBack = await openWindow(setup, "package mode after the Swift extension's server was turned off", {
+    const entryLeft = holdsEntryAlone(setup);
+    const serverBack = await openWindow(setup, "package mode after the in-memory windows kept the Swift extension off the local package", {
         steps: [
             { do: 'process', name: 'process' },
-            { do: 'waitForLog', name: 'removed', pattern: `removed ${SERVER_OFF.replace(/\./g, '\\.')}, which VSXcode wrote here`, timeoutMs: 120000 },
-            { do: 'languageServers', name: 'servers', atLeast: 1, timeoutMs: 30000 },
+            { do: 'waitForLog', name: 'removed', pattern: 'package mode: removed the excludePathsFromActivation entries VSXcode wrote', timeoutMs: 120000 },
+            // The arguments changed, so the Swift extension's server is restarted after the removal: until the one that
+            // runs carries them, by which time the settings have reached the extension host.
+            { do: 'waitForLog', name: 'restart', pattern: 'destination arguments changed; restarting the language server', timeoutMs: 30000 },
+            { do: 'languageServers', name: 'servers', atLeast: 1, withWorkspaceArguments: true, timeoutMs: 60000 },
+            { do: 'wait', ms: 2000 },
+            { do: 'open', file: GREETER },
+            { do: 'hover', name: 'package', file: GREETER, find: 'PackageWords', offset: 2, atLeast: 1, timeoutMs: 180000 },
+            { do: 'swiftFolders', name: 'held' },
             { do: 'wait', ms: 2000 }
         ]
     });
-    report(serverBack.result('process').swiftExtension === true && PACKAGE_BY_MANIFEST.test(serverBack.log), "the window has the Swift extension and is in package mode by VSXcode's manifest");
-    report(serverBack.result('removed').found === true && !/destination arguments changed; restarting the language server|restart failed/.test(serverBack.log),
-        'VSXcode removes the entry it wrote, and restarts nothing in that window');
+    report(serverBack.result('process').swiftExtension === true && PACKAGE_BY_MANIFEST.test(serverBack.log) && entryLeft,
+        "the window has the Swift extension, is in package mode by VSXcode's manifest, and the settings held the entry when it opened");
     let backSettings = {};
     try { backSettings = JSON.parse(fs.readFileSync(path.join(setup.workspace, '.vscode', 'settings.json'), 'utf8')); } catch { /* reported below */ }
-    report(!(SERVER_OFF in backSettings), 'the workspace settings no longer hold it', Object.keys(backSettings).join(', ') || 'no settings');
+    report(serverBack.result('removed').found === true && !(EXCLUDE in backSettings) && !/restart failed|could not write/.test(serverBack.log),
+        'VSXcode removes the entry it wrote, with no failed write or restart', Object.keys(backSettings).join(', ') || 'no settings');
     // The destination is the simulator activation picked, so VSXcode's block is there; with none of its own the check holds too.
     const block = Array.isArray(backSettings['swift.buildArguments']) ? backSettings['swift.buildArguments'] : [];
     const servers = serverBack.result('servers').servers || [];
     report(servers.length >= 1 && servers.every((given) => (block.length > 0 ? given.includes(block.join(' ')) : !given.includes('-Xswiftc'))),
-        "and the Swift extension's server runs with the workspace's swift.buildArguments as they are now",
+        "the Swift extension's server runs with the workspace's swift.buildArguments as they are now",
         `${servers.length} server(s); ${block.length} argument(s) in the settings; the first got ${(servers[0] || '').split(' ').length} word(s)`);
+    report(serverBack.result('package').count >= 1, "and the local package's file has a hover result from it, which the entry would have taken away (measured)",
+        `${serverBack.result('package').count} result(s); folders held: ${JSON.stringify(serverBack.result('held').held)}; restart logged: ${serverBack.result('restart').found}; `
+        + (serverBack.log.match(/\[(sourcekit-lsp|swift-extension)\][^\n]*/g) || []).join(' | ').slice(0, 400));
+    // Opening the package's file makes the Swift extension take its folder, with an index build in its `.build`, which
+    // the in-memory windows after this one must not find there.
+    removeSwiftExtensionBuild(setup, serverBack);
 
     // ── Generate Package.swift in an in-memory window: the way into package mode ──
-    // After the scenario above: with the Swift extension there the command's settings pass also clears what says that
-    // VSXcode turned that extension's server off, which that scenario needs. The folder holds nothing generated.
+    // On a folder with nothing generated in it: the window starts in in-memory mode, writes its entry beside the Swift
+    // extension, and the command, which ends the mode, takes the entry out again.
     for (const name of GENERATED) { fs.rmSync(path.join(setup.workspace, name), { recursive: true, force: true }); }
     foldersBefore = buildServerFolders();
     const generating = await openWindow(setup, 'Generate Package.swift in an in-memory window', {

@@ -39,11 +39,11 @@
  * local package is named by its folder whatever path its reference spells, and a product no listed folder offers is
  * left out: `swift package describe` must accept what package mode generates for each.
  *
- * Package mode also undoes what the in-memory mode may have written for it: where workspace state says VSXcode turned
- * the Swift extension's language server off (`swift.sourcekit-lsp.disable` in the workspace settings) and the entry
- * is still on, the pass writes the destination's arguments, then removes the entry, and restarts nothing; an entry
- * VSXcode did not write is left alone; a mark whose entry is gone or changed is only cleared; a removal VS Code
- * refuses keeps the mark.
+ * Package mode also undoes what the in-memory mode wrote: the entries with which VSXcode kept the Swift extension off
+ * the workspace's packages (`swift.excludePathsFromActivation`, remembered in workspace state) go after the
+ * destination's arguments, and the restart follows the arguments alone; an entry VSXcode did not write is left; one
+ * the user changed is theirs and is forgotten; a removal VS Code refuses keeps the memory; over a Package.swift of the
+ * user's own, where no settings pass runs, the entries go at activation.
  *
  * A stored simulator that the selected Xcode no longer lists as available (an Xcode upgrade takes old systems'
  * simulators along) is replaced when the workspace opens, in both modes: by one of the same name, else an iPhone;
@@ -76,8 +76,12 @@ const NOT_AGAIN = "Don't Show Again";
 const swiftNotices = (result) => of(result, 'info').filter((event) => event.message.includes('Swift extension'));
 const swiftSettings = (result) => of(result, 'setting').map((event) => event.key).filter((key) => key.startsWith('swift.'));
 /** The Swift extension's switch for its language server, and the workspace state that says VSXcode wrote it (in in-memory mode). */
-const SERVER_OFF = 'swift.sourcekit-lsp.disable';
-const TURNED_OFF_KEY = 'swiftExtensionServerTurnedOff';
+const EXCLUDE = 'swift.excludePathsFromActivation';
+const EXCLUSIONS_KEY = 'swiftExtensionExclusions';
+/** VSXcode's log line once it has written the entries that keep the Swift extension off the workspace's packages. */
+const KEPT_OFF = "the Swift extension is kept off the workspace's packages";
+/** A package's manifest, for a package folder inside the workspace. */
+const KIT_MANIFEST = '// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(name: "Kit")\n';
 /** What the stand-in for the client library was told (starting, started, start failed, stop), as the harness records it. */
 const language = (result, what) => of(result, 'language').filter((event) => event.what === what);
 /** VSXcode's warning about its own language support, and its two buttons. */
@@ -85,7 +89,6 @@ const warnings = (result) => of(result, 'notice').filter((event) => event.messag
 const TRY_AGAIN = 'Try Again';
 const GENERATE = 'Generate Package.swift';
 /** The notice beside the Swift extension, once that extension holds a folder. */
-const ANSWERS_TWICE = "Swift extension's language server is running";
 /** A manifest VSXcode generated some time ago: its marker line is what makes a workspace an existing one. */
 const OUTDATED_MANIFEST = '// swift-tools-version: 5.9\n// The swift-tools-version declares the minimum version of Swift required to build this package.\n'
     + '// Managed by VSXcode — changes will be overwritten\n\nimport PackageDescription\n\nlet package = Package(name: "SyncApp")\n';
@@ -777,9 +780,9 @@ const SCENARIOS = [
         }
     },
     {
-        name: "package mode after VSXcode turned the Swift extension's server off: the entry goes, after the arguments and with no restart",
+        name: "package mode after an in-memory window kept the Swift extension off the packages: VSXcode's entries go, after the arguments, and the restart follows the arguments",
         run() {
-            const expect = expectations('server back');
+            const expect = expectations('entries back');
             const made = [];
             const prepared = (settings, state) => {
                 const workspace = makeWorkspace('ordinary-fresh');
@@ -789,58 +792,55 @@ const SCENARIOS = [
                 return workspace;
             };
             const stored = (workspace) => { try { return JSON.parse(fs.readFileSync(workspace.statePath, 'utf8')); } catch { return {}; } };
-            const serverWrites = (result) => of(result, 'setting').filter((event) => event.key === SERVER_OFF);
+            const entryWrites = (result) => of(result, 'setting').filter((event) => event.key === EXCLUDE);
             const restarts = (result) => of(result, 'command').filter((event) => event.id === 'swift.restartLSPServer');
+            const MINE = '**/Packages/Kit/**';
 
-            // The entry and the mark, as the choice in in-memory mode left them.
-            const marked = prepared({ [SERVER_OFF]: true }, { [TURNED_OFF_KEY]: true });
+            // The entry and the memory of it, as an in-memory window left them; the arguments change in this pass.
+            const marked = prepared({ [EXCLUDE]: { [MINE]: true, '**/Vendor/**': true } }, { [EXCLUSIONS_KEY]: [MINE] });
             const [back] = runPackage(marked, [{ kind: 'activate' }]);
             checkNoCrash(back, expect);
             const keys = swiftSettings(back);
-            expect.that(serverWrites(back).length === 1 && serverWrites(back)[0].removed === true,
-                `the entry was updated ${serverWrites(back).length} time(s): ${JSON.stringify(serverWrites(back))}`);
-            expect.that(keys.includes('swift.buildArguments') && keys.indexOf('swift.buildArguments') < keys.indexOf(SERVER_OFF), `the settings were written in the order ${keys}`);
-            expect.that(restarts(back).length === 0, `the language server was restarted ${restarts(back).length} time(s) by the pass that turned it back on`);
-            expect.that(!(TURNED_OFF_KEY in stored(marked)), 'the mark was not cleared');
-            expect.that(logLines(back, `removed ${SERVER_OFF}, which VSXcode wrote here`).length === 1, 'the log does not say once that the entry was removed');
+            expect.that(entryWrites(back).length === 1 && JSON.stringify(entryWrites(back)[0].value) === JSON.stringify({ '**/Vendor/**': true }),
+                `the entries were updated ${entryWrites(back).length} time(s): ${JSON.stringify(entryWrites(back))}`);
+            expect.that(keys.includes('swift.buildArguments') && keys.indexOf('swift.buildArguments') < keys.indexOf(EXCLUDE), `the settings were written in the order ${keys}`);
+            expect.that(restarts(back).length === 1, `the language server was restarted ${restarts(back).length} time(s), where the arguments changed`);
+            expect.that(!(EXCLUSIONS_KEY in stored(marked)), 'the memory of the entries was not cleared');
+            expect.that(logLines(back, 'package mode: removed the excludePathsFromActivation entries VSXcode wrote').length === 1, 'the log does not say once that the entries were removed');
 
-            // The control: with neither, the pass writes the arguments and restarts, so a restart is something the check sees.
-            const plain = prepared(undefined, undefined);
-            const [usual] = runPackage(plain, [{ kind: 'activate' }]);
-            checkNoCrash(usual, expect);
-            expect.that(swiftSettings(usual).includes('swift.buildArguments') && serverWrites(usual).length === 0 && restarts(usual).length >= 1,
-                `without the entry the pass wrote ${swiftSettings(usual)} and restarted ${restarts(usual).length} time(s)`);
-
-            // The entry without the mark: the user's own, or one that came with the checkout.
-            const theirs = prepared({ [SERVER_OFF]: true }, undefined);
+            // Nothing remembered: the user's own entries are left, and the pass is as before.
+            const theirs = prepared({ [EXCLUDE]: { [MINE]: true } }, undefined);
             const [left] = runPackage(theirs, [{ kind: 'activate' }]);
             checkNoCrash(left, expect);
-            expect.that(serverWrites(left).length === 0, 'an entry VSXcode did not write was updated');
-            expect.that(logLines(left, `${SERVER_OFF} is on and VSXcode did not write it`).length === 1, 'the log does not say once that the language server stays off');
+            expect.that(entryWrites(left).length === 0 && restarts(left).length >= 1, `entries VSXcode did not write were updated, or the pass did not restart: ${JSON.stringify(entryWrites(left))}`);
 
-            // The mark without the entry, and with an entry the user changed: theirs now.
-            const stale = [];
-            for (const settings of [undefined, { [SERVER_OFF]: false }]) {
-                const workspace = prepared(settings, { [TURNED_OFF_KEY]: true });
-                const [forgot] = runPackage(workspace, [{ kind: 'activate' }]);
-                checkNoCrash(forgot, expect);
-                expect.that(serverWrites(forgot).length === 0, `with ${JSON.stringify(settings)} in the settings the entry was updated`);
-                expect.that(!(TURNED_OFF_KEY in stored(workspace)), `with ${JSON.stringify(settings)} in the settings the mark was kept`);
-                stale.push(forgot);
-            }
+            // An entry the user changed is theirs now: left, and no longer remembered.
+            const changed = prepared({ [EXCLUDE]: { [MINE]: false } }, { [EXCLUSIONS_KEY]: [MINE] });
+            const [forgot] = runPackage(changed, [{ kind: 'activate' }]);
+            checkNoCrash(forgot, expect);
+            expect.that(entryWrites(forgot).length === 0 && !(EXCLUSIONS_KEY in stored(changed)), `an entry the user set to false was updated, or still remembered`);
 
-            // A removal VS Code refuses: the mark stays, for the next pass.
-            const refused = prepared({ [SERVER_OFF]: true }, { [TURNED_OFF_KEY]: true });
-            const [kept] = runPackage(refused, [{ kind: 'activate' }], { failingSettings: [SERVER_OFF] });
+            // A removal VS Code refuses: the memory stays, for the next pass.
+            const refused = prepared({ [EXCLUDE]: { [MINE]: true } }, { [EXCLUSIONS_KEY]: [MINE] });
+            const [kept] = runPackage(refused, [{ kind: 'activate' }], { failingSettings: [EXCLUDE] });
             checkNoCrash(kept, expect);
-            expect.that(serverWrites(kept).length === 0 && stored(refused)[TURNED_OFF_KEY] === true, 'a removal that was refused cleared the mark');
-            expect.that(logLines(kept, `could not remove ${SERVER_OFF}`).length >= 1, 'the log does not say that the removal was refused');
+            expect.that(JSON.stringify(stored(refused)[EXCLUSIONS_KEY]) === JSON.stringify([MINE]), 'a removal that was refused cleared the memory of the entries');
+            expect.that(logLines(kept, `could not write ${EXCLUDE}`).length >= 1, 'the log does not say that the removal was refused');
+
+            // Over a Package.swift of the user's own no settings pass runs: the entries go at activation.
+            const own = prepared({ [EXCLUDE]: { [MINE]: true } }, { [EXCLUSIONS_KEY]: [MINE] });
+            fs.writeFileSync(path.join(own.root, 'Package.swift'), '// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(name: "Theirs")\n');
+            const [ownResult] = runPackage(own, [{ kind: 'activate' }]);
+            checkNoCrash(ownResult, expect);
+            expect.that(entryWrites(ownResult).length === 1 && entryWrites(ownResult)[0].removed === true && !(EXCLUSIONS_KEY in stored(own))
+                && !swiftSettings(ownResult).includes('swift.buildArguments'),
+                `over a kept manifest the entries were not removed at activation, or the arguments were written: ${swiftSettings(ownResult)}`);
 
             for (const workspace of made.slice(1)) {
                 fs.rmSync(workspace.root, { recursive: true, force: true });
                 fs.rmSync(workspace.statePath, { force: true });
             }
-            return { workspace: made[0], problems: expect.problems, logs: [back, usual, left, ...stale, kept] };
+            return { workspace: made[0], problems: expect.problems, logs: [back, left, forgot, kept, ownResult] };
         }
     },
     {
@@ -1369,14 +1369,16 @@ const SCENARIOS = [
             const expect = expectations('nothing selected');
             const simulator = availableSimulatorName();
             const workspace = makeWorkspace('unselectable');
-            const [open, changed, restart, configured, taken] = runSteps(workspace, [
+            // A package folder, for which VSXcode keeps the Swift extension off once its own client runs, and not before.
+            fs.mkdirSync(path.join(workspace.root, 'Packages', 'Kit'), { recursive: true });
+            fs.writeFileSync(path.join(workspace.root, 'Packages', 'Kit', 'Package.swift'), KIT_MANIFEST);
+            const [open, changed, restart, configured] = runSteps(workspace, [
                 { kind: 'activate' },
                 { kind: 'fire', glob: '**/*.xcproj', event: 'change', relative: PROJECT_JSON },
                 { kind: 'command', id: 'vsxcode.restartLanguageServer' },
-                { kind: 'command', id: 'vsxcode.generateBuildTasks', inputs: simulator ? [simulator] : [] },
-                { kind: 'swiftFolder', add: 'Packages/Kit' }
-            ], { swiftExtension: { folders: [] } });
-            for (const result of [open, changed, restart, configured, taken]) { checkNoCrash(result, expect); }
+                { kind: 'command', id: 'vsxcode.generateBuildTasks', inputs: simulator ? [simulator] : [], untilLog: KEPT_OFF, timeoutMs: 120000 }
+            ]);
+            for (const result of [open, changed, restart, configured]) { checkNoCrash(result, expect); }
             expect.that(simulator !== undefined, 'no available iOS simulator: the wizard was not run');
             expect.that(!of(open, 'state').some((event) => event.key === 'buildTaskConfig'), 'a selection was stored for a target that builds for no listed destination');
             expect.that(logLines(open, '[language] nothing is selected yet').length === 1, 'the log does not say once that nothing is selected');
@@ -1389,9 +1391,12 @@ const SCENARIOS = [
                 'the restart command did not say that there is nothing to restart');
             expect.that(of(configured, 'state').some((event) => event.key === 'buildTaskConfig') && language(configured, 'started').length === 1,
                 `the wizard's selection brought ${language(configured, 'started').length} start(s)`);
-            // The watch on the Swift extension begins with that start: a folder it takes brings the notice.
-            expect.that(of(taken, 'info').filter((event) => event.message.includes(ANSWERS_TWICE)).length === 1, 'a folder the Swift extension took after the later start brought no notice');
-            return { workspace, problems: expect.problems, logs: [open, changed, restart, configured, taken] };
+            // The entries that keep the Swift extension off the workspace's packages come with that start, and none before it.
+            const entryWrites = (result) => of(result, 'setting').filter((event) => event.key === EXCLUDE);
+            expect.that([open, changed, restart].every((result) => entryWrites(result).length === 0) && entryWrites(configured).length === 1
+                && JSON.stringify(entryWrites(configured)[0].value) === JSON.stringify({ '**/Packages/Kit/**': true }),
+                `the entries were written ${[open, changed, restart, configured].map((result) => entryWrites(result).length).join(', ')} time(s) in the four steps: ${JSON.stringify(entryWrites(configured))}`);
+            return { workspace, problems: expect.problems, logs: [open, changed, restart, configured] };
         }
     },
     {
@@ -1488,7 +1493,7 @@ const SCENARIOS = [
         }
     },
     {
-        name: 'in-memory mode, SwiftPM project used fully: two files listed and backed up, Package.swift and the settings left, the choice kept for that mode',
+        name: 'in-memory mode, SwiftPM project used fully: three files listed and backed up (the settings file too, the Swift extension being there), Package.swift and the settings left, the choice kept for that mode',
         run() {
             const expect = expectations('fully from memory');
             const workspace = makeWorkspace('swiftpm');
@@ -1499,19 +1504,18 @@ const SCENARIOS = [
             const [dialog] = of(open, 'dialog');
             expect.that(of(open, 'dialog').length === 1, `expected one dialog, saw ${of(open, 'dialog').length}`);
             if (dialog) {
-                for (const [relative, backup] of [['.vscode/.swift-format', '.swift-format_backup'], ['SampleKit.xcodeproj/project.pbxproj', 'project.pbxproj_backup']]) {
+                // The settings file: beside the Swift extension the in-memory mode writes its entries there.
+                for (const [relative, backup] of [['.vscode/settings.json', 'settings.json_backup'], ['.vscode/.swift-format', '.swift-format_backup'], ['SampleKit.xcodeproj/project.pbxproj', 'project.pbxproj_backup']]) {
                     expect.that(dialog.detail.includes(path.join(workspace.root, relative)) && dialog.detail.includes(backup), `the dialog doesn't list ${relative} with ${backup}`);
                 }
-                for (const relative of ['Package.swift', '.vscode/settings.json']) {
-                    expect.that(!dialog.detail.includes(path.join(workspace.root, relative)), `the dialog lists ${relative}, which this mode does not write`);
-                }
+                expect.that(!dialog.detail.includes(path.join(workspace.root, 'Package.swift')), 'the dialog lists Package.swift, which this mode does not write');
                 expect.that(dialog.detail.includes("VSXcode's own language support") && dialog.detail.includes('generates no Package.swift'), 'the dialog does not say what the mode turns on and leaves');
                 expect.that(dialog.changedBeforeAnswer.length === 0 && dialog.effectsBeforeAnswer === 0, 'something changed before the answer');
             }
             const after = hashFiles(workspace.root);
-            expect.that(after['.vscode/.swift-format_backup'] === initial['.vscode/.swift-format'] && after['SampleKit.xcodeproj/project.pbxproj_backup'] === initial['SampleKit.xcodeproj/project.pbxproj'],
-                "the two backups don't hold the originals");
-            expect.that(after['Package.swift_backup'] === undefined && after['.vscode/settings.json_backup'] === undefined, 'Package.swift or the settings file was backed up');
+            expect.that(after['.vscode/.swift-format_backup'] === initial['.vscode/.swift-format'] && after['SampleKit.xcodeproj/project.pbxproj_backup'] === initial['SampleKit.xcodeproj/project.pbxproj']
+                && after['.vscode/settings.json_backup'] === initial['.vscode/settings.json'], "the three backups don't hold the originals");
+            expect.that(after['Package.swift_backup'] === undefined, 'Package.swift was backed up');
             expect.that(after['Package.swift'] === initial['Package.swift'] && after['.vscode/settings.json'] === initial['.vscode/settings.json'] && swiftSettings(open).length === 0,
                 'Package.swift or the settings were changed');
             expect.that(language(open, 'started').length === 1 && SYNC_WATCHERS.every((glob) => syncWatchers(open).includes(glob)), 'the language support or file sync did not start');
@@ -1546,13 +1550,22 @@ const SCENARIOS = [
             const made = [];
             for (const choice of [FULLY, KEEP]) {
                 const workspace = makeWorkspace('swiftpm');
+                // A package folder, for which the in-memory window keeps the Swift extension off; the end of the mode takes the entry out.
+                fs.mkdirSync(path.join(workspace.root, 'Packages', 'Kit'), { recursive: true });
+                fs.writeFileSync(path.join(workspace.root, 'Packages', 'Kit', 'Package.swift'), KIT_MANIFEST);
                 const initial = hashFiles(workspace.root);
                 const [open, generated, changed] = runSteps(workspace, [
-                    { kind: 'activate', answers: [FULLY] },
-                    { kind: 'command', id: 'vsxcode.createFromXcodeproj', answers: [choice] },
+                    { kind: 'activate', answers: [FULLY], untilLog: KEPT_OFF, timeoutMs: 120000 },
+                    { kind: 'command', id: 'vsxcode.createFromXcodeproj', answers: [choice], untilLog: 'removed the excludePathsFromActivation entries VSXcode wrote', timeoutMs: 30000 },
                     { kind: 'fire', glob: '**/*.pbxproj', event: 'change', relative: 'SampleKit.xcodeproj/project.pbxproj' }
-                ]);
+                ], { persistSettings: true });
                 for (const result of [open, generated, changed]) { checkNoCrash(result, expect); }
+                const entryWrites = (result) => of(result, 'setting').filter((event) => event.key === EXCLUDE);
+                let settingsNow = {};
+                try { settingsNow = JSON.parse(fs.readFileSync(path.join(workspace.root, '.vscode', 'settings.json'), 'utf8')); } catch { /* reported below */ }
+                expect.that(entryWrites(open).length === 1 && entryWrites(generated).length === 1 && entryWrites(generated)[0].removed === true && !(EXCLUDE in settingsNow)
+                    && !(EXCLUSIONS_KEY in JSON.parse(fs.readFileSync(workspace.statePath, 'utf8'))),
+                    `${choice}: the entry written beside the Swift extension was not taken out when the mode ended (${entryWrites(open).length} write(s), then ${JSON.stringify(entryWrites(generated))})`);
                 const [dialog] = of(generated, 'dialog');
                 expect.that(dialog !== undefined && ['Package.swift', '.vscode/settings.json', '.vscode/.swift-format', 'SampleKit.xcodeproj/project.pbxproj']
                     .every((relative) => dialog.detail.includes(path.join(workspace.root, relative))) && dialog.detail.includes('a generated Package.swift'),
@@ -1565,7 +1578,8 @@ const SCENARIOS = [
                     expect.that(after['Package.swift_backup'] === initial['Package.swift'] && generated.changed.includes('Package.swift'), 'fully: the manifest was not backed up and replaced');
                     expect.that((state[CHOICES_KEY] || {})['SampleKit.xcodeproj'] === 'full', 'fully: the choice was not stored as the released one');
                 } else {
-                    expect.that(after['Package.swift'] === initial['Package.swift'] && of(generated, 'setting').length === 0 && changed.changed.length === 0, 'keep: something was written');
+                    expect.that(after['Package.swift'] === initial['Package.swift'] && of(generated, 'setting').every((event) => event.key === EXCLUDE && event.removed === true)
+                        && changed.changed.length === 0, 'keep: something was written beside the removal of the entry');
                     const disposed = of(generated, 'watcherDisposed').map((event) => event.glob);
                     expect.that(SYNC_WATCHERS.every((glob) => disposed.includes(glob)), `keep: sync watchers not stopped (${disposed})`);
                     expect.that((state[CHOICES_KEY] || {})['SampleKit.xcodeproj'] === 'keep' && (state[FROM_MEMORY_KEY] || {})['SampleKit.xcodeproj'] === undefined,

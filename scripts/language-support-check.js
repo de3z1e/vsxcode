@@ -331,211 +331,151 @@ function coreData() {
     report(written(all, [PROJECT, MODEL, 'SyncApp/Later.swift']).length === 0, 'and nothing but the project file is written in the workspace', written(all, [PROJECT, MODEL, 'SyncApp/Later.swift']).join(', '));
 }
 
-// ── Beside the Swift extension: its own language server answers too once it holds a folder ──
+// ── Beside the Swift extension: entries in the workspace's settings keep it off the packages ──
 
 const SWIFT_EXTENSION = 'swiftlang.swift-vscode';
-const SERVER_OFF = 'swift.sourcekit-lsp.disable';
-const TURN_OFF = 'Turn Its Server Off Here';
-const SHOW_EXTENSION = 'Show Extension';
-const KEEP_BOTH = 'Keep Both';
-const TURNED_OFF_KEY = 'swiftExtensionServerTurnedOff';
-const KEEP_BOTH_KEY = 'swiftExtensionKeepBoth';
-const ANSWERS_TWICE = "Swift extension's language server is running";
-const ROOT_PACKAGE = 'That extension serves the package at the workspace root';
+const EXCLUDE = 'swift.excludePathsFromActivation';
+const EXCLUSIONS_KEY = 'swiftExtensionExclusions';
+const KEPT_OFF = "the Swift extension is kept off the workspace's packages";
+const SKIP_LIST = 'terminal.integrated.commandsToSkipShell';
 const typed = (result, type) => (result.events || []).filter((event) => event.type === type);
-/** The notices about the second language server. */
-const doubled = (result) => typed(result, 'info').filter((event) => event.message.includes(ANSWERS_TWICE));
-/** How often the Swift extension was activated for its API. */
-const asked = (result) => typed(result, 'swiftExtension').filter((event) => event.what === 'activate').length;
 const storedKeys = (workspace) => { try { return Object.keys(JSON.parse(fs.readFileSync(workspace.statePath, 'utf8'))); } catch { return []; } };
-const swiftWrites = (result) => typed(result, 'setting').filter((event) => event.key.startsWith('swift.'));
+const storedState = (workspace) => { try { return JSON.parse(fs.readFileSync(workspace.statePath, 'utf8')); } catch { return {}; } };
+const exclusionWrites = (results) => results.flatMap((result) => typed(result || {}, 'setting')).filter((event) => event.key === EXCLUDE);
+const userWrites = (results) => results.flatMap((result) => typed(result || {}, 'setting')).filter((event) => event.target === 'user' && event.key !== SKIP_LIST);
+const settingsOf = (workspace) => { try { return JSON.parse(fs.readFileSync(path.join(workspace.root, '.vscode', 'settings.json'), 'utf8')); } catch { return undefined; } };
+const exclusionsIn = (workspace) => (settingsOf(workspace) || {})[EXCLUDE];
+const logLinesOf = (results, text) => results.flatMap((result) => (result.log || []).filter((line) => line.includes(text)));
 
-function besideTheSwiftExtension() {
-    console.log('beside the Swift extension');
-    const PACKAGE = 'Packages/Kit';
-    const HELD = { folders: [PACKAGE] };
-    const answer = (label) => [{ answer: label, when: ANSWERS_TWICE }];
+function swiftExtensionExclusions() {
+    console.log("beside the Swift extension: the entries that keep it off the workspace's packages");
+    const exclusions = require(path.join(OUT, 'utils', 'swiftExtensionExclusions.js'));
+    const KIT = '**/Packages/Kit/**';
+    const OTHER = '**/Packages/Other/**';
+    report(exclusions.entryFor(path.join('Packages', 'Kit')) === KIT, 'an entry names the folder relative to the workspace folder, anchored at whole segments', exclusions.entryFor(path.join('Packages', 'Kit')));
+    report(exclusions.matchesOwnPath('/Users/t/Kit/Proj', 'Kit') && !exclusions.matchesOwnPath('/Users/t/Kitchen/Proj', 'Kit')
+        && exclusions.matchesOwnPath('/a/Packages/Kit/w', path.join('Packages', 'Kit')) && !exclusions.matchesOwnPath('/a/Packages/w', path.join('Packages', 'Kit')),
+        "an entry matches the workspace folder's own path where the folder's segments stand in a row in it, and only then");
+    report(exclusions.hasGlobCharacter('Packages/K[it]') && exclusions.hasGlobCharacter('a*b') && exclusions.hasGlobCharacter('{x}') && !exclusions.hasGlobCharacter('Packages/Kit-2_x.y'),
+        "a folder whose path holds a character the Swift extension's matcher reads as a glob is told apart");
+    const wanted = exclusions.wantedEntries('/w/Proj', [path.join('Packages', 'Zed'), path.join('Packages', 'Kit'), '', 'K[it]', 'Proj']);
+    report(same(wanted.entries, [KIT, '**/Packages/Zed/**']) && same(wanted.leftOut.map((entry) => entry.folder), ['K[it]', 'Proj']),
+        "the entries wanted are sorted; the workspace folder itself, a folder with a glob character and one that would match the workspace folder's path get none",
+        JSON.stringify(wanted));
+    let plan = exclusions.planExclusions({ '**/Vendor/**': true, [KIT]: false, '**/Old/**': true }, ['**/Old/**', KIT], [KIT, '**/Packages/New/**']);
+    report(same(plan.next, { '**/Vendor/**': true, [KIT]: false, '**/Packages/New/**': true }) && same(plan.remembered, ['**/Packages/New/**'])
+        && same(plan.removed, ['**/Old/**']) && same(plan.added, ['**/Packages/New/**']),
+        "an entry of the user's own and one set to false are left and not counted as VSXcode's; one VSXcode wrote that is no longer wanted goes; a new one is added",
+        JSON.stringify(plan));
+    plan = exclusions.planExclusions(['not', 'an', 'object'], [], [KIT]);
+    report(!plan.changed, 'a value that is no object of entries is left alone');
+    plan = exclusions.planRemoval({ [KIT]: true }, [KIT]);
+    report(plan.changed && plan.next === undefined && same(plan.removed, [KIT]), 'taking out the last entry takes out the setting');
+    plan = exclusions.planExclusions({ '**/Vendor/**': true, '**/Packages/Zed/**': true }, ['**/Packages/Zed/**'], ['**/Packages/Zed/**', KIT]);
+    report(same(Object.keys(plan.next || {}), ['**/Vendor/**', KIT, '**/Packages/Zed/**']) && same(plan.added, [KIT]),
+        "VSXcode's entries follow the user's, sorted, also where one is added after the others were written: every clone with the same packages writes the same text",
+        JSON.stringify(plan.next));
 
-    // No folder held when the window opens; the extension takes one, then another.
-    let workspace = makeWorkspace();
-    let results = runBeside(workspace, [
-        { kind: 'activate' },
-        { kind: 'swiftFolder', add: PACKAGE, notices: [{ pending: true, when: ANSWERS_TWICE }] },
-        { kind: 'swiftFolder', add: 'Packages/Other' }
-    ], { folders: [] });
-    noCrash(results, 'beside the Swift extension');
-    const [open, first, second] = results;
-    report(open !== undefined && views(open).length === 1 && asked(open) === 1 && doubled(open).length === 0,
-        'with no folder held, the Swift extension is asked for its folders once and nothing is shown',
-        open ? `${asked(open)} activation(s), ${doubled(open).length} notice(s)` : 'no result');
-    const shown = first ? doubled(first) : [];
-    report(shown.length === 1 && same(shown[0].items, [TURN_OFF, SHOW_EXTENSION, KEEP_BOTH]), 'a folder it takes brings one notice with the three choices',
-        shown.map((event) => event.items.join(' / ')).join(' | ') || 'no notice');
-    const told = first ? typed(first, 'swiftFolder')[0] : undefined;
-    report(told !== undefined && told.listeners === 1 && told.returned === true && told.openNotices === 1,
-        "and VSXcode's listener has returned while that notice is still open", told ? `${told.listeners} listener(s), returned ${told.returned}, ${told.openNotices} notice(s) open` : 'no step');
-    report(second !== undefined && doubled(second).length === 0 && (typed(second, 'swiftFolder')[0] || {}).returned === true, 'a second folder brings no second notice');
-    report(written(results, []).length === 0 && results.flatMap(swiftWrites).length === 0 && !storedKeys(workspace).some((key) => [TURNED_OFF_KEY, KEEP_BOTH_KEY].includes(key)),
-        'and nothing is written or remembered while nobody answers', [...written(results, []), ...results.flatMap(swiftWrites).map((event) => event.key)].join(', '));
+    const packageManifest = '// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(name: "Kit")\n';
+    const withPackages = () => {
+        const workspace = makeWorkspace();
+        for (const folder of ['Packages/Kit', 'Packages/Other', '.build/checkouts/Dependency', 'node_modules/tool']) {
+            workspace.write(`${folder}/Package.swift`, packageManifest);
+        }
+        return workspace;
+    };
+    const STARTED = { kind: 'activate', untilLog: KEPT_OFF, timeoutMs: 120000 };
+    const options = { persistSettings: true, languageClient: {} };
 
-    // The Swift extension's server is off already: nothing answers twice.
-    workspace = makeWorkspace();
-    workspace.write('.vscode/settings.json', JSON.stringify({ [SERVER_OFF]: true }));
-    results = runBeside(workspace, [{ kind: 'activate' }, { kind: 'swiftFolder', add: PACKAGE }], { folders: [] });
-    noCrash(results, 'its server off already');
-    report(results.length === 2 && results.every((result) => doubled(result).length === 0) && (typed(results[1], 'swiftFolder')[0] || {}).listeners === 1,
-        `with ${SERVER_OFF} on, a folder it takes brings no notice`);
+    // Activation with the Swift extension there: written once, relative and sorted, remembered.
+    let workspace = withPackages();
+    let results = runSteps(workspace, [STARTED], options);
+    noCrash(results, 'the entries');
+    let writes = exclusionWrites(results);
+    let value = exclusionsIn(workspace);
+    report(writes.length === 1 && writes[0].target === 'workspace' && same(value, { [KIT]: true, [OTHER]: true }) && same(Object.keys(value || {}), [KIT, OTHER]),
+        "once VSXcode's client runs beside the Swift extension, the entries are written once, in the workspace's settings, relative and sorted, for every package folder the walk finds (none under .build or node_modules)",
+        `${writes.length} write(s): ${JSON.stringify(value)}`);
+    report(same(storedState(workspace)[EXCLUSIONS_KEY], [KIT, OTHER]), 'and remembered as VSXcode\'s in workspace state', JSON.stringify(storedState(workspace)[EXCLUSIONS_KEY]));
+    report(written(results, ['.vscode/settings.json']).length === 0 && userWrites(results).length === 0,
+        `nothing else is written in the workspace, and nothing at user level but ${SKIP_LIST}`, [...written(results, ['.vscode/settings.json']), ...userWrites(results).map((event) => event.key)].join(', '));
 
-    // A folder held when the watch begins, and the first choice.
-    workspace = makeWorkspace();
-    results = runBeside(workspace, [{ kind: 'activate', notices: answer(TURN_OFF) }], HELD);
-    noCrash(results, 'a folder held at the start');
-    const [held] = results;
-    report(held !== undefined && doubled(held).length === 1 && !doubled(held)[0].message.includes(ROOT_PACKAGE),
-        "for a local package the notice says nothing about a package at the workspace's root");
-    const order = held ? (held.events || []).filter((event) => (event.type === 'setting' && event.key === SERVER_OFF) || (event.type === 'state' && event.key === TURNED_OFF_KEY)) : [];
-    report(held !== undefined && doubled(held).length === 1 && doubled(held)[0].answer === TURN_OFF, 'a folder held when the watch begins brings the notice at the start');
-    report(same(order.map((event) => `${event.type}:${event.value === true ? 'true' : event.removed ? 'removed' : ''}`), ['setting:true', 'state:']) && storedKeys(workspace).includes(TURNED_OFF_KEY),
-        `${TURN_OFF} writes ${SERVER_OFF}: true to the workspace settings, then remembers that VSXcode wrote it`, order.map((event) => event.type).join(', ') || 'neither');
-    report(held !== undefined && typed(held, 'command').length === 0 && swiftWrites(held).length === 1 && typed(held, 'notice').length === 0, 'and does nothing else');
-
-    // The folder held is the workspace's root: a package of the user's own, which only the Swift extension knows as one.
-    workspace = makeWorkspace();
-    results = runBeside(workspace, [{ kind: 'activate' }], { folders: [''] });
-    noCrash(results, 'a package at the root');
-    const atRoot = results[0] ? doubled(results[0]) : [];
-    report(atRoot.length === 1 && atRoot[0].message.includes(ROOT_PACKAGE) && same(atRoot[0].items, [TURN_OFF, SHOW_EXTENSION, KEEP_BOTH]),
-        "for a package at the workspace's root the notice says what turning that server off costs there, with the same three choices",
-        atRoot.map((event) => event.message.slice(-110)).join(' | ') || 'no notice');
-
-    // The same choice where VS Code refuses the write.
-    workspace = makeWorkspace();
-    results = runBeside(workspace, [{ kind: 'activate', notices: answer(TURN_OFF) }], HELD, { failingSettings: [SERVER_OFF] });
-    noCrash(results, 'a write that is refused');
-    const warned = results[0] ? typed(results[0], 'notice').filter((event) => event.message.includes("could not turn the Swift extension's language server off")) : [];
-    report(warned.length === 1 && warned[0].message.includes('Unable to write into workspace settings') && !storedKeys(workspace).includes(TURNED_OFF_KEY)
-        && (results[0].log || []).some((line) => line.includes(`could not write ${SERVER_OFF}`)),
-        "a write VS Code refuses is shown with VS Code's reason and logged, and nothing is remembered", warned.map((event) => event.message.slice(0, 90)).join(' | ') || 'no warning');
-
-    // The second choice.
-    workspace = makeWorkspace();
-    results = runBeside(workspace, [{ kind: 'activate', notices: answer(SHOW_EXTENSION) }], HELD);
-    noCrash(results, 'Show Extension');
-    const opened = results[0] ? typed(results[0], 'command') : [];
-    report(opened.length === 1 && opened[0].id === 'extension.open' && same(opened[0].args, [SWIFT_EXTENSION]) && swiftWrites(results[0]).length === 0
-        && !storedKeys(workspace).some((key) => [TURNED_OFF_KEY, KEEP_BOTH_KEY].includes(key)),
-        `${SHOW_EXTENSION} opens the Swift extension's page and writes nothing`, opened.map((event) => `${event.id} ${JSON.stringify(event.args)}`).join(', ') || 'no command');
-
-    // The third, and the window after it.
-    workspace = makeWorkspace();
-    results = runBeside(workspace, [{ kind: 'activate', notices: answer(KEEP_BOTH) }], HELD);
-    noCrash(results, 'Keep Both');
-    report(storedKeys(workspace).includes(KEEP_BOTH_KEY) && !storedKeys(workspace).includes(TURNED_OFF_KEY) && swiftWrites(results[0]).length === 0,
-        `${KEEP_BOTH} is remembered for the workspace and writes nothing`);
-    results = runBeside(workspace, [{ kind: 'activate' }, { kind: 'swiftFolder', add: 'Packages/Other' }], HELD);
-    noCrash(results, 'a window after Keep Both');
-    report(results.length === 2 && views(results[0]).length === 1 && results.every((result) => asked(result) === 0 && doubled(result).length === 0)
-        && (typed(results[1], 'swiftFolder')[0] || {}).listeners === 0,
-        'a later window neither activates the Swift extension nor shows the notice', `${results.map(asked).join('+')} activation(s)`);
-
-    // Closed without a choice: asked again in the next window.
-    workspace = makeWorkspace();
-    const [unanswered] = runBeside(workspace, [{ kind: 'activate' }], HELD);
-    const [again] = runBeside(workspace, [{ kind: 'activate' }], HELD);
-    noCrash([unanswered, again], 'a notice closed without a choice');
-    report(unanswered !== undefined && again !== undefined && doubled(unanswered).length === 1 && doubled(unanswered)[0].answer === null && doubled(again).length === 1
-        && !storedKeys(workspace).some((key) => [TURNED_OFF_KEY, KEEP_BOTH_KEY].includes(key)),
-        'a notice closed without a choice is shown again in the next window');
-
-    // What the Swift extension may answer instead of its folders.
-    for (const [label, standIn, line] of [
-        ['an activation of the Swift extension that fails', { ...HELD, activation: 'rejects' }, /\[swift-extension\] could not be asked for the folders it holds: the Swift extension failed to activate/],
-        ['a workspace context that fails', { ...HELD, context: 'rejects' }, /\[swift-extension\] could not be asked for the folders it holds: the workspace context failed to load/],
-        ['an API without the folder event', { ...HELD, context: 'none' }, /\[swift-extension\] its API has no folder events/]
-    ]) {
-        workspace = makeWorkspace();
-        results = runBeside(workspace, [{ kind: 'activate' }], standIn);
-        noCrash(results, label);
-        const lines = results[0] ? (results[0].log || []).filter((entry) => line.test(entry)) : [];
-        report(results[0] !== undefined && views(results[0]).length === 1 && doubled(results[0]).length === 0 && lines.length === 1,
-            `${label} shows nothing and is logged once`, `${lines.length} line(s)`);
-    }
-    workspace = makeWorkspace();
-    results = runBeside(workspace, [{ kind: 'activate' }], { ...HELD, context: 'property' });
-    noCrash(results, 'the context as a property');
-    report(results[0] !== undefined && doubled(results[0]).length === 1, 'an API that gives its context as a property is watched as well');
-
-    // The watch is no part of the start: what never settles holds nothing up.
-    const edited = replaceOnce(SYNC_APP, '    "SDKROOT": "iphoneos",\n', '    "SDKROOT": "iphoneos",\n    "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "LATE",\n');
-    for (const [label, standIn] of [
-        ['an activation of the Swift extension that never settles', { ...HELD, activation: 'never' }],
-        ['a workspace context that never settles', { ...HELD, context: 'never' }]
-    ]) {
-        workspace = makeWorkspace();
-        results = runBeside(workspace, [
-            { kind: 'activate' },
-            { kind: 'fire', write: { relative: PROJECT, contents: edited }, ...PROJECT_CHANGED },
-            { kind: 'deactivate' }
-        ], standIn);
-        noCrash(results, label);
-        const served = results[1] ? lastView(results[1]) : undefined;
-        report(results.length === 3 && views(results[0]).length === 1 && asked(results[0]) === 1 && served !== undefined && served.conditions.includes('LATE')
-            && refreshed(results[1]).length === 1 && results.every((result) => doubled(result).length === 0),
-            `${label}: the start completes, a project-file change is served and the window closes`,
-            `${results.length} step(s); ${served ? served.conditions.join('+') || 'no condition' : 'no view after the change'}`);
-    }
-
-    // The extension appears while the window is open.
-    workspace = makeWorkspace();
+    // A package that comes, a folder renamed as a whole (one delete and one create of the folder), and a package that goes.
     results = runSteps(workspace, [
-        { kind: 'activate' },
-        { kind: 'extensions', appear: [SWIFT_EXTENSION], notices: [{ pending: true, when: ANSWERS_TWICE }] }
-    ], { languageClient: {}, swiftExtension: HELD, missingExtensions: [SWIFT_EXTENSION] });
-    noCrash(results, 'the Swift extension appears');
-    report(results.length === 2 && asked(results[0]) === 0 && doubled(results[0]).length === 0 && asked(results[1]) === 1 && doubled(results[1]).length === 1,
-        'a Swift extension that appears while the window is open is watched from then on',
-        results.map((result) => `${asked(result)} activation(s), ${doubled(result).length} notice(s)`).join('; '));
+        STARTED,
+        { kind: 'fire', glob: '**/*', event: 'create', relative: 'Packages/New/Package.swift', write: { relative: 'Packages/New/Package.swift', contents: packageManifest },
+            untilLog: 'a package folder came or went', timeoutMs: 10000 },
+        { kind: 'fires', events: [
+            { glob: '**/*', event: 'delete', relative: 'Packages/Kit', rename: { from: 'Packages/Kit', to: 'Packages/CoreKit' } },
+            { glob: '**/*', event: 'create', relative: 'Packages/CoreKit' }
+        ], untilLog: 'a package folder came or went', timeoutMs: 10000 },
+        { kind: 'fire', glob: '**/*', event: 'delete', relative: 'Packages/Other/Package.swift', remove: 'Packages/Other/Package.swift', untilLog: 'a package folder came or went', timeoutMs: 10000 },
+        { kind: 'wait', ms: 500 }
+    ], options);
+    noCrash(results, 'the entries, packages that come and go');
+    value = exclusionsIn(workspace);
+    report(same(value, { '**/Packages/CoreKit/**': true, '**/Packages/New/**': true }) && same(storedState(workspace)[EXCLUSIONS_KEY], ['**/Packages/CoreKit/**', '**/Packages/New/**']),
+        "a Package.swift that appears brings its entry, a package folder renamed as a whole moves its entry, and one whose Package.swift goes loses it",
+        JSON.stringify(value));
+    report(exclusionWrites(results.slice(1)).length === 3, 'one write for each of the three', `${exclusionWrites(results.slice(1)).length} write(s)`);
 
-    // A second watch in a window that has spoken already. VS Code itself keeps an activated extension there until the
-    // window reloads (measured: uninstalled while the window was open, it stayed, and no change was reported), so the
-    // harness makes it go and come back to get one: the window is not asked twice, and the notice of the first
-    // watch, still open, is carried out when answered, since the mode is still the in-memory one.
-    workspace = makeWorkspace();
-    results = runBeside(workspace, [
-        { kind: 'activate', notices: [{ pending: true, when: ANSWERS_TWICE, releaseWith: TURN_OFF }] },
-        { kind: 'extensions', disappear: [SWIFT_EXTENSION] },
-        { kind: 'extensions', appear: [SWIFT_EXTENSION] },
-        { kind: 'releaseNotices' }
-    ], HELD);
-    noCrash(results, 'a second watch in one window');
-    report(results.length === 4 && doubled(results[0]).length === 1 && asked(results[2]) === 1 && doubled(results[2]).length === 0,
-        'a watch that begins again in a window that has spoken does not ask a second time',
-        results.map((result) => `${asked(result)} activation(s), ${doubled(result).length} notice(s)`).join('; '));
-    const carried = results[3] ? swiftWrites(results[3]).filter((event) => event.key === SERVER_OFF && event.value === true) : [];
-    report(carried.length === 1 && storedKeys(workspace).includes(TURNED_OFF_KEY),
-        "and the first watch's notice, answered afterwards, is still carried out: VSXcode's client runs", `${carried.length} write(s) of ${SERVER_OFF}`);
+    // The user's own entries stay, and one set to false; none for the workspace folder's own path or a glob character.
+    workspace = withPackages();
+    const own = path.basename(workspace.root);
+    workspace.write(`${own}/Package.swift`, packageManifest);
+    workspace.write('Packages/K[it]/Package.swift', packageManifest);
+    workspace.write('.vscode/settings.json', JSON.stringify({ [EXCLUDE]: { '**/Vendor/**': true, [KIT]: false } }, null, 4));
+    results = runSteps(workspace, [STARTED], options);
+    noCrash(results, "the entries beside the user's own");
+    value = exclusionsIn(workspace);
+    report(same(value, { '**/Vendor/**': true, [KIT]: false, [OTHER]: true }) && same(storedState(workspace)[EXCLUSIONS_KEY], [OTHER]),
+        "an entry of the user's own and one set to false are left as they are, and only VSXcode's own is remembered", JSON.stringify(value));
+    report(logLinesOf(results, `no ${EXCLUDE.split('.')[1]} entry for ${own}`).length === 1 && logLinesOf(results, 'no excludePathsFromActivation entry for Packages/K[it]').length === 1,
+        "a package folder whose entry would match the workspace folder's own path, and one whose path holds a glob character, get none, each said once");
 
-    // The first start fails: no client of VSXcode's, and so no watch. A folder the Swift extension takes then brings
-    // nothing. The restart command, which the warning's Try Again runs, starts the client and the watch with it: the
-    // folder that extension holds by then brings the window's one notice.
-    workspace = makeWorkspace();
+    // Without the Swift extension nothing is written; it appearing while the window is open brings the entries.
+    workspace = withPackages();
     results = runSteps(workspace, [
-        { kind: 'activate' },
-        { kind: 'swiftFolder', add: PACKAGE },
-        { kind: 'command', id: 'vsxcode.restartLanguageServer' },
-        { kind: 'swiftFolder', add: 'Packages/Other' }
-    ], { languageClient: { failStart: 1 }, swiftExtension: { folders: [] } });
-    noCrash(results, 'a start that fails, beside the Swift extension');
-    const unwatched = results[1] ? typed(results[1], 'swiftFolder')[0] : undefined;
-    report(results.length === 4 && events(results[0], 'start failed').length === 1 && asked(results[0]) === 0 && unwatched !== undefined && unwatched.listeners === 0 && doubled(results[1]).length === 0,
-        "while VSXcode's client does not run, the Swift extension is not asked for its folders and one it takes brings no notice",
-        unwatched ? `${asked(results[0])} activation(s), ${unwatched.listeners} listener(s)` : 'no step');
-    const afterStart = results.length === 4 ? doubled(results[2]).length + doubled(results[3]).length : -1;
-    report(results.length === 4 && events(results[2], 'started').length === 1 && afterStart === 1 && (typed(results[3], 'swiftFolder')[0] || {}).listeners === 1,
-        'the restart command starts the client and the watch: the folder already held brings one notice, and another folder no second one',
-        `${results[2] ? events(results[2], 'started').length : 0} start(s), ${afterStart} notice(s)`);
-    report(written(results, []).length === 0 && results.flatMap(swiftWrites).length === 0, 'and nothing is written meanwhile',
-        [...written(results, []), ...results.flatMap(swiftWrites).map((event) => event.key)].join(', '));
+        { kind: 'activate', untilLog: "serves .* from VSXcode's build server", timeoutMs: 120000 },
+        { kind: 'wait', ms: 1000 },
+        { kind: 'extensions', appear: [SWIFT_EXTENSION], untilLog: KEPT_OFF, timeoutMs: 10000 }
+    ], { ...options, missingExtensions: [SWIFT_EXTENSION] });
+    noCrash(results, 'the entries, the Swift extension appearing');
+    report(exclusionWrites(results.slice(0, 2)).length === 0 && exclusionWrites(results.slice(2)).length === 1 && same(exclusionsIn(workspace), { [KIT]: true, [OTHER]: true }),
+        'without the Swift extension nothing is written, and its appearing while the window is open brings the entries once');
+
+    // A write VS Code refuses: logged, one warning, nothing remembered.
+    workspace = withPackages();
+    results = runSteps(workspace, [{ kind: 'activate', untilLog: `could not write ${EXCLUDE}`, timeoutMs: 120000 }, { kind: 'wait', ms: 500 }],
+        { ...options, failingSettings: [EXCLUDE] });
+    noCrash(results, 'the entries, a refused write');
+    const warnings = results.flatMap((result) => typed(result, 'notice')).filter((event) => event.message.includes("could not keep the Swift extension off this workspace's packages"));
+    report(logLinesOf(results, `could not write ${EXCLUDE}`).length === 1 && warnings.length === 1 && !storedKeys(workspace).includes(EXCLUSIONS_KEY),
+        "a write VS Code refuses is logged and shown once with VS Code's reason, and nothing is remembered", `${warnings.length} warning(s)`);
+
+    // Leaving the mode: a Generate command takes them out; a walk that comes due after that writes nothing.
+    workspace = withPackages();
+    results = runSteps(workspace, [
+        STARTED,
+        { kind: 'fire', glob: '**/*', event: 'create', relative: 'Packages/Late/Package.swift', write: { relative: 'Packages/Late/Package.swift', contents: packageManifest } },
+        { kind: 'command', id: 'vsxcode.createFromXcodeproj' },
+        { kind: 'wait', ms: 2500 }
+    ], options);
+    noCrash(results, 'the entries, a Generate command');
+    report(logLinesOf(results, `in-memory mode ends: Package.swift is generated on request, so this workspace uses the generated package from now on: removed the ${EXCLUDE.split('.')[1]} entries VSXcode wrote`).length === 1
+        && exclusionsIn(workspace) === undefined && !storedKeys(workspace).includes(EXCLUSIONS_KEY),
+        'a Generate command, which ends the in-memory mode, takes the entries out, and a walk that comes due after that writes none',
+        `${JSON.stringify(exclusionsIn(workspace))}; remembered: ${JSON.stringify(storedState(workspace)[EXCLUSIONS_KEY])}; ${logLinesOf(results, '[swift-extension]').join(' | ').slice(0, 400)}`);
+
+    // A window in package mode takes out what an in-memory window wrote, after the destination's arguments.
+    workspace = withPackages();
+    runSteps(workspace, [STARTED], options);
+    workspace.write('Package.swift', '// swift-tools-version: 5.9\n// Managed by VSXcode — changes will be overwritten\n\nimport PackageDescription\n\nlet package = Package(name: "SyncApp")\n');
+    results = runSteps(workspace, [{ kind: 'activate', untilLog: `removed the ${EXCLUDE.split('.')[1]} entries VSXcode wrote`, timeoutMs: 120000 }, { kind: 'wait', ms: 1000 }], options);
+    noCrash(results, 'the entries, package mode');
+    const order = results.flatMap((result) => typed(result, 'setting')).map((event) => event.key);
+    report(exclusionsIn(workspace) === undefined && !storedKeys(workspace).includes(EXCLUSIONS_KEY) && order.includes(EXCLUDE),
+        'a window in package mode takes out the entries an in-memory window wrote', order.join(', '));
 }
 
 function cleanDerivedData() {
@@ -623,40 +563,32 @@ function cleanDerivedData() {
         report(kill !== undefined && kill.signal === 'SIGKILL' && kill.watched === true && !fs.existsSync(sentinel) && order.indexOf('kill') < order.indexOf('starting'),
             'a server that outlives its stop is killed before the index goes and before the new start', order.join(', '));
 
-        // Beside a Swift extension, whose folders VSXcode watches while its own client runs.
+        // Beside the Swift extension, with a package in the folder: its entry follows VSXcode's own client.
         ({ workspace, sentinel, built } = prepare());
-        // The notice is open when the new start fails, and is answered with its first choice afterwards. The restart
-        // command is what the warning's Try Again runs.
+        workspace.write('Packages/Kit/Package.swift', '// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(name: "Kit")\n');
+        // The restart command is what the warning's Try Again runs.
         results = runSteps(workspace, [
-            { kind: 'activate' },
-            { kind: 'swiftFolder', add: 'Packages/Kit', notices: [{ pending: true, when: ANSWERS_TWICE, releaseWith: TURN_OFF }] },
+            { kind: 'activate', untilLog: KEPT_OFF, timeoutMs: 120000 },
             cleanEditors,
-            { kind: 'releaseNotices' },
-            { kind: 'swiftFolder', add: 'Packages/Other' },
-            { kind: 'command', id: 'vsxcode.restartLanguageServer' },
-            { kind: 'swiftFolder', add: 'Packages/Third' }
-        ], { languageClient: { failStart: 2 }, swiftExtension: { folders: [] } });
+            { kind: 'wait', ms: 1000 },
+            { kind: 'command', id: 'vsxcode.restartLanguageServer', untilLog: KEPT_OFF, timeoutMs: 60000 }
+        ], { languageClient: { failStart: 2 }, persistSettings: true });
         noCrash(results, 'clean, with a start that fails');
-        const [, noticed, cleaned, answered, afterwards, retried, third] = results;
+        const [opened, cleaned, , retried] = results;
         const warned = cleaned ? typed(cleaned, 'notice').filter((event) => event.message.includes("VSXcode's language support could not start again: ")) : [];
         report(cleaned !== undefined && (cleaned.log || []).filter((line) => line.includes("[language] VSXcode's language support could not start again: ")).length === 1
             && warned.length === 1 && same(warned[0].items, ['Try Again', 'Generate Package.swift']),
             'a new start that fails is logged and told once, in a warning with the two ways on', warned.map((event) => (event.items || []).join(' / ')).join(' | ') || 'no warning');
-        report(!fs.existsSync(path.join(workspace.root, 'Package.swift')) && written(results, []).length === 0 && results.flatMap(swiftWrites).length === 0,
-            'and nothing is generated or written in its place', [...written(results, []), ...results.flatMap(swiftWrites).map((event) => event.key)].join(', '));
-        const later = afterwards ? typed(afterwards, 'swiftFolder')[0] : undefined;
-        report(asked(results[0]) === 1 && noticed !== undefined && doubled(noticed).length === 1 && later !== undefined && later.listeners === 0 && doubled(afterwards).length === 0,
-            "the watch on the Swift extension's folders ends with VSXcode's client: a folder it takes afterwards brings no notice",
-            later ? `${later.listeners} listener(s) left` : 'no step');
-        const wrote = answered ? swiftWrites(answered).filter((event) => event.key === SERVER_OFF) : [];
-        report(answered !== undefined && (typed(answered, 'released')[0] || {}).count === 1 && wrote.length === 0 && !storedKeys(workspace).includes(TURNED_OFF_KEY)
-            && (answered.log || []).some((line) => line.includes("VSXcode's own language server no longer runs")),
-            "a notice still open then, answered with its first choice, leaves the Swift extension's server on: it is the only one that answers",
-            answered ? `${wrote.length} write(s) of ${SERVER_OFF}` : 'no step');
-        const again = third ? typed(third, 'swiftFolder')[0] : undefined;
-        report(retried !== undefined && events(retried, 'started').length === 1 && views(retried).length >= 1 && again !== undefined && again.listeners === 1 && doubled(third).length === 0,
-            'the restart command starts the client again, and the watch with it; the window has had its one notice',
-            `${retried ? events(retried, 'started').length : 0} start(s), ${again ? again.listeners : 0} listener(s), ${third ? doubled(third).length : 0} notice(s)`);
+        report(!fs.existsSync(path.join(workspace.root, 'Package.swift')) && written(results, ['.vscode/settings.json']).length === 0,
+            'and nothing is generated or written in its place', written(results, ['.vscode/settings.json']).join(', '));
+        const removedThen = cleaned ? exclusionWrites([cleaned]).filter((event) => event.removed || event.value === undefined) : [];
+        report(exclusionWrites([opened || {}]).length === 1 && removedThen.length === 1,
+            "the Swift extension's entry, written once VSXcode's client ran, is taken out when the new start fails: that extension's server is then the only one that can answer for the package",
+            `${exclusionWrites([opened || {}]).length} write(s) at the start, ${removedThen.length} removal(s)`);
+        report(retried !== undefined && events(retried, 'started').length === 1 && views(retried).length >= 1 && exclusionWrites([retried]).length === 1
+            && same(exclusionsIn(workspace), { '**/Packages/Kit/**': true }),
+            'the restart command starts the client again, and the entry comes back with it',
+            `${retried ? events(retried, 'started').length : 0} start(s), ${JSON.stringify(exclusionsIn(workspace))}`);
     } finally {
         fs.rmSync(schemeFolder, { recursive: true, force: true });
     }
@@ -751,7 +683,11 @@ function editorBuilds() {
             /*  9 */ change(KIT_FILE, kitWithBodyError),
             /* 10 */ change(USES, usesWhisper),
             /* 11 */ ask(ENDED),
-            /* 12 */ { kind: 'deactivate' }
+            // A write in .vscode, where VSXcode keeps the Swift extension off the workspace's packages, as VS Code reports it.
+            /* 12 */ { kind: 'fire', write: { relative: '.vscode/settings.json', contents: '{}\n' }, glob: '**/*', event: 'create', relative: '.vscode/settings.json' },
+            /* 13 */ { kind: 'prepare' },
+            /* 14 */ { kind: 'wait', ms: 3000 },
+            /* 15 */ { kind: 'deactivate' }
         ], {
             timeoutMs: 900000,
             // A debug session is active throughout: it holds nothing back. The stand-in asks to prepare at its first
@@ -878,8 +814,13 @@ function editorBuilds() {
         report(afterFailure.fromXcode === true && checked.status === 0 && fs.readFileSync(path.join(root, USES), 'utf8') === usesWhisper,
             "after that one failed build the main target's arguments, as the build server answers them, type-check with a use of the new function: the build went on past the error",
             `exit ${checked.status}${checked.status === 0 ? '' : `: ${(checked.stderr || '').split('\n').filter((line) => /error/.test(line)).slice(0, 2).join(' | ').split(root).join('<workspace>').slice(0, 200)}`}`);
+        const afterSettings = [13, 14].flatMap((index) => answers(results[index]));
+        report(afterSettings.length >= 1 && afterSettings.every((answer) => (answer.ms || 0) < 1000) && ![12, 13, 14].some((index) => has(index, /background build started/)),
+            "a write in .vscode makes the output no older: a request after it is answered at once and no build follows",
+            `${afterSettings.map((answer) => answer.ms).join(', ') || 'no'} answer(s) in ms; ${[12, 13, 14].flatMap((index) => logOf(index).filter((line) => /background build/.test(line))).join(' | ').slice(0, 200)}`);
         // Back as they were, while no window is open.
         fs.writeFileSync(path.join(root, KIT_FILE), sources[KIT_FILE]);
+        fs.rmSync(path.join(root, '.vscode'), { recursive: true, force: true });
         fs.writeFileSync(path.join(root, USES), sources[USES]);
 
         // ── A second activation: the lines kept by the first serve from the first answer on ──
@@ -961,7 +902,7 @@ function editorBuilds() {
         report(linesRead(lastStopped) >= 1 && !fs.existsSync(recordPath) && !fs.existsSync(stamp),
             'neither the lines it had printed nor a stamp are kept: nothing is filed once the stop has begun, and a stopped build leaves no stamp', `${linesRead(lastStopped)} driver line(s) read`);
 
-        const ownWrites = [KIT_FILE, USES, GREETER, FIXTURE_PROJECT_FILE, 'VSXcodeCheck.xcodeproj/project.xcworkspace'];
+        const ownWrites = [KIT_FILE, USES, GREETER, FIXTURE_PROJECT_FILE, 'VSXcodeCheck.xcodeproj/project.xcworkspace', '.vscode/settings.json'];
         report(written([...results, ...again, ...last], ownWrites).length === 0, "and nothing but the check's own saves and xcodebuild's own folder is written in the workspace",
             written([...results, ...again, ...last], ownWrites).join(', '));
         report(same(checkFolders(), before), "none of it went into the user's own build folders", checkFolders().filter((name) => !before.includes(name)).join(', '));
@@ -2146,7 +2087,7 @@ function main() {
         filesOnDisk();
         projectFile();
         coreData();
-        besideTheSwiftExtension();
+        swiftExtensionExclusions();
         cleanDerivedData();
         editorBuilds();
         schemeNotBuiltForTesting();

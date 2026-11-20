@@ -192,10 +192,6 @@ src/
 │   │                              where Xcode's build delivered none (their folder first in the project
 │   │                              targets' search paths, the look after each prepare request, what each build
 │   │                              says), and a stop that ends the build's and the server's processes for certain
-│   ├── swiftExtensionWatch.ts   — beside the Swift extension: in in-memory mode the watch on the folders that
-│   │                              extension holds (its public API), the notice once its own language server
-│   │                              answers too, and the three choices; in package mode the removal of the
-│   │                              `swift.sourcekit-lsp.disable` VSXcode wrote; the Swift extension's id
 │   ├── sidebarProvider.ts       — vscode.TreeDataProvider for sidebar UI + autoConfigureBuildTasks
 │   ├── swiftFormatProvider.ts   — DocumentFormattingEditProvider for swift-format (format-on-save,
 │   │                              binary detection, config file management, lint mode)
@@ -267,6 +263,11 @@ src/
     │                              the test runs bracket theirs; the in-memory language support listens, so a
     │                              build of the editor's is gone before a build or test run of the user's
     │                              starts (no vscode import)
+    ├── swiftExtensionExclusions.ts — the entries in the workspace's `swift.excludePathsFromActivation` that keep the
+    │                              Swift extension off the workspace's packages (`**/<folder>/**`, one per package
+    │                              folder, none matching the workspace's own path or holding a glob character),
+    │                              what a write makes of the user's own entries, and what VSXcode remembers to have
+    │                              written; the Swift extension's id (no vscode import)
     ├── sourceKitLSP.ts          — SourceKit-LSP arguments for an iOS destination: the iPhoneSimulator or iPhoneOS
     │                              SDK, triple and search paths; the workspace `swift.buildArguments` that carries
     │                              them ahead of the user's own; whether a stored value already matches (no vscode

@@ -95,11 +95,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   when the harness reports the extension as newly there the settings block is written, once, and in a workspace
   kept as a SwiftPM package nothing is; a device picked there, or the build-task wizard run there, with the Swift
   extension or without, stores the selection and writes no settings. And package mode undoing what the
-  in-memory mode wrote: where workspace state says VSXcode turned the Swift extension's language server off and the
-  workspace's `swift.sourcekit-lsp.disable` is still on, the pass writes the destination's arguments, then removes
-  the entry, runs no `swift.restartLSPServer` (which the same workspace without the entry does run) and clears the
-  mark; an entry VSXcode did not write is left alone and logged once; a mark whose entry is gone or changed is only
-  cleared; a removal VS Code refuses keeps the mark. And a manifest VSXcode did not write, in package mode: on the
+  in-memory mode wrote: the `swift.excludePathsFromActivation` entries VSXcode remembers to have written go after the
+  destination's arguments, beside an entry of the user's own, which stays, and the pass restarts the Swift
+  extension's server because the arguments changed; entries VSXcode did not write are left, and the pass is as
+  before; an entry the user set to false is left and forgotten; a removal VS Code refuses keeps the memory; over a
+  `Package.swift` of the user's own, where no settings pass runs, the entries go at activation. The in-memory
+  dialog for a SwiftPM-generated project lists the settings file too, the Swift extension being there. And a manifest VSXcode did not write, in package mode: on the
   ordinary project with a `Package.swift` of the user's own (given the Mac as a second platform, so that My Mac can
   be picked) and a block of VSXcode's already in the settings, the opening, a project-file change, a model-contents
   change, a simulator pick, a pick of My Mac and the wizard leave the manifest byte for byte, write no setting and
@@ -125,14 +126,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   byte, also when the start fails, which brings one warning with **Try Again** and **Generate Package.swift** and
   generates nothing, after which a project-file change, a device pick and the wizard start nothing and the restart
   command starts; with nothing selected (a target that builds for no listed destination) nothing starts or warns,
-  and the selection the wizard stores starts the support and with it the watch on the Swift extension; a
+  and the selection the wizard stores starts the support and with it the entries that keep the Swift extension off
+  the workspace's packages, none of which was written before; a
   project-file change delivered at the moment auto-configure stores its pick is read by activation's own start, the
   only one; a Generate command in an in-memory window stops the support and writes the settings before the manifest
   (the harness records with each setting whether the root held a `Package.swift`), after which the window and the
   next one are in package mode, and declined at the diff prompt it changes nothing; a SwiftPM-generated project
   used fully from memory is asked with two files, backs up those, leaves `Package.swift` and the settings, and
   keeps the choice under a key of its own, so that a window in package mode asks again with the four files before
-  it replaces the manifest; Generate there asks with the four files and ends the mode, with "fully" as with "keep";
+  it replaces the manifest; Generate there asks with the four files and ends the mode, with "fully" as with "keep",
+  each taking out the entry the window wrote for a package folder;
   a workspace kept as a SwiftPM package, or dismissed, starts nothing, and kept it does not look `sourcekit-lsp` up
   (the shim writes the lookups down); and the restart command in each mode. And a stored simulator that is gone, in
   in-memory mode and in package mode: with the stored identifier replaced by one no simulator has, the next window
@@ -490,18 +493,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   that extension take the package's folder for its own (a server of its own there, an index build in the folder's
   `.build`, answers for other Swift files too), which the check reports as a note and whose build folder it removes
   before the next window; no editor is carried over to the next window, since with a package's file restored in
-  front the Swift extension would take the package before that window's first step. A window
-  beside the Swift extension: it opens with no folder held by that extension and one hover result for a project
-  file's own symbol; once a file of the local package is opened that extension takes the folder and the symbol has
-  two; its `focus` event follows its `add` within 3 s while VSXcode's notice is still open; the helper presses the
-  notice's first button, after which the workspace settings hold `swift.sourcekit-lsp.disable: true` and nothing
-  else, VSXcode's log says it wrote it, and the symbol has one result again; the check then removes the settings
-  file. A window in package mode with the Swift extension, for which the check puts an outdated manifest of
-  VSXcode's in the folder and the entry back as the notice's choice left it (what says that VSXcode wrote it is in
-  the profile since the window before): VSXcode removes the entry and restarts nothing, and the Swift extension's
-  server runs with the workspace's `swift.buildArguments`, as they are then, on its command line. A window in which
-  Generate Package.swift is run, on a folder with nothing generated in it (after the window before it, whose mark
-  a settings pass with the Swift extension there would clear): no server of VSXcode's runs after the command and no
+  front the Swift extension would take the package before that window's first step. In the windows beside the
+  Swift extension the workspace's settings file holds the entry that keeps that extension off the local package
+  (`swift.excludePathsFromActivation`, `**/VSXcodeCheckPackage/**`) and nothing else, written in the first window
+  once VSXcode's client runs, as its log says. Two windows beside the Swift extension, with its subfolder search
+  off and on (set in the check's profile), and that entry there from their start: each opens with no folder held by
+  that extension and one hover result for a project file's own symbol; once a file of the local package is opened that extension takes no folder and fires no folder event,
+  one language server runs, both files have one hover result, and no notice is shown. A window in package mode with the Swift extension, for which the check puts an outdated
+  manifest of VSXcode's in the folder, the entry the windows before left in the settings (what says that VSXcode
+  wrote it is in the profile): VSXcode removes it with no failed write or restart, the Swift extension's server
+  runs with the workspace's `swift.buildArguments`, as they are then, on its command line, and the local package's
+  file has a hover result from it. A window in which Generate Package.swift is run, on a folder with nothing
+  generated in it: no server of VSXcode's runs after the command and no
   entry of its client is left for the probe file, the manifest carries VSXcode's marker, the log holds no failed
   restart or write, and the Swift extension's server comes up with the workspace's `swift.buildArguments` on its
   command line. Two windows in which the stand-in for `xcrun` changes the lookup of `sourcekit-lsp`, each on a
@@ -554,25 +557,21 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   behind it, or first where the scheme has no build folder of the user's, removes the editor's tree between one stop
   and one new start and leaves the user's folder; in package mode it is offered for a tree an in-memory window left;
   it kills a server that outlives its stop before deleting, and when the new start fails generates nothing: the log
-  and one warning with **Try Again** and **Generate Package.swift** say why. Beside a Swift extension
-  that has its public API (the harness's stand-in holds folders, replays them to a new listener and, when it takes
-  another, awaits each listener in turn as the real one does): with no folder held nothing is shown; a folder it
-  takes brings one notice with three choices, VSXcode's listener returning while that notice is open, and a second
-  folder none; none with `swift.sourcekit-lsp.disable` on; a folder held at the start brings the notice at the
-  start, with one more sentence when that folder is the workspace's root and none for a local package; the first
-  choice writes the setting and then stores the mark, or warns with VS Code's reason when the write
-  is refused; the second opens the extension's page; the third is stored, after which a later activation neither
-  activates the Swift extension nor asks; a notice closed without a choice comes again in a later activation; an
-  activation or a context that rejects, and an API without the folder event, show nothing and are logged once; ones
-  that never settle leave the start complete, a project-file change served and `deactivate` returning; an extension
-  that appears while the window is open is watched from then on; a second watch in a window that has spoken (the
-  harness gets one by making the extension go and come back, which VS Code itself does not do to an activated one)
-  asks no second time, and the first watch's notice, still open, is carried out when answered; once Clean
-  DerivedData's new start has failed, no listener of VSXcode's is left and a notice still open,
-  answered with its first choice, writes nothing, and the restart command (what Try Again runs) starts the client
-  and the watch again; and where the first start fails the Swift extension is not asked for its folders at all, one
-  it takes brings nothing, and after the restart command the folder it holds brings the window's one notice. Nothing is written in the
-  workspace but the project file's own edits. One case in package mode, with VSXcode's manifest in the folder: the
+  and one warning with **Try Again** and **Generate Package.swift** say why, and the entry that kept the Swift
+  extension off a package of the workspace is taken out then and comes back with the restart command (what Try
+  Again runs). Beside the Swift extension, the entries in the workspace's settings
+  (`src/utils/swiftExtensionExclusions.ts`, with the harness keeping what is written to the workspace's settings for
+  these cases): the entry's form, the folder that would match the workspace's own path and the glob character left
+  out, the user's own entries and one set to false left and not remembered, VSXcode's own following them sorted
+  (also one added beside entries written before), an entry no longer wanted removed; once
+  VSXcode's client runs, one write of the entries, relative and sorted, for every package folder the walk finds and
+  none under `.build` or `node_modules`, remembered in workspace state, nothing else in the workspace and nothing at
+  user level but the terminal's skip list; a `Package.swift` that appears, a package folder renamed as a whole (one
+  delete and one create of the folder) and one whose `Package.swift` goes, one write each; none without the Swift
+  extension, and its appearing while the window is open brings them; a refused write logged and shown once with
+  nothing remembered; a Generate command takes them out, and a walk that comes due after that writes none; a window
+  in package mode takes out what an in-memory window wrote. Nothing else is written in the workspace but the
+  project file's own edits. One case in package mode, with VSXcode's manifest in the folder: the
   same model must reach `Package.swift` as before. And the editor's folders of workspaces no longer opened, under a temp home so that none of the user's is touched: of trees planted under `Index` and `DerivedSources`, those whose marker is 31 days old with no process recorded or one that has ended are removed and the log names them, while one whose writer still runs, one 29 days old, one without a marker, one whose marker does not parse, one named otherwise than its marker's workspace, a link and the window's own stay; a folder a pass left behind goes; a second start in the window makes no second pass; a window in package mode removes nothing; and a window writes its Core Data tree's marker anew when it starts although its classes still stand. The other cases run under the real home, where the same pass runs: the check says at its end how many folders it removed there. Clean DerivedData offers what is under the real `~/Library/Developer/VSCode/DerivedData`,
   so the check makes an empty folder there for the fixture's scheme, picks that scheme, or the editor's own tree, by
   its label and confirms only the dialog that names it (any other is dismissed, so nothing else can be deleted); when such a
@@ -595,7 +594,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   back, and the build after it brings Xcode's arguments back with the change; with a function body in the second
   target that does not compile and a function added beside it, the one build that follows fails, the log names the
   error, and the main target's arguments, as the build server then answers them, type-check with a use of the new
-  function (`swiftc -typecheck`): that is what holds the switch that lets a build go on past errors. A second
+  function (`swiftc -typecheck`): that is what holds the switch that lets a build go on past errors; after it a
+  `.vscode/settings.json` reported as created brings no build, and a request is answered at once. A second
   activation serves the kept arguments from its first answer and, with the stamp, answers at once; Clean DerivedData
   stops a build that has printed driver lines (its log line counts them) before it deletes the editor's folder, no
   `xcodebuild` for that folder is left when the command returns, and neither the folder, the kept arguments nor the
@@ -687,6 +687,8 @@ No test framework or linter is configured; the checks are plain Node scripts.
 
 **Version bumps**: When bumping the version number, update it in **all** locations: `package.json`, `README.md`, and any other files that reference the version. Search the repo to ensure nothing is missed. The README's **What's new in x.y.z** section describes only the current release: rewrite its heading and bullets for what changed since the last version, in user-facing terms, on every bump.
 
+**Where VSXcode writes settings**: a setting that applies to VSXcode as a whole may be written at user level; anything specific to a project goes into the workspace's settings, relative and the same on every machine. The check harness holds it: a scenario fails when the extension writes a user-level setting not on its list of VSXcode-wide ones (`USER_LEVEL_SETTINGS` in `scripts/lib/extension-harness.js`, today the terminal's skip list).
+
 **Releases**: Publish only with `npm run release`, never a bare `npx vsce publish`, so every published version is tagged `v<version>` on the commit it was built from.
 
 **Important**: After every code change, always compile, package, and install the extension into VS Code:
@@ -698,7 +700,7 @@ find . -maxdepth 1 -name "*.vsix" -delete && npm run compile && npm run package 
 
 ## Architecture
 
-VS Code extension that parses Xcode `.xcodeproj` files and gives the editor Swift language support and build/debug task configurations for iOS simulator, device and Mac development. The language support comes in one of two modes per workspace (Language mode, below): from VSXcode's own SourceKit-LSP and build server, with nothing written in the folder, or from a generated `Package.swift` manifest. Requires macOS with Xcode installed. Beyond the VS Code API and Node.js built-ins it has two runtime dependencies, `vscode-jsonrpc` and `vscode-languageclient`, pinned to exact versions and shipped in the package as the folders listed in `files` (`npm run test:package`). It requires one other extension, LLDB DAP; the Swift extension is optional (Swift extension optional, below).
+VS Code extension that parses Xcode `.xcodeproj` files and gives the editor Swift language support and build/debug task configurations for iOS simulator, device and Mac development. The language support comes in one of two modes per workspace (Language mode, below): from VSXcode's own SourceKit-LSP and build server, with nothing generated in the folder (beside the Swift extension, the workspace's settings get one entry per package folder that keeps that extension off it), or from a generated `Package.swift` manifest. Requires macOS with Xcode installed. Beyond the VS Code API and Node.js built-ins it has two runtime dependencies, `vscode-jsonrpc` and `vscode-languageclient`, pinned to exact versions and shipped in the package as the folders listed in `files` (`npm run test:package`). It requires one other extension, LLDB DAP; the Swift extension is optional (Swift extension optional, below).
 
 **Data flow**: Read `project.pbxproj` (ASCII plist), or Xcode 27.2's JSON `project.xcproj` lowered to the same objects, → structured data through a `plutil`-backed object index (targets, target dependencies, build phases, groups, version groups, build settings, packages, frameworks, resources, folder exceptions and the project-level fields; nothing is read from the file's comments) → formatted Swift/JSON output → diff view → user confirmation → write file. Bidirectional: `.swift` file additions/removals are synced back into the project file by editing entries located by id, with or without comments and section markers.
 

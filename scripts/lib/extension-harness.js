@@ -35,14 +35,7 @@
  * names a file the global state is kept in between activations; without it every activation starts with an empty one,
  * as before.
  *
- * The Swift extension's public API: `swiftExtension` gives `getExtension` a Swift extension that holds `folders`
- * (paths relative to the workspace, '' for its root) and hands out a workspace context with the folder event, to which
- * it replays the folders it holds as the real one does. Its `activation` may be 'rejects' or 'never', its `context`
- * 'rejects', 'never', 'none' (an API without one) or 'property' (the older property instead of the function). A
- * `swiftFolder` step makes it take a folder and tell its listeners in turn, awaiting each as the extension's own
- * `fireEvent` does, and records whether they returned within 2 s. A notice answered with `{ pending: true }` stays
- * open: whoever awaits its answer keeps waiting, until a `releaseNotices` step answers every open notice with its
- * `releaseWith` (or closes it without a choice). An `extensions` step can also make extensions go (`disappear`).
+ * An `extensions` step makes extensions appear (`appear`) or go (`disappear`), and tells VS Code's listeners.
  *
  * What the extension runs through the shell (`/bin/zsh -c`, as the editor's builds are run) is recorded with its
  * command line and the `DEVELOPER_DIR` of its environment, as `shell` events.
@@ -51,13 +44,17 @@
  * the workspace state during the step, once: an event that arrives between a stored value and what follows it.
  *
  * Settings: `getConfiguration(…).get` gives the value the fixture's `.vscode/settings.json` holds, else the fallback;
- * an `update` is recorded with its value, or as a removal, with whether the workspace root held a `Package.swift`
- * at that moment (`manifest`) and whether that file carried VSXcode's marker line (`managed`), and is never written;
+ * an `update` is recorded with its value, or as a removal, with its target (`workspace`, `user` or `folder`), with
+ * whether the workspace root held a `Package.swift` at that moment (`manifest`) and whether that file carried
+ * VSXcode's marker line (`managed`). It is never written, except with `persistSettings`: then an update for the
+ * workspace lands in `.vscode/settings.json`, as VS Code's does, so the next step and the next run read it.
  * `failingSettings` names the settings whose update is refused in VS Code's words.
  */
 
 const fs = require('fs');
 const path = require('path');
+/** The settings VSXcode may write at user level: those of VSXcode as a whole. */
+const USER_LEVEL_SETTINGS = ['terminal.integrated.commandsToSkipShell'];
 const crypto = require('crypto');
 const Module = require('module');
 const { spawnSync } = require('child_process');
@@ -115,7 +112,7 @@ function changedFiles(before, after) {
 
 // ── Child: one activation against the stub ───────────────────────────────────────────
 
-function runChild({ root, statePath, steps, languageClient, missingExtensions, globalStatePath, swiftExtension, failingSettings, limitMs }) {
+function runChild({ root, statePath, steps, languageClient, missingExtensions, globalStatePath, failingSettings, persistSettings, limitMs }) {
     const events = [];
     let lastActivity = Date.now();
     const record = (type, detail) => {
@@ -182,48 +179,10 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
     let inputs = [];
     // Answers for notices with buttons: a label, or { answer, when } for a notice whose message holds `when`.
     let notices = [];
-    // Notices left open by a `{ pending: true }` answer, each with the way to answer it later.
-    let openNotices = 0;
-    const pendingNotices = [];
-    const never = new Promise(() => {});
     // Extensions that are not there, and who wants to hear when that changes.
     const missing = new Set(missingExtensions || []);
     const extensionListeners = [];
     const failing = new Set(failingSettings || []);
-    // The Swift extension with its public API, where a scenario names one: the folders it holds and who listens for more.
-    const SWIFT_EXTENSION = 'swiftlang.swift-vscode';
-    const swiftFolder = (relativePath) => ({
-        name: path.basename(relativePath) || path.basename(root), relativePath, isRootFolder: relativePath === '',
-        folder: { fsPath: path.join(root, relativePath), scheme: 'file' }
-    });
-    const swift = swiftExtension && { folders: (swiftExtension.folders || []).map(swiftFolder), observers: new Set() };
-    const swiftContext = swift && {
-        get folders() { return swift.folders; },
-        onDidChangeFolders: (listener) => {
-            swift.observers.add(listener);
-            // As the extension itself does: the folders it holds are replayed to a new listener, unawaited and unguarded.
-            for (const folder of swift.folders) { listener({ folder, operation: 'add', workspace: swiftContext }); }
-            return { dispose: () => { swift.observers.delete(listener); } };
-        }
-    };
-    const swiftExports = () => {
-        switch (swiftExtension.context) {
-            case 'none': return { version: '1.0.0' };
-            case 'never': return { waitForWorkspaceContext: () => never };
-            case 'rejects': return { waitForWorkspaceContext: () => Promise.reject(new Error('the workspace context failed to load')) };
-            case 'property': return { workspaceContext: swiftContext };
-            default: return { waitForWorkspaceContext: () => Promise.resolve(swiftContext) };
-        }
-    };
-    const swiftStandIn = swift && {
-        id: SWIFT_EXTENSION,
-        activate: () => {
-            record('swiftExtension', { what: 'activate' });
-            if (swiftExtension.activation === 'never') { return never; }
-            if (swiftExtension.activation === 'rejects') { return Promise.reject(new Error('the Swift extension failed to activate')); }
-            return Promise.resolve(swiftExports());
-        }
-    };
     let stepStart = {};
     const watchers = [];
     const commands = new Map();
@@ -238,7 +197,9 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
         return { manifest: true, managed: contents.split('\n').some((line) => line.trim() === MANAGED_MANIFEST_MARKER) };
     };
     /** Writes or removes the file (or the folder, `removeTree`) an event names, if any, then delivers the event to the live watchers for its glob. */
-    const fire = ({ write, remove, removeTree, glob, event, relative }) => {
+    const fire = ({ write, remove, removeTree, rename, glob, event, relative }) => {
+        // A folder renamed on disk, as a rename or a move leaves it; the events for it are fired by the step's `events`.
+        if (rename) { fs.renameSync(path.join(root, rename.from), path.join(root, rename.to)); }
         if (write) {
             fs.mkdirSync(path.dirname(path.join(root, write.relative)), { recursive: true });
             fs.writeFileSync(path.join(root, write.relative), write.contents);
@@ -261,14 +222,27 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                 },
                 has: () => false,
                 inspect: (key) => ({ key: `${section}.${key}`, globalValue: undefined, workspaceValue: readSettings()[`${section}.${key}`] }),
-                update: async (key, value) => {
+                update: async (key, value, target) => {
                     const setting = `${section}.${key}`;
                     if (failing.has(setting)) {
                         throw new Error('Unable to write into workspace settings. Please open the workspace settings to correct errors/warnings in the file and try again.');
                     }
+                    // VS Code's ConfigurationTarget: Global (1, or true), Workspace (2, or false), WorkspaceFolder (3).
+                    const scope = target === 1 || target === true ? 'user' : target === 3 ? 'folder' : 'workspace';
+                    if (persistSettings && scope === 'workspace') {
+                        const file = path.join(root, '.vscode', 'settings.json');
+                        const settings = readSettings();
+                        if (value === undefined) { delete settings[setting]; } else { settings[setting] = value; }
+                        fs.mkdirSync(path.dirname(file), { recursive: true });
+                        fs.writeFileSync(file, JSON.stringify(settings, null, 4));
+                    }
                     // With whether the root held a Package.swift then, and whose: some settings have to be there before
                     // the generated one appears, also where it takes the place of a manifest VSXcode did not write.
-                    record('setting', { key: setting, ...(value === undefined ? { removed: true } : { value }), ...rootManifestNow() });
+                    record('setting', { key: setting, ...(value === undefined ? { removed: true } : { value }), target: scope, ...rootManifestNow() });
+                    // Only VSXcode-wide settings may go to user level: any other user-level write fails the scenario.
+                    if (scope === 'user' && !USER_LEVEL_SETTINGS.includes(setting)) {
+                        record('threw', { error: `a user-level setting VSXcode may not write: ${setting}` });
+                    }
                 }
             }),
             createFileSystemWatcher: (glob) => {
@@ -329,12 +303,6 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                     const next = notices.shift();
                     const given = next !== null && typeof next === 'object' ? next : { answer: next };
                     const meant = given.when === undefined || String(message).includes(given.when);
-                    if (meant && given.pending) {
-                        // Left open: nobody has answered, and whoever awaits the answer keeps waiting.
-                        openNotices += 1;
-                        record('info', { message: String(message), items: buttons, answer: '(open)' });
-                        return new Promise((resolve) => { pendingNotices.push({ resolve, answer: given.releaseWith }); });
-                    }
                     answer = meant ? given.answer : undefined;
                 }
                 record('info', { message: String(message), items: buttons, answer: answer === undefined ? null : answer });
@@ -398,7 +366,7 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
             }
         },
         extensions: {
-            getExtension: (id) => (missing.has(id) ? undefined : (id === SWIFT_EXTENSION && swiftStandIn) || universal(`extension ${id}`)),
+            getExtension: (id) => (missing.has(id) ? undefined : universal(`extension ${id}`)),
             onDidChange: (listener) => { extensionListeners.push(listener); return disposable; }
         },
         Uri: {
@@ -588,22 +556,6 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                     for (const id of step.appear || []) { missing.delete(id); }
                     for (const id of step.disappear || []) { missing.add(id); }
                     for (const listener of extensionListeners) { listener(); }
-                } else if (step.kind === 'swiftFolder') {
-                    // The Swift extension takes a folder and tells its listeners one after the other, awaiting each as
-                    // its fireEvent does: a listener that waits for a notice's answer shows here as not returned.
-                    const folder = swiftFolder(step.add);
-                    swift.folders.push(folder);
-                    const told = (async () => {
-                        for (const observer of swift.observers) { await observer({ folder, operation: 'add', workspace: swiftContext }); }
-                    })();
-                    const returned = await Promise.race([told.then(() => true), new Promise((resolve) => setTimeout(() => resolve(false), 2000))]);
-                    record('swiftFolder', { added: step.add, listeners: swift.observers.size, returned, openNotices });
-                } else if (step.kind === 'releaseNotices') {
-                    // The user answers the notices that were left open, each as its `releaseWith` says.
-                    const released = pendingNotices.splice(0);
-                    openNotices -= released.length;
-                    for (const notice of released) { notice.resolve(notice.answer); }
-                    record('released', { count: released.length });
                 } else if (step.kind === 'debug') {
                     setDebugSession(step.active);
                 } else if (step.kind === 'prepare') {
@@ -687,7 +639,7 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
 function runSteps(workspace, steps, options = {}) {
     const child = spawnSync(process.execPath, [__filename, '--child', JSON.stringify({
         ...workspace, steps, languageClient: options.languageClient || {}, missingExtensions: options.missingExtensions, globalStatePath: options.globalStatePath,
-        swiftExtension: options.swiftExtension, failingSettings: options.failingSettings,
+        failingSettings: options.failingSettings, persistSettings: options.persistSettings,
         // The run ends itself before the limit below, which only holds for a run that can't.
         limitMs: (options.timeoutMs || 240000) - 10000
     })], {

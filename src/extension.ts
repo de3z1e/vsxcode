@@ -61,7 +61,8 @@ import { XcodeBuildTaskProvider, TASK_TYPE } from './providers/taskProvider';
 import { editorBuildCommandLine, editorListingCommandLine } from './generators/buildTasks';
 import { UserActivity } from './utils/userActivity';
 import { resolveProductName } from './utils/productName';
-import { SWIFT_EXTENSION_ID, restoreSwiftExtensionServer, swiftExtensionWatchWanted, watchSwiftExtension } from './providers/swiftExtensionWatch';
+import { EXCLUSIONS_KEY, EXCLUSIONS_SECTION, EXCLUSIONS_STATE_KEY, SWIFT_EXTENSION_ID, planExclusions, planRemoval, wantedEntries } from './utils/swiftExtensionExclusions';
+import type { ExclusionsPlan } from './utils/swiftExtensionExclusions';
 import { XcodeDebugConfigProvider } from './providers/debugConfigProvider';
 import { SidebarProvider, autoConfigureBuildTasks, promptXcodeFirstLaunch } from './providers/sidebarProvider';
 import { XCTestController } from './providers/testController';
@@ -70,7 +71,7 @@ import { decideLanguageMode, probeLanguageToolchain, rootManifest } from './util
 import type { LanguageMode, LanguageModeDecision, LanguageToolchain } from './utils/languageMode';
 import { updateBuildSetting } from './writers/projectEdit';
 import { createSwiftFileWatcher, reconcileSwiftFiles } from './sync/swiftFileSync';
-import { canonicalPath, enqueueWrite } from './sync/pbxprojSync';
+import { OPAQUE_DIR_EXTENSIONS, RECONCILE_SKIP_DIRS, canonicalPath, enqueueWrite, walkTargetDirectory } from './sync/pbxprojSync';
 import { createDataModelWatcher, reconcileDataModels } from './sync/dataModelSync';
 import { SwiftFormatProvider } from './providers/swiftFormatProvider';
 import { CodeQualityWebviewProvider } from './providers/codeQualityWebviewProvider';
@@ -133,8 +134,8 @@ function currentDestinationType(workspaceState: vscode.Memento): DestinationType
 const SWIFT_EXTENSION_NOTICE_KEY = 'swiftExtensionNoticeDismissed';
 /** Says once per window that package mode has no language server without the Swift extension; set at activation, where the global state is. */
 let noteSwiftExtensionMissing: () => void = () => undefined;
-/** Removes the entry with which VSXcode turned the Swift extension's server off in in-memory mode; set at activation, where the workspace state is. */
-let restoreSwiftServer: (logger: (message: string) => void) => Promise<boolean> = async () => false;
+/** Removes the entries with which VSXcode kept the Swift extension off the workspace's packages; set at activation, where the workspace state is. */
+let removeSwiftExclusionsFor: (logger: (message: string) => void) => Promise<void> = async () => undefined;
 /** Workspace state: the notice about a kept manifest was shown in this workspace. */
 const KEPT_MANIFEST_NOTICE_KEY = 'keptManifestNoticeShown';
 /** Says that the root's manifest is kept: once per window in the log, once per workspace in a notice; set at activation, where the workspace state is. */
@@ -257,9 +258,10 @@ async function configureSourceKitLSP(dest: DestinationType, platforms: Deploymen
         await write('swift.sourcekit-lsp', 'serverArguments', serverOwn.length > 0 ? serverOwn : undefined);
     }
 
-    // Last, so the server the removal starts reads the arguments above; no restart then: one meeting a client still starting fails.
-    const turnedOn = await restoreSwiftServer(logger);
-    if (changed && !turnedOn) {
+    // After the arguments: the entries VSXcode wrote in in-memory mode would take the local packages' files from this
+    // server, the only one here. Removing one starts or restarts nothing, so the restart follows the arguments alone.
+    await removeSwiftExclusionsFor(logger);
+    if (changed) {
         restartSourceKitLSP(logger);
     }
 }
@@ -1396,7 +1398,6 @@ export function activate(context: vscode.ExtensionContext): void {
             }
         });
     };
-    restoreSwiftServer = (logger) => restoreSwiftExtensionServer(context.workspaceState, logger);
     // Not awaited: the command its button runs queues behind the generation that showed it.
     let manifestKeptSaid = false;
     noteManifestKept = (): void => {
@@ -1414,27 +1415,98 @@ export function activate(context: vscode.ExtensionContext): void {
             }
         });
     };
-    // In-memory mode: the watch for the Swift extension's second language server, begun once VSXcode's client runs, never awaited.
-    let swiftExtensionWatch: vscode.Disposable | undefined;
-    let swiftExtensionWatched = false;
     /** Whether VSXcode's own client runs: from a start that succeeded until a start fails or the mode ends. */
     let ownClientRuns = false;
     /** The editor's folders of workspaces no longer opened are looked for once in a window. */
     let unusedTreesLookedFor = false;
-    const watchSwiftExtensionServer = (): void => {
-        swiftExtensionWatch?.dispose();
-        swiftExtensionWatched = true;
-        // The notice's first choice turns the Swift extension's server off: only while VSXcode's own answers.
-        swiftExtensionWatch = swiftExtensionWatchWanted(context.workspaceState)
-            ? watchSwiftExtension(context.workspaceState, log, () => ownClientRuns)
-            : undefined;
+    // Beside the start and never awaited by it; one pass at a time.
+    let exclusionsChain: Promise<void> = Promise.resolve();
+    let exclusionsWarned = false;
+    const leftOutSaid = new Set<string>();
+    const writeExclusions = async (plan: ExclusionsPlan, logger: (message: string) => void): Promise<boolean> => {
+        try {
+            await vscode.workspace.getConfiguration(EXCLUSIONS_SECTION).update(EXCLUSIONS_KEY, plan.next, vscode.ConfigurationTarget.Workspace);
+            return true;
+        } catch (error) {
+            const reason = (error as { message?: string }).message || String(error);
+            logger(`[swift-extension] could not write ${EXCLUSIONS_SECTION}.${EXCLUSIONS_KEY}: ${reason}`);
+            if (!exclusionsWarned) {
+                exclusionsWarned = true;
+                void vscode.window.showWarningMessage(`VSXcode could not keep the Swift extension off this workspace's packages. ${reason}`);
+            }
+            return false;
+        }
     };
-    const endSwiftExtensionWatch = (): void => {
-        swiftExtensionWatch?.dispose();
-        swiftExtensionWatch = undefined;
-        swiftExtensionWatched = false;
+    const rememberExclusions = async (entries: readonly string[]): Promise<void> => {
+        await context.workspaceState.update(EXCLUSIONS_STATE_KEY, entries.length > 0 ? [...entries] : undefined);
     };
-    context.subscriptions.push({ dispose: endSwiftExtensionWatch });
+    const remembered = (): string[] => context.workspaceState.get<string[]>(EXCLUSIONS_STATE_KEY) ?? [];
+    const workspaceExclusions = (): unknown => vscode.workspace.getConfiguration(EXCLUSIONS_SECTION).inspect<unknown>(EXCLUSIONS_KEY)?.workspaceValue;
+    /** Brings VSXcode's entries to the package folders there are, while its own client runs beside the Swift extension. */
+    const syncSwiftExclusions = (why: string): Promise<void> => {
+        exclusionsChain = exclusionsChain.then(async () => {
+            const due = (): boolean => languageMode === 'in-memory' && ownClientRuns && workspaceManaged && vscode.extensions.getExtension(SWIFT_EXTENSION_ID) !== undefined;
+            if (!due()) { return; }
+            const manifests = await walkTargetDirectory(projectRoot, (name, isDirectory) => !isDirectory && name === 'Package.swift');
+            // Read again after the walk: the mode can have ended, or the start failed, meanwhile.
+            if (!due()) { return; }
+            const { entries, leftOut } = wantedEntries(projectRoot, manifests.map((file) => path.relative(projectRoot, path.dirname(file))));
+            for (const { folder, why: reason } of leftOut) {
+                if (!leftOutSaid.has(folder)) {
+                    leftOutSaid.add(folder);
+                    log(`[swift-extension] no ${EXCLUSIONS_KEY} entry for ${folder}: ${reason}`);
+                }
+            }
+            const plan = planExclusions(workspaceExclusions(), remembered(), entries);
+            if (plan.changed && !(await writeExclusions(plan, log))) { return; }
+            await rememberExclusions(plan.remembered);
+            if (plan.changed) {
+                log(`[swift-extension] ${why}: the Swift extension is kept off the workspace's packages${plan.added.length > 0 ? `, added ${plan.added.join(', ')}` : ''}${plan.removed.length > 0 ? `, removed ${plan.removed.join(', ')}` : ''}`);
+            }
+        }).catch((error) => log(`[swift-extension] ${(error as { message?: string }).message || String(error)}`));
+        return exclusionsChain;
+    };
+    /** Takes VSXcode's entries out again: its own client no longer runs here, and in package mode they take the local packages' files from the only server. */
+    const removeSwiftExclusions = (why: string, logger: (message: string) => void = log): Promise<void> => {
+        exclusionsChain = exclusionsChain.then(async () => {
+            const mine = remembered();
+            if (mine.length === 0 || !vscode.extensions.getExtension(SWIFT_EXTENSION_ID)) { return; }
+            const plan = planRemoval(workspaceExclusions(), mine);
+            if (plan.changed && !(await writeExclusions(plan, logger))) { return; }
+            await rememberExclusions(plan.remembered);
+            if (plan.changed) {
+                logger(`[swift-extension] ${why}: removed the ${EXCLUSIONS_KEY} entries VSXcode wrote (${plan.removed.join(', ')})`);
+            }
+        }).catch((error) => logger(`[swift-extension] ${(error as { message?: string }).message || String(error)}`));
+        return exclusionsChain;
+    };
+    removeSwiftExclusionsFor = (logger) => removeSwiftExclusions('package mode', logger);
+    // A Package.swift that comes or goes, or a folder created or deleted as a whole (a rename or move), brings one walk.
+    let exclusionsTimer: ReturnType<typeof setTimeout> | undefined;
+    let exclusionsSince: number | undefined;
+    const packageFoldersMayHaveChanged = (changedPath: string, kind: 'created' | 'changed' | 'deleted'): void => {
+        if (kind === 'changed' || languageMode !== 'in-memory') { return; }
+        const parts = path.relative(projectRoot, changedPath).split(path.sep);
+        if (parts[0] === '..' || parts.some((part) => part.startsWith('.') || RECONCILE_SKIP_DIRS.has(part) || OPAQUE_DIR_EXTENSIONS.has(path.extname(part).toLowerCase()))) { return; }
+        const name = parts[parts.length - 1];
+        let folder = false;
+        if (kind === 'created') {
+            try { folder = fs.statSync(changedPath).isDirectory(); } catch { folder = false; }
+        } else {
+            // A deleted folder can't be told from a file: one without an extension counts.
+            folder = path.extname(name) === '';
+        }
+        if (name !== 'Package.swift' && !folder) { return; }
+        const now = Date.now();
+        exclusionsSince ??= now;
+        if (exclusionsTimer) { clearTimeout(exclusionsTimer); }
+        exclusionsTimer = setTimeout(() => {
+            exclusionsTimer = undefined;
+            exclusionsSince = undefined;
+            void syncSwiftExclusions('a package folder came or went');
+        }, Math.max(0, Math.min(300, exclusionsSince + 2000 - now)));
+    };
+    context.subscriptions.push({ dispose: () => { if (exclusionsTimer) { clearTimeout(exclusionsTimer); } } });
     // The gated regeneration, so a workspace VSXcode doesn't manage stays untouched; it writes the settings too.
     let swiftExtensionThere = vscode.extensions.getExtension(SWIFT_EXTENSION_ID) !== undefined;
     context.subscriptions.push(vscode.extensions.onDidChange(() => {
@@ -1444,9 +1516,9 @@ export function activate(context: vscode.ExtensionContext): void {
         if (appeared && languageMode === 'package') {
             log('[sourcekit-lsp] the Swift extension is there now: generating the package and its settings again');
             regeneratePackageSwift('[swift-extension]');
-        } else if (appeared && languageMode === 'in-memory' && swiftExtensionWatched) {
-            // An extension that was missing brings a new API to watch.
-            watchSwiftExtensionServer();
+        } else if (appeared && languageMode === 'in-memory') {
+            // Its setting can be written only now that the extension is there.
+            void syncSwiftExclusions('the Swift extension is there now');
         }
     }));
 
@@ -1581,6 +1653,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const swiftPMProjects = createSwiftPMProjects({
         projectRoot,
         store: context.workspaceState,
+        swiftExtensionThere: () => vscode.extensions.getExtension(SWIFT_EXTENSION_ID) !== undefined,
         workspaceSettingsFile: () => {
             const workspaceFile = vscode.workspace.workspaceFile;
             return workspaceFile && workspaceFile.scheme === 'file'
@@ -1669,6 +1742,7 @@ export function activate(context: vscode.ExtensionContext): void {
             const watcher = vscode.workspace.createFileSystemWatcher('**/*');
             const report = (kind: 'created' | 'changed' | 'deleted') => (uri: vscode.Uri): void => {
                 void languageSupport?.then((running) => running?.diskChanged(uri.fsPath, kind));
+                packageFoldersMayHaveChanged(uri.fsPath, kind);
             };
             diskWatcher = vscode.Disposable.from(
                 watcher, watcher.onDidCreate(report('created')), watcher.onDidChange(report('changed')), watcher.onDidDelete(report('deleted'))
@@ -1695,6 +1769,12 @@ export function activate(context: vscode.ExtensionContext): void {
             await followStart(start, 'could not start');
             return;
         }
+        // Over a kept manifest no settings pass runs, which would take out the entries an in-memory window wrote here.
+        let projectText: string | undefined;
+        try { projectText = projectFile ? fs.readFileSync(definitionFileOf(path.join(projectRoot, projectFile)).path, 'utf8') : undefined; } catch { projectText = undefined; }
+        if (keepsRootManifest(projectRoot, projectText)) {
+            void removeSwiftExclusions('package mode over a Package.swift VSXcode did not write');
+        }
         // A Generate command can switch the workspace to keep while build tasks are configured, so the run checks again.
         await generatePackageSwift(projectRoot, 'Debug', true, currentDestinationType(context.workspaceState), log, { onlyIf: () => workspaceManaged }).catch(() => {});
     })();
@@ -1717,7 +1797,7 @@ export function activate(context: vscode.ExtensionContext): void {
         void followStart(beginLanguageSupport(toolchain), 'could not start');
     };
 
-    /** Watches the Swift extension once a start succeeds (outside the start, since the watch may never settle); tells the user of one that fails. */
+    /** Keeps the Swift extension off the packages once a start succeeds, beside the start; tells the user of one that fails. */
     async function followStart(start: Promise<LanguageSupport>, what: string): Promise<void> {
         let failure: { error: unknown } | undefined;
         try {
@@ -1733,9 +1813,7 @@ export function activate(context: vscode.ExtensionContext): void {
             return;
         }
         ownClientRuns = true;
-        if (!swiftExtensionWatched) {
-            watchSwiftExtensionServer();
-        }
+        void syncSwiftExclusions('the language support started');
         if (!unusedTreesLookedFor) {
             unusedTreesLookedFor = true;
             // Beside everything else: nothing waits for it.
@@ -1754,7 +1832,8 @@ export function activate(context: vscode.ExtensionContext): void {
     function languageSupportFailed(error: unknown, what: string): void {
         const reason = (error as { message?: string }).message || String(error);
         ownClientRuns = false;
-        endSwiftExtensionWatch();
+        // The Swift extension's server is then the only one that can answer for the packages.
+        void removeSwiftExclusions(`the language support ${what}`);
         log(`[language] VSXcode's language support ${what}: ${reason}`);
         void vscode.window.showWarningMessage(
             `VSXcode's language support ${what}: ${reason}. Try again, or generate Package.swift to use the Swift extension's language server instead.`,
@@ -1778,7 +1857,7 @@ export function activate(context: vscode.ExtensionContext): void {
         ownClientRuns = false;
         diskWatcher?.dispose();
         diskWatcher = undefined;
-        endSwiftExtensionWatch();
+        void removeSwiftExclusions(`in-memory mode ends: ${why}`);
         log(`[language] in-memory mode ends: ${why}`);
         await (await running)?.stop().catch((error) => log(`[language] stopping failed: ${(error as { message?: string }).message || String(error)}`));
         return true;

@@ -48,6 +48,8 @@ export interface SwiftPMProjectsOptions {
     store: ChoiceStore;
     /** The file VS Code writes workspace settings to: `.vscode/settings.json`, or the open `.code-workspace` file. */
     workspaceSettingsFile(): string;
+    /** Whether the Swift extension is there: in in-memory mode VSXcode then writes its entries into the workspace's settings. */
+    swiftExtensionThere?(): boolean;
     /** Shows the choice; resolves to the chosen option, or undefined when the dialog is dismissed. */
     ask(prompt: SwiftPMProjectPrompt): PromiseLike<SwiftPMProjectChoice | undefined>;
     log(message: string): void;
@@ -61,11 +63,12 @@ export interface SwiftPMProjectDecision {
 
 /**
  * The files VSXcode may change in a workspace by itself, limited to those that exist; the project's is whichever
- * definition file it holds. Only package mode generates `Package.swift` and writes SourceKit-LSP settings.
+ * definition file it holds. Only package mode generates `Package.swift` and writes SourceKit-LSP settings; in in-memory
+ * mode the workspace's settings get the entries that keep the Swift extension off the packages, where it is there.
  */
-export function filesVSXcodeChanges(projectRoot: string, projectFile: string, workspaceSettingsFile: string, mode: LanguageMode): string[] {
+export function filesVSXcodeChanges(projectRoot: string, projectFile: string, workspaceSettingsFile: string, mode: LanguageMode, swiftExtensionThere = false): string[] {
     return [
-        ...(mode === 'package' ? [path.join(projectRoot, 'Package.swift'), workspaceSettingsFile] : []),
+        ...(mode === 'package' ? [path.join(projectRoot, 'Package.swift'), workspaceSettingsFile] : swiftExtensionThere ? [workspaceSettingsFile] : []),
         path.join(projectRoot, '.vscode', '.swift-format'),
         ...Object.values(PROJECT_FILE_NAMES).map((name) => path.join(projectRoot, projectFile, name))
     ].filter((file) => fs.existsSync(file));
@@ -134,7 +137,7 @@ export function createSwiftPMProjects(options: SwiftPMProjectsOptions): SwiftPMP
                 return { outcome: 'full', backups: [] };
             }
 
-            const listed = filesVSXcodeChanges(projectRoot, projectFile, options.workspaceSettingsFile(), asked);
+            const listed = filesVSXcodeChanges(projectRoot, projectFile, options.workspaceSettingsFile(), asked, options.swiftExtensionThere?.() ?? false);
             const choice = await options.ask({
                 projectFile,
                 mode: asked,
@@ -148,7 +151,7 @@ export function createSwiftPMProjects(options: SwiftPMProjectsOptions): SwiftPMP
             const backups: string[] = [];
             if (choice === 'full') {
                 // Listed again: the dialog can stay open while files come and go.
-                for (const file of filesVSXcodeChanges(projectRoot, projectFile, options.workspaceSettingsFile(), asked)) {
+                for (const file of filesVSXcodeChanges(projectRoot, projectFile, options.workspaceSettingsFile(), asked, options.swiftExtensionThere?.() ?? false)) {
                     backups.push(await backUpFile(file));
                 }
             }

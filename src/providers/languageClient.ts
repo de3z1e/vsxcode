@@ -52,8 +52,8 @@ const DISK_QUIET_MS = 300;
 const DISK_CAP_MS = 2000;
 /** When the active document is named to the server again after a change notice, unless a prepare request came meanwhile. */
 const LOOK_AGAIN_MS = [250, 1000];
-/** What a build's output for the editor doesn't depend on: changes there don't make it older. */
-const NOT_BUILD_INPUT_FOLDERS: ReadonlySet<string> = new Set(['.git', 'xcuserdata']);
+/** What a build's output for the editor doesn't depend on: changes there don't make it older (xcodebuild reads none of VS Code's settings, tasks or launch files). */
+const NOT_BUILD_INPUT_FOLDERS: ReadonlySet<string> = new Set(['.git', 'xcuserdata', '.vscode']);
 const NOT_BUILD_INPUT_FILES: ReadonlySet<string> = new Set(['.DS_Store']);
 
 /** Whether a changed path is in an asset catalog or is a string catalog, from which Xcode generates Swift sources. */

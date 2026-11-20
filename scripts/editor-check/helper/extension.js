@@ -324,6 +324,18 @@ async function runSteps(root, check, startedAt) {
                         .filter((match) => match && Number(match[2]) === process.pid && new RegExp(`${NAME}( |$)`).test(match[3]))
                         .map((match) => match[3].slice(match[3].indexOf(NAME) + NAME.length).trim());
                     if (step.atLeast) { await until(() => read().length >= step.atLeast, step.timeoutMs || 30000); }
+                    if (step.withWorkspaceArguments) {
+                        // Until every one carries the workspace's swift.buildArguments as this extension host sees them: a
+                        // server the Swift extension restarts for changed arguments replaces the one before a moment later.
+                        const wanted = () => {
+                            const given = vscode.workspace.getConfiguration('swift').get('buildArguments');
+                            return Array.isArray(given) ? given.join(' ') : '';
+                        };
+                        await until(() => {
+                            const found = read();
+                            return found.length >= (step.atLeast || 1) && found.every((line) => line.includes(wanted()));
+                        }, step.timeoutMs || 30000);
+                    }
                     result.servers = read();
                     break;
                 }

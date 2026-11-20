@@ -227,7 +227,7 @@ export const RECONCILE_SKIP_DIRS = new Set([
 ]);
 
 // Directories that are opaque bundles rather than source trees — never descend into them.
-const OPAQUE_DIR_EXTENSIONS = new Set([
+export const OPAQUE_DIR_EXTENSIONS: ReadonlySet<string> = new Set([
     ...SPM_RESOURCE_DIR_EXTENSIONS,
     '.xcodeproj', '.xcworkspace', '.framework', '.app'
 ]);
