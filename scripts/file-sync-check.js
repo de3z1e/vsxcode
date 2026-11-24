@@ -599,6 +599,15 @@ const barUnderMyApp = {
     xcproj: (text) => jsonMovedToMyApp(text, JSON_LINE.bar, 'Views/Bar.swift')
 };
 
+/** The `MyApp` group with another folder's path, so target MyApp has no folder of its name. */
+const APP_FOLDER_RENAMED = {
+    pbxproj: (text) => replaceOnce(text, '\t\t\tpath = MyApp;\n', '\t\t\tpath = "MyApp Framework";\n'),
+    xcproj: (text) => replaceOnce(text, '      "path": "MyApp",\n', '      "path": "MyApp Framework",\n')
+};
+
+/** The Store model taken out of its group, so the index can't place it (the JSON format's tree can't hold such an element). */
+const STORE_DETACHED = (text) => replaceOnce(text, '\t\t\t\tAA0000000000000000000120 /* Store.xcdatamodeld */,\n', '');
+
 /** The Services group repeating a key, which Xcode reads (the first wins) and VSXcode's JSON writer declines to edit. */
 const SERVICES_REPEATS_A_KEY = {
     pbxproj: (text) => text,
@@ -1482,6 +1491,62 @@ const SCENARIOS = [
         },
         result: { added: 0, updated: 0, removed: 1 },
         changes: { models: { [STORE]: null } }
+    },
+    {
+        name: 'reconcile keeps a model whose bundle lies outside every folder named after a target',
+        project: APP_FOLDER_RENAMED,
+        run: (s) => {
+            s.move('MyApp', 'MyApp Framework');
+            return reconcileDataModels(s.root, s.log);
+        },
+        result: { added: 0, updated: 0, removed: 0 },
+        logExcludes: ['reconcile: removed'],
+        textUnchanged: true
+    },
+    {
+        name: "a bundle of a model's name deleted elsewhere leaves the model, outside the folders named after targets",
+        project: APP_FOLDER_RENAMED,
+        run: (s) => {
+            s.move('MyApp', 'MyApp Framework');
+            s.writeModel('Elsewhere/Store.xcdatamodeld', 'Store.xcdatamodel');
+            s.remove('Elsewhere/Store.xcdatamodeld');
+            s.fire('delete', 'Elsewhere/Store.xcdatamodeld');
+        },
+        logExcludes: ['Removed Store.xcdatamodeld'],
+        textUnchanged: true
+    },
+    {
+        name: 'reconcile keeps a model whose bundle moved, while closed, into a folder not named after a target',
+        run: (s) => {
+            s.move(STORE, 'Elsewhere/Store.xcdatamodeld');
+            return reconcileDataModels(s.root, s.log);
+        },
+        result: { added: 0, updated: 0, removed: 0 },
+        logIncludes: ['a bundle of its name lies at Elsewhere/Store.xcdatamodeld'],
+        textUnchanged: true
+    },
+    {
+        name: "reconcile keeps a model whose place in the project can't be resolved",
+        formats: ['pbxproj'],
+        project: STORE_DETACHED,
+        run: (s) => {
+            s.remove(STORE);
+            return reconcileDataModels(s.root, s.log);
+        },
+        result: { added: 0, updated: 0, removed: 0 },
+        logIncludes: ["its place in the project can't be resolved"],
+        textUnchanged: true
+    },
+    {
+        name: "a deleted model whose place in the project can't be resolved stays registered",
+        formats: ['pbxproj'],
+        project: STORE_DETACHED,
+        run: (s) => {
+            s.remove(STORE);
+            s.fire('delete', STORE);
+        },
+        logIncludes: ["its place in the project can't be resolved"],
+        textUnchanged: true
     },
     {
         name: 'a declined add leaves the rest of its batch to land',

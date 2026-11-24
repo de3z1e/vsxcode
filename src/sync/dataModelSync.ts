@@ -103,7 +103,7 @@ async function findBundlesOnDisk(mappings: TargetDirectoryMapping[]): Promise<st
 
 // ── Matching pbxproj entries to disk ─────────────────────
 
-/** Absolute on-disk path per XCVersionGroup; unresolvable groups are left out rather than guessed at, since a wrong path here would look like a deleted model. */
+/** Absolute on-disk path per XCVersionGroup; unresolvable groups are left out rather than guessed at, since a wrong path here would match or re-home the wrong model. */
 function resolveVersionGroupPaths(
     rootPath: string,
     pbxContents: string,
@@ -183,6 +183,23 @@ function registrationMatchesDisk(
     return registered.currentName === bundle.currentVersionName &&
         registered.names.length === bundle.versionNames.length &&
         registered.names.every((name) => bundle.versionNames.includes(name));
+}
+
+/** Where the project places a registered model, as the build graph does (every source tree); undefined where the index can't place it. */
+function modelPlace(pbxContents: string, rootPath: string, versionGroupId: string): string | undefined {
+    const index = readProject(pbxContents);
+    return typeof index === 'string' ? undefined : resolvedPath(index, versionGroupId, rootPath);
+}
+
+/** Why a model missing from its place stays registered, undefined when it may go: a stale entry fails the build visibly, a wrongly removed model only at run time. */
+function keptBecause(rootPath: string, bundleName: string, place: string | undefined, elsewhere: readonly string[]): string | undefined {
+    if (place === undefined) {
+        return "its place in the project can't be resolved";
+    }
+    const other = elsewhere.find((bundlePath) => path.basename(bundlePath) === bundleName);
+    return other
+        ? `it is gone from ${path.relative(rootPath, place)}, but a bundle of its name lies at ${path.relative(rootPath, other)}`
+        : undefined;
 }
 
 /** The group standing for the bundle's folder; undefined when there's none or the project can't be read. */
@@ -341,10 +358,16 @@ export function createDataModelWatcher(
             // Not registered, or ambiguous by name — leave the project alone.
             if (!versionGroup) { return mapping !== null; }
 
-            // A same-named bundle still on disk is a move, not a deletion; the create event re-homes it.
-            const remaining = await findBundlesOnDisk(mappings);
-            if (remaining.some((p) => path.basename(p) === bundleName)) {
-                log(`${LOG_PREFIX} ${bundleName} still on disk elsewhere, keeping registration`);
+            // The deleted bundle may be another of the model's name; one of its name elsewhere is a move the create event re-homes.
+            const modelName = versionGroupBaseName(versionGroup) ?? bundleName;
+            const place = modelPlace(pbxContents, rootPath, versionGroup.id);
+            if (place !== undefined && await pathExists(place)) {
+                log(`${LOG_PREFIX} ${modelName} is still where the project places it, keeping registration`);
+                return true;
+            }
+            const kept = keptBecause(rootPath, modelName, place, place === undefined ? [] : await walkDataModelBundles(rootPath));
+            if (kept) {
+                log(`${LOG_PREFIX} ${modelName} left registered: ${kept}`);
                 return true;
             }
 
@@ -430,20 +453,28 @@ export async function reconcileDataModels(
         if (mappings.length === 0) { return none; }
 
         const bundlesOnDisk = await findBundlesOnDisk(mappings);
-        const pathsOnDisk = new Set(bundlesOnDisk);
-        const namesOnDisk = new Set(bundlesOnDisk.map((bundlePath) => path.basename(bundlePath)));
 
         // ── Remove XCVersionGroups whose bundle is gone ──
-        // The name check keeps an unresolvable group tree from being read as a deletion.
+        // Places come from the text as read, before any removal edits it.
         // Each model's line waits for the write, so a write that doesn't land claims nothing.
         const notes: string[] = [];
         let removed = 0;
         const index = indexVersionGroups(rootPath, pbxContents);
+        const places = new Map(index.versionGroups.map((versionGroup) => [versionGroup.id, modelPlace(pbxContents, rootPath, versionGroup.id)]));
+        let elsewhere: string[] | undefined;
         for (const versionGroup of index.versionGroups) {
             const bundleName = versionGroupBaseName(versionGroup);
             if (!bundleName) { continue; }
-            const resolvedPath = index.paths.get(versionGroup.id);
-            if ((resolvedPath && pathsOnDisk.has(resolvedPath)) || namesOnDisk.has(bundleName)) {
+            const place = places.get(versionGroup.id);
+            if (place !== undefined && await pathExists(place)) {
+                continue;
+            }
+            if (place !== undefined) {
+                elsewhere ??= await walkDataModelBundles(rootPath);
+            }
+            const kept = keptBecause(rootPath, bundleName, place, elsewhere ?? []);
+            if (kept) {
+                log(`${LOG_PREFIX} reconcile: ${bundleName} left registered: ${kept}`);
                 continue;
             }
             const result = removeDataModelFromPbxproj(pbxContents, versionGroup.id, log);
