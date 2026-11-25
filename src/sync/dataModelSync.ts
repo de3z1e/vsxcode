@@ -19,7 +19,8 @@ import {
     createOperationScheduler,
     enqueueWrite,
     findMappingForFile,
-    isUnderSynchronizedRoot,
+    isInSynchronizedFolder,
+    synchronizedFolders,
     walkTargetDirectory
 } from './pbxprojSync';
 import type { TargetDirectoryMapping } from './pbxprojSync';
@@ -189,6 +190,22 @@ function registrationMatchesDisk(
 function modelPlace(pbxContents: string, rootPath: string, versionGroupId: string): string | undefined {
     const index = readProject(pbxContents);
     return typeof index === 'string' ? undefined : resolvedPath(index, versionGroupId, rootPath);
+}
+
+/** Bundles in a synchronized folder with no model registered at their own place, from the text as read; a model registered there keeps its versions refreshed. */
+function bundlesLeftToXcode(pbxContents: string, rootPath: string, mappings: readonly TargetDirectoryMapping[]): (bundlePath: string) => boolean {
+    const index = readProject(pbxContents);
+    const readable = typeof index === 'string' ? undefined : index;
+    const folders = synchronizedFolders(readable, rootPath, mappings, canonicalPath);
+    const registered = new Set<string>();
+    for (const { id } of readable?.objectsOfIsa('XCVersionGroup') ?? []) {
+        const place = modelPlace(pbxContents, rootPath, id);
+        if (place !== undefined) { registered.add(canonicalPath(place)); }
+    }
+    return (bundlePath) => {
+        const bundle = canonicalPath(bundlePath);
+        return isInSynchronizedFolder(bundle, folders) && !registered.has(bundle);
+    };
 }
 
 /** Why a model missing from its place stays registered, undefined when it may go: a stale entry fails the build visibly, a wrongly removed model only at run time. */
@@ -383,9 +400,9 @@ export function createDataModelWatcher(
             return false; // Not in a known target directory
         }
 
-        // Bundles under a synchronized root group are auto-discovered by Xcode.
-        if (isUnderSynchronizedRoot(bundlePath, mapping)) {
-            log(`${LOG_PREFIX} ${bundleName} under synchronized group in ${mapping.targetName}, skipping`);
+        // Xcode compiles what lies in a synchronized folder through the folder; true still regenerates Package.swift.
+        if (bundlesLeftToXcode(pbxContents, rootPath, mappings)(bundlePath)) {
+            log(`${LOG_PREFIX} ${bundleName} is in a synchronized folder, which Xcode manages; skipping`);
             return true;
         }
 
@@ -453,6 +470,7 @@ export async function reconcileDataModels(
         if (mappings.length === 0) { return none; }
 
         const bundlesOnDisk = await findBundlesOnDisk(mappings);
+        const leftToXcode = bundlesLeftToXcode(pbxContents, rootPath, mappings);
 
         // ── Remove XCVersionGroups whose bundle is gone ──
         // Places come from the text as read, before any removal edits it.
@@ -489,7 +507,7 @@ export async function reconcileDataModels(
         let updated = 0;
         for (const bundlePath of bundlesOnDisk) {
             const mapping = findMappingForFile(bundlePath, mappings);
-            if (!mapping || isUnderSynchronizedRoot(bundlePath, mapping)) { continue; }
+            if (!mapping || leftToXcode(bundlePath)) { continue; }
 
             // Run against the accumulating contents so each pass sees the last one's edits.
             const outcome = await registerBundle(rootPath, pbxContents, bundlePath, mapping, log);

@@ -98,8 +98,9 @@ src/
 │                                  elements' paths in one pass), moveElement and addGroupPath on one read;
 │                                  ID generation
 ├── sync/
-│   ├── pbxprojSync.ts           — Shared sync infrastructure: target-directory mapping,
-│   │                              on-disk path form (canonicalPath), serialized write queue, Swift batch
+│   ├── pbxprojSync.ts           — Shared sync infrastructure: target-directory mapping, the project's
+│   │                              synchronized folders (no sync adds there), on-disk path form
+│   │                              (canonicalPath), serialized write queue, Swift batch
 │   │                              scheduler with its path and folder filters, per-path debouncer (Core Data),
 │   │                              bundle-aware directory walker
 │   ├── swiftFileSync.ts         — FileSystemWatchers for *.swift and for folders feeding batches decided by

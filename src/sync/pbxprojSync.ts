@@ -5,7 +5,8 @@ import * as fs from 'fs';
 
 import { parseNativeTargets, isTestTarget, parseBuildPhaseIds } from '../parsers/targets';
 import { parseGroups, findMainGroupId, resolveGroupForPath, buildGroupDirectories } from '../parsers/groups';
-import { isBundleName } from '../parsers/projectIndex';
+import { isBundleName, resolvedPath } from '../parsers/projectIndex';
+import type { ProjectIndex } from '../parsers/projectIndex';
 import { SPM_RESOURCE_DIR_EXTENSIONS } from '../types/constants';
 import { determineTargetPath } from '../utils/path';
 
@@ -71,9 +72,32 @@ export function buildTargetMappings(
     return mappings;
 }
 
-/** Whether a file lives under one of the target's synchronized root groups, which Xcode 16+ auto-discovers — those must not get explicit pbxproj refs. */
-export function isUnderSynchronizedRoot(filePath: string, mapping: TargetDirectoryMapping): boolean {
-    return mapping.synchronizedRoots.some((dir) => filePath.startsWith(dir + path.sep));
+/**
+ * Every PBXFileSystemSynchronizedRootGroup's folder plus the mappings' roots (for one outside the group tree), through
+ * `canonical`. Xcode compiles what lies there through the folder whichever target lists it, or none, so no entry belongs there.
+ */
+export function synchronizedFolders(
+    index: ProjectIndex | undefined,
+    rootPath: string,
+    mappings: readonly TargetDirectoryMapping[],
+    canonical: (target: string) => string
+): string[] {
+    const folders = new Set<string>();
+    for (const mapping of mappings) {
+        for (const root of mapping.synchronizedRoots) { folders.add(canonical(root)); }
+    }
+    if (index) {
+        for (const { id } of index.objectsOfIsa('PBXFileSystemSynchronizedRootGroup')) {
+            const folder = resolvedPath(index, id, rootPath);
+            if (folder !== undefined) { folders.add(canonical(folder)); }
+        }
+    }
+    return [...folders];
+}
+
+/** Whether a path is one of `folders` or lies inside one, both in the same form. */
+export function isInSynchronizedFolder(filePath: string, folders: readonly string[]): boolean {
+    return folders.some((folder) => filePath === folder || filePath.startsWith(folder + path.sep));
 }
 
 export function findMappingForFile(

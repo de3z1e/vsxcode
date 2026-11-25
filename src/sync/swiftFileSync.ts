@@ -44,7 +44,8 @@ import {
     findMappingForFile,
     isFilteredFolder,
     isFilteredPath,
-    isUnderSynchronizedRoot,
+    isInSynchronizedFolder as isInFolders,
+    synchronizedFolders,
     walkTargetDirectory
 } from './pbxprojSync';
 import type { TargetDirectoryMapping } from './pbxprojSync';
@@ -297,23 +298,17 @@ function groupFolders(pass: SyncPass): Set<string> {
     return pass.groupFolders;
 }
 
-/** Mapped target folders with their subfolders, and each folder a PBXGroup resolves to without its subfolders; never under a synchronized root or in a filtered folder. */
+/** Mapped target folders with their subfolders, and each folder a PBXGroup resolves to without its subfolders; never in a synchronized folder or a filtered folder. */
 function isKnownPlace(pass: SyncPass, filePath: string): boolean {
     if (isFilteredPath(pass.root, filePath)) { return false; }
-    if (pass.mappings.some((mapping) => isUnderSynchronizedRoot(filePath, mapping))) { return false; }
+    if (isInSynchronizedFolder(pass, filePath)) { return false; }
     return findMappingForFile(filePath, pass.mappings) !== null || groupFolders(pass).has(path.dirname(filePath));
 }
 
-/** Whether a path is under a mapping's synchronized root or any PBXFileSystemSynchronizedRootGroup's folder, where an explicit entry would compile the file twice in that root's target. */
+/** Whether a path is in one of the project's synchronized folders (`synchronizedFolders`), which Xcode manages: an explicit entry there would compile the file twice, or give a target a file the folder withholds. */
 function isInSynchronizedFolder(pass: SyncPass, filePath: string): boolean {
-    if (!pass.synchronizedFolders) {
-        pass.synchronizedFolders = pass.index.objectsOfIsa('PBXFileSystemSynchronizedRootGroup')
-            .map(({ id }) => resolvedPath(pass.index, id, pass.root))
-            .filter((folder): folder is string => folder !== undefined)
-            .map(pass.canonical);
-    }
-    return pass.mappings.some((mapping) => isUnderSynchronizedRoot(filePath, mapping)) ||
-        pass.synchronizedFolders.some((folder) => filePath === folder || filePath.startsWith(folder + path.sep));
+    pass.synchronizedFolders ??= synchronizedFolders(pass.index, pass.root, pass.mappings, pass.canonical);
+    return isInFolders(filePath, pass.synchronizedFolders);
 }
 
 /** Runs one logical change; false when a JSON edit declined and undid it, groups it cached included. Always true for a pbxproj. */
@@ -602,7 +597,7 @@ function moveReferences(pass: SyncPass, references: SwiftReference[], destinatio
     return moved;
 }
 
-/** Whether a path can take over a gone file's entry: an existing Swift file that isn't registered and isn't under a synchronized root. */
+/** Whether a path can take over a gone file's entry: an existing Swift file that isn't registered and isn't in a synchronized folder. */
 function pairableDestination(pass: SyncPass, filePath: string): boolean {
     return isSwiftPath(filePath) && !pass.byPath.has(filePath) && statOnce(pass, filePath) !== undefined && !isInSynchronizedFolder(pass, filePath);
 }
@@ -1184,8 +1179,8 @@ export async function reconcileSwiftFiles(
                 const filePath = pass.canonical(found);
                 if (seen.has(filePath) || pass.byPath.has(filePath)) { continue; }
                 seen.add(filePath);
+                if (isInSynchronizedFolder(pass, filePath)) { continue; }
                 const owner = findMappingForFile(filePath, pass.mappings) ?? mapping;
-                if (isUnderSynchronizedRoot(filePath, owner)) { continue; }
                 const fileName = path.basename(filePath);
                 if (hasMissingEntryInTarget(pass, fileName, owner.targetName)) {
                     log(`${LOG_PREFIX} reconcile: ${relativeTo(pass, filePath)} shares its name with a missing ${owner.targetName} entry, leaving it`);

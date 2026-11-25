@@ -608,6 +608,52 @@ const APP_FOLDER_RENAMED = {
 /** The Store model taken out of its group, so the index can't place it (the JSON format's tree can't hold such an element). */
 const STORE_DETACHED = (text) => replaceOnce(text, '\t\t\t\tAA0000000000000000000120 /* Store.xcdatamodeld */,\n', '');
 
+/** The SyncKit folder in no target's list, its exception set lending Lent.swift to target SyncKit, as an app extension's folder often is; the JSON as Xcode converts it. */
+const SYNCKIT_LENDS = {
+    pbxproj: (text) => {
+        let out = replaceOnce(text, '\t\t\tfileSystemSynchronizedGroups = (\n\t\t\t\tAA0000000000000000000400 /* SyncKit */,\n\t\t\t);\n', '');
+        out = replaceOnce(out, '\t\t\tisa = PBXFileSystemSynchronizedRootGroup;\n', '\t\t\tisa = PBXFileSystemSynchronizedRootGroup;\n' +
+            '\t\t\texceptions = (\n\t\t\t\tAA0000000000000000000401 /* PBXFileSystemSynchronizedBuildFileExceptionSet */,\n\t\t\t);\n');
+        return replaceOnce(out, '/* Begin PBXFileSystemSynchronizedRootGroup section */\n',
+            '/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */\n' +
+            '\t\tAA0000000000000000000401 /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {\n' +
+            '\t\t\tisa = PBXFileSystemSynchronizedBuildFileExceptionSet;\n' +
+            '\t\t\tmembershipExceptions = (\n\t\t\t\tLent.swift,\n\t\t\t);\n' +
+            '\t\t\ttarget = AA0000000000000000000480 /* SyncKit */;\n' +
+            '\t\t};\n' +
+            '/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */\n\n' +
+            '/* Begin PBXFileSystemSynchronizedRootGroup section */\n');
+    },
+    xcproj: (text) => replaceOnce(text, '    },\n    { "kind": "folder", "path": "SyncKit", "target-membership": [ "SyncKit" ] },\n    {\n',
+        '    }, {\n      "kind": "folder",\n      "path": "SyncKit",\n      "membership-exceptions": [\n        {\n          "target": "SyncKit",\n' +
+        '          "inclusions": [\n            "Lent.swift",\n          ],\n        },\n      ],\n    }, {\n')
+};
+
+/** SYNCKIT_LENDS with a plain group for the same folder beside it, as earlier versions left one after adding the folder's files. */
+const SYNCKIT_LENDS_BESIDE_A_GROUP = {
+    pbxproj: (text) => {
+        const out = replaceOnce(SYNCKIT_LENDS.pbxproj(text), '\t\t\t\tAA0000000000000000000400 /* SyncKit */,\n\t\t\t\tAA0000000000000000000003 /* Products */,\n',
+            '\t\t\t\tAA0000000000000000000400 /* SyncKit */,\n\t\t\t\tAA0000000000000000000402 /* SyncKit */,\n\t\t\t\tAA0000000000000000000003 /* Products */,\n');
+        return replaceOnce(out, '/* End PBXGroup section */\n', '\t\tAA0000000000000000000402 /* SyncKit */ = {\n\t\t\tisa = PBXGroup;\n' +
+            '\t\t\tchildren = (\n\t\t\t);\n\t\t\tpath = SyncKit;\n\t\t\tsourceTree = "<group>";\n\t\t};\n/* End PBXGroup section */\n');
+    },
+    xcproj: (text) => replaceOnce(SYNCKIT_LENDS.xcproj(text), '      ],\n    }, {\n      "kind": "group",\n      "name": "Products",',
+        '      ],\n    },\n    { "kind": "group", "path": "SyncKit" },\n    {\n      "kind": "group",\n      "name": "Products",')
+};
+
+/** A synchronized folder no target lists over MyApp/Models, where the Models group registers the Store model. */
+const MODELS_SYNCHRONIZED = {
+    pbxproj: (text) => {
+        const out = replaceOnce(text, '\t\t\t\tAA0000000000000000000400 /* SyncKit */,\n\t\t\t\tAA0000000000000000000003 /* Products */,\n',
+            '\t\t\t\tAA0000000000000000000400 /* SyncKit */,\n\t\t\t\tAA0000000000000000000406 /* Models */,\n\t\t\t\tAA0000000000000000000003 /* Products */,\n');
+        return replaceOnce(out, '/* End PBXFileSystemSynchronizedRootGroup section */\n', '\t\tAA0000000000000000000406 /* Models */ = {\n' +
+            '\t\t\tisa = PBXFileSystemSynchronizedRootGroup;\n\t\t\tpath = MyApp/Models;\n\t\t\tsourceTree = "<group>";\n\t\t};\n' +
+            '/* End PBXFileSystemSynchronizedRootGroup section */\n');
+    },
+    xcproj: (text) => replaceOnce(text, '    { "kind": "folder", "path": "SyncKit", "target-membership": [ "SyncKit" ] },\n',
+        '    { "kind": "folder", "path": "SyncKit", "target-membership": [ "SyncKit" ] },\n    { "kind": "folder", "path": "MyApp/Models" },\n')
+};
+
 /** The Services group repeating a key, which Xcode reads (the first wins) and VSXcode's JSON writer declines to edit. */
 const SERVICES_REPEATS_A_KEY = {
     pbxproj: (text) => text,
@@ -1212,6 +1258,31 @@ const SCENARIOS = [
         textUnchanged: true
     },
     {
+        name: 'new Swift file in a synchronized folder that lends files by exception',
+        project: SYNCKIT_LENDS,
+        run: (s) => {
+            s.write('SyncKit/NewSync.swift', 'struct NewSync {}\n');
+            s.fire('create', 'SyncKit/NewSync.swift');
+        },
+        textUnchanged: true
+    },
+    {
+        name: 'Swift file renamed into a synchronized folder that lends files by exception',
+        project: SYNCKIT_LENDS,
+        run: (s) => moveEntry(s, 'MyApp/Views/Rename.swift', 'SyncKit/Rename.swift', 'creates first'),
+        changes: { swift: { 'MyApp/Views/Rename.swift': null } }
+    },
+    {
+        name: 'repair adds no file in a synchronized folder that lends files by exception',
+        project: SYNCKIT_LENDS,
+        run: (s) => {
+            s.write('SyncKit/Lent.swift', 'struct Lent {}\n');
+            return s.repair();
+        },
+        result: counts(),
+        textUnchanged: true
+    },
+    {
         name: 'Core Data model created',
         run: (s) => {
             s.writeModel('MyApp/Models/Archive.xcdatamodeld', 'Archive.xcdatamodel');
@@ -1547,6 +1618,49 @@ const SCENARIOS = [
         },
         logIncludes: ["its place in the project can't be resolved"],
         textUnchanged: true
+    },
+    {
+        name: 'reconcile registers no Core Data model in a synchronized folder, a group for it beside',
+        project: SYNCKIT_LENDS_BESIDE_A_GROUP,
+        run: (s) => {
+            s.writeModel('SyncKit/Data.xcdatamodeld', 'Data.xcdatamodel');
+            return reconcileDataModels(s.root, s.log);
+        },
+        result: { added: 0, updated: 0, removed: 0 },
+        textUnchanged: true
+    },
+    {
+        name: 'Core Data model created in a synchronized folder, a group for it beside',
+        project: SYNCKIT_LENDS_BESIDE_A_GROUP,
+        run: (s) => {
+            s.writeModel('SyncKit/Data.xcdatamodeld', 'Data.xcdatamodel');
+            s.fire('create', 'SyncKit/Data.xcdatamodeld');
+        },
+        logIncludes: ['Data.xcdatamodeld is in a synchronized folder'],
+        textUnchanged: true
+    },
+    {
+        name: 'reconcile re-homes no Core Data model into a synchronized folder, a group for it beside',
+        project: SYNCKIT_LENDS_BESIDE_A_GROUP,
+        run: (s) => {
+            s.move(STORE, 'SyncKit/Store.xcdatamodeld');
+            return reconcileDataModels(s.root, s.log);
+        },
+        result: { added: 0, updated: 0, removed: 0 },
+        logIncludes: ['a bundle of its name lies at SyncKit/Store.xcdatamodeld'],
+        textUnchanged: true
+    },
+    {
+        name: 'reconcile refreshes the versions of a model registered at its place in a synchronized folder',
+        project: MODELS_SYNCHRONIZED,
+        run: (s) => {
+            s.writeModel(STORE, 'Store 2.xcdatamodel');
+            return reconcileDataModels(s.root, s.log);
+        },
+        result: { added: 0, updated: 1, removed: 0 },
+        changes: (before) => ({
+            models: { [STORE]: { ...before.models[STORE], versions: ['Store 2.xcdatamodel', 'Store.xcdatamodel'], current: 'Store 2.xcdatamodel' } }
+        })
     },
     {
         name: 'a declined add leaves the rest of its batch to land',
