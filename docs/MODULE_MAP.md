@@ -279,6 +279,10 @@ src/
     │                              folder, none matching the workspace's own path or holding a glob character),
     │                              what a write makes of the user's own entries, and what VSXcode remembers to have
     │                              written; the Swift extension's id (no vscode import)
+    ├── swiftExtensionServer.ts  — turning the Swift extension's own server off on request beside a root
+    │                              Package.swift (`swift.sourcekit-lsp.disable`): when the command refuses, its
+    │                              question, whether git tracks the settings file, and what VSXcode does with its
+    │                              write when its own client stops and starts (no vscode import)
     ├── sourceKitLSP.ts          — SourceKit-LSP arguments for an iOS destination: the iPhoneSimulator or iPhoneOS
     │                              SDK, triple and search paths; the workspace `swift.buildArguments` that carries
     │                              them ahead of the user's own; whether a stored value already matches (no vscode

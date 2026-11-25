@@ -633,6 +633,167 @@ function swiftExtensionExclusions() {
         'a window in package mode takes out the entries an in-memory window wrote', order.join(', '));
 }
 
+// ── The Swift extension's own server, turned off on request beside a root Package.swift ──
+
+const DISABLE = 'swift.sourcekit-lsp.disable';
+const SERVER_STATE = 'swiftExtensionServerOff';
+const TURN_OFF = 'vsxcode.turnOffSwiftExtensionServer';
+const TURN_ON = 'vsxcode.turnOnSwiftExtensionServer';
+const OWN_ROOT_MANIFEST = '// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(name: "Own")\n';
+const disableWrites = (results) => results.flatMap((result) => typed(result || {}, 'setting')).filter((event) => event.key === DISABLE);
+const dialogsOf = (results) => results.flatMap((result) => typed(result || {}, 'dialog'));
+const infosOf = (results) => results.flatMap((result) => typed(result || {}, 'info')).map((event) => event.message);
+
+function swiftExtensionServer() {
+    console.log("beside the Swift extension: turning its server off and on");
+    const server = require(path.join(OUT, 'utils', 'swiftExtensionServer.js'));
+    const both = { wanted: true, written: true };
+    const waiting = { wanted: true, written: false };
+    let plan = server.planOnStop(both, true);
+    report(plan.remove && same(plan.next, waiting), "when VSXcode's own client stops, its write goes and the wish stays", JSON.stringify(plan));
+    plan = server.planOnStop(both, false);
+    report(!plan.remove && plan.forgotten && plan.next === undefined, 'a value changed outside VSXcode stays, and VSXcode no longer manages it', JSON.stringify(plan));
+    plan = server.planOnStop(undefined, true);
+    report(!plan.remove && plan.next === undefined, "a value VSXcode did not write stays when VSXcode's client stops", JSON.stringify(plan));
+    plan = server.planOnStart(waiting, undefined, true);
+    report(plan.write && same(plan.next, both), 'when that client runs again, the wish is written again while the root holds a Package.swift', JSON.stringify(plan));
+    plan = server.planOnStart(waiting, undefined, false);
+    report(!plan.write && plan.next === undefined, 'and forgotten once the root holds none', JSON.stringify(plan));
+    plan = server.planOnStart(both, true, false);
+    report(plan.remove && plan.next === undefined, "VSXcode's write goes once the root holds no Package.swift: nothing is answered twice then", JSON.stringify(plan));
+    plan = server.planOnStart(both, undefined, true);
+    const removed = plan;
+    plan = server.planOnStart(waiting, false, true);
+    report(!removed.write && removed.forgotten && !plan.write && plan.forgotten,
+        'a write removed outside VSXcode, or a value set to false, is never written again', `${JSON.stringify(removed)} ${JSON.stringify(plan)}`);
+    plan = server.planOnStart(waiting, true, true);
+    report(!plan.write && !plan.remove && same(plan.next, waiting), "someone else's true stays theirs: VSXcode does not take it for its own write", JSON.stringify(plan));
+    const facts = { folders: 1, swiftExtensionThere: true, servedByVSXcode: true, rootManifest: 'own', alreadyOff: false };
+    report(server.turnOffRefusal(facts) === undefined
+        && /several folders/.test(server.turnOffRefusal({ ...facts, folders: 2 }))
+        && /not installed or not enabled/.test(server.turnOffRefusal({ ...facts, swiftExtensionThere: false }))
+        && /would leave none/.test(server.turnOffRefusal({ ...facts, servedByVSXcode: false }))
+        && /holds no Package\.swift/.test(server.turnOffRefusal({ ...facts, rootManifest: 'none' }))
+        && /already off/.test(server.turnOffRefusal({ ...facts, alreadyOff: true })),
+        "the server is turned off only in a one-folder window VSXcode serves, beside the Swift extension, with a Package.swift at the root, and not twice");
+    const tracked = server.turnOffDialog(path.join('.vscode', 'settings.json'), true).detail;
+    const untracked = server.turnOffDialog(path.join('.vscode', 'settings.json'), undefined).detail;
+    report(tracked.includes('.vscode/settings.json is tracked by git: this change shows up in your next commit')
+        && untracked.includes('If .vscode/settings.json is ever committed') && untracked.includes(`"${DISABLE}": true to .vscode/settings.json`)
+        && untracked.includes('the root Package.swift, and code of the root package that your Xcode project does not build'),
+        'the question names the setting, the file, what loses its answers, and what committing the file does');
+
+    const options = { persistSettings: true, languageClient: {} };
+    const STARTED_ALONE = { kind: 'activate', untilLog: "serves .* from VSXcode's build server", timeoutMs: 120000 };
+    const ownRoot = () => {
+        const workspace = makeWorkspace();
+        workspace.write('Package.swift', OWN_ROOT_MANIFEST);
+        return workspace;
+    };
+    const disableIn = (workspace) => (settingsOf(workspace) || {})[DISABLE];
+
+    // Turned off on request, kept by a later window, turned on again.
+    let workspace = ownRoot();
+    let results = runSteps(workspace, [STARTED_ALONE, { kind: 'command', id: TURN_OFF, answers: ['Turn Off'] }], options);
+    noCrash(results, 'turning the server off');
+    let dialogs = dialogsOf([results[1]]);
+    report(dialogs.length === 1 && dialogs[0].message === "Turn off the Swift extension's language server in this workspace?" && same(dialogs[0].items, ['Turn Off'])
+        && dialogs[0].detail.includes(`"${DISABLE}": true to .vscode/settings.json`) && dialogs[0].detail.includes('If .vscode/settings.json is ever committed'),
+        'the command asks first, in a modal question naming the setting and the file, and outside a git repository says what committing the file would do',
+        dialogs.map((dialog) => dialog.message).join(' | '));
+    let writes = disableWrites(results);
+    report(writes.length === 1 && writes[0].value === true && writes[0].target === 'workspace' && disableIn(workspace) === true
+        && same(storedState(workspace)[SERVER_STATE], both) && userWrites(results).length === 0,
+        "answered, the setting is written once, in the workspace's settings, and remembered as VSXcode's; nothing goes to user level",
+        `${writes.length} write(s), value ${JSON.stringify(disableIn(workspace))}, state ${JSON.stringify(storedState(workspace)[SERVER_STATE])}`);
+    results = runSteps(workspace, [STARTED_ALONE, { kind: 'command', id: TURN_ON }], options);
+    noCrash(results, 'turning the server on again');
+    writes = disableWrites(results);
+    report(disableWrites([results[0]]).length === 0 && writes.length === 1 && writes[0].removed === true && disableIn(workspace) === undefined
+        && storedState(workspace)[SERVER_STATE] === undefined && infosOf([results[1]]).some((message) => message.includes('on again in this workspace')),
+        'a later window leaves the setting as it is, and Turn On removes it, forgets it and says so', `${writes.length} write(s)`);
+
+    // Closed without Turn Off, and refused without a root Package.swift.
+    workspace = ownRoot();
+    results = runSteps(workspace, [STARTED_ALONE, { kind: 'command', id: TURN_OFF, answers: [null] }], options);
+    noCrash(results, 'the question closed');
+    report(dialogsOf(results).length === 1 && disableWrites(results).length === 0 && storedState(workspace)[SERVER_STATE] === undefined,
+        'the question closed without Turn Off writes nothing');
+    workspace = makeWorkspace();
+    results = runSteps(workspace, [STARTED_ALONE, { kind: 'command', id: TURN_OFF, answers: ['Turn Off'] }], options);
+    noCrash(results, 'no root Package.swift');
+    report(dialogsOf(results).length === 0 && disableWrites(results).length === 0 && infosOf([results[1]]).some((message) => message.includes('holds no Package.swift')),
+        'without a Package.swift at the root the command asks nothing, writes nothing and says why', infosOf([results[1]]).join(' | '));
+
+    // A settings file git tracks: the question says the change shows up in the next commit.
+    workspace = ownRoot();
+    workspace.write('.vscode/settings.json', '{}\n');
+    spawnSync('/usr/bin/git', ['init', '-q'], { cwd: workspace.root });
+    spawnSync('/usr/bin/git', ['add', '.vscode/settings.json'], { cwd: workspace.root });
+    results = runSteps(workspace, [STARTED_ALONE, { kind: 'command', id: TURN_OFF, answers: [null] }], options);
+    noCrash(results, 'a settings file git tracks');
+    dialogs = dialogsOf(results);
+    report(dialogs.length === 1 && dialogs[0].detail.includes('.vscode/settings.json is tracked by git: this change shows up in your next commit'),
+        'where git tracks the settings file, the question says the change shows up in the next commit and what committing it does');
+
+    // A start that fails turns the Swift extension's server back on; one that succeeds afterwards turns it off again.
+    workspace = ownRoot();
+    runSteps(workspace, [STARTED_ALONE, { kind: 'command', id: TURN_OFF, answers: ['Turn Off'] }], options);
+    results = runSteps(workspace, [
+        { kind: 'activate', untilLog: "turned the Swift extension's language server back on", timeoutMs: 120000 },
+        { kind: 'command', id: 'vsxcode.restartLanguageServer', untilLog: 'is off again in this workspace', timeoutMs: 120000 }
+    ], { ...options, languageClient: { failStart: 1 } });
+    noCrash(results, 'a start that fails, then one that succeeds');
+    report(disableWrites([results[0]]).some((event) => event.removed) && disableWrites([results[1]]).some((event) => event.value === true)
+        && disableIn(workspace) === true && same(storedState(workspace)[SERVER_STATE], both),
+        "a start that fails turns the Swift extension's server back on, and the restart that succeeds turns it off again, as asked",
+        `${disableWrites(results).map((event) => (event.removed ? 'removed' : JSON.stringify(event.value))).join(', ')}`);
+
+    // A window in which VSXcode's start never begins (nothing selected) takes the write back: that server is the only one.
+    let other = ownRoot();
+    runSteps(other, [STARTED_ALONE, { kind: 'command', id: TURN_OFF, answers: ['Turn Off'] }], options);
+    other.write(PROJECT, replaceOnce(SYNC_APP, '    "SDKROOT": "iphoneos",\n', '    "SDKROOT": "iphoneos",\n    "SUPPORTED_PLATFORMS": "watchos watchsimulator",\n'));
+    const unselected = storedState(other);
+    delete unselected.buildTaskConfig;
+    fs.writeFileSync(other.statePath, JSON.stringify(unselected));
+    results = runSteps(other, [{ kind: 'activate', untilLog: "nothing is selected yet: turned the Swift extension's language server back on", timeoutMs: 120000 }], options);
+    noCrash(results, 'nothing selected');
+    report(disableWrites(results).some((event) => event.removed) && disableIn(other) === undefined && same(storedState(other)[SERVER_STATE], waiting),
+        "a window that begins no start of its own, nothing being selected, takes VSXcode's write back and keeps the wish for the start",
+        `${disableWrites(results).length} write(s), state ${JSON.stringify(storedState(other)[SERVER_STATE])}`);
+
+    // The Swift extension away while VSXcode's start fails: its write goes once that extension is there again.
+    other = ownRoot();
+    runSteps(other, [STARTED_ALONE, { kind: 'command', id: TURN_OFF, answers: ['Turn Off'] }], options);
+    results = runSteps(other, [
+        { kind: 'activate', untilLog: "VSXcode's language support could not start", timeoutMs: 120000 },
+        { kind: 'extensions', appear: [SWIFT_EXTENSION], untilLog: "while VSXcode's own server is not running", timeoutMs: 10000 }
+    ], { ...options, missingExtensions: [SWIFT_EXTENSION], languageClient: { failStart: 1 } });
+    noCrash(results, 'the Swift extension coming back');
+    report(disableWrites([results[0]]).length === 0 && disableWrites([results[1]]).some((event) => event.removed) && disableIn(other) === undefined,
+        "with the Swift extension away when VSXcode's start fails, VSXcode's write goes once that extension is there again",
+        `${disableWrites(results).map((event) => (event.removed ? 'removed' : JSON.stringify(event.value))).join(', ') || 'no write'}`);
+
+    // Set to false outside VSXcode: the next window leaves it, and VSXcode manages it no more.
+    workspace.write('.vscode/settings.json', `${JSON.stringify({ [DISABLE]: false }, null, 4)}\n`);
+    results = runSteps(workspace, [STARTED_ALONE, { kind: 'wait', ms: 500 }], options);
+    noCrash(results, 'a value changed outside VSXcode');
+    report(disableWrites(results).length === 0 && disableIn(workspace) === false && storedState(workspace)[SERVER_STATE] === undefined
+        && logLinesOf(results, 'was changed outside VSXcode').length === 1,
+        'a value changed outside VSXcode is left, and VSXcode no longer turns that server off here');
+
+    // Package mode: the Swift extension's server is the only one; a value that turns it off is said in the log.
+    workspace = makeWorkspace();
+    workspace.write('Package.swift', '// swift-tools-version: 5.9\n// Managed by VSXcode — changes will be overwritten\n\nimport PackageDescription\n\nlet package = Package(name: "SyncApp")\n');
+    workspace.write('.vscode/settings.json', `${JSON.stringify({ [DISABLE]: true }, null, 4)}\n`);
+    results = runSteps(workspace, [{ kind: 'activate' }, { kind: 'command', id: TURN_OFF, answers: ['Turn Off'] }], { persistSettings: true });
+    noCrash(results, 'package mode');
+    report(logLinesOf(results, `${DISABLE} is on for this workspace`).length === 1 && dialogsOf(results).length === 0 && disableWrites(results).length === 0
+        && disableIn(workspace) === true && infosOf([results[1]]).some((message) => message.includes('would leave none')),
+        "in package mode the command refuses, and a value that turns the Swift extension's server off is left and said once in the log",
+        infosOf([results[1]]).join(' | '));
+}
+
 // ── The manifests of the workspace's packages ──
 
 function packageManifests() {
@@ -2308,6 +2469,7 @@ function main() {
         projectFile();
         coreData();
         swiftExtensionExclusions();
+        swiftExtensionServer();
         packageManifests();
         cleanDerivedData();
         editorBuilds();

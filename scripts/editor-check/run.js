@@ -1308,6 +1308,35 @@ async function checkInMemory(setup) {
     }
     fs.writeFileSync(profileSettings, profileAsLaunched);
 
+    // ── A Package.swift of the user's own at the root: the Swift extension takes the root and answers too ──
+    // What VSXcode's command writes, swift.sourcekit-lsp.disable in the workspace's settings, stops that extension's
+    // server at once, and removing it brings the server back; the command's question is the harness's to check.
+    fs.writeFileSync(path.join(setup.workspace, 'Package.swift'), '// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(name: "Own")\n');
+    foldersBefore = buildServerFolders();
+    const rootPackage = await openWindow(setup, "a Package.swift of the user's own at the root, the Swift extension's server turned off and on", {
+        steps: [
+            { do: 'hover', name: 'twice', file: USES, find: 'String', offset: 2, exactly: 2, timeoutMs: 120000 },
+            { do: 'swiftFolders', name: 'held' },
+            { do: 'setting', name: 'off', section: 'swift.sourcekit-lsp', key: 'disable', value: true },
+            { do: 'hover', name: 'once', file: USES, find: 'String', offset: 2, exactly: 1, timeoutMs: 60000 },
+            { do: 'setting', name: 'on', section: 'swift.sourcekit-lsp', key: 'disable', value: null },
+            { do: 'hover', name: 'twiceAgain', file: USES, find: 'String', offset: 2, exactly: 2, timeoutMs: 120000 }
+        ]
+    });
+    report(rootPackage.result('twice').count === 2 && (rootPackage.result('held').held || []).length === 1,
+        "with a Package.swift of the user's own at the root, the Swift extension holds the root and a standard-library type in a project file has two hover results",
+        `${JSON.stringify(rootPackage.result('held').held)}; ${rootPackage.result('twice').count} result(s)`);
+    report(rootPackage.result('off').written === true && rootPackage.result('once').count === 1,
+        "swift.sourcekit-lsp.disable written in the workspace's settings stops that extension's server at once: one result, VSXcode's",
+        `${rootPackage.result('once').count} result(s)`);
+    report(rootPackage.result('on').written === true && rootPackage.result('twiceAgain').count === 2 && holdsEntryAlone(setup),
+        "removed, that server answers again, and the workspace's settings hold the local package's entry alone, as before",
+        `${rootPackage.result('twiceAgain').count} result(s); ${JSON.stringify(workspaceSettings(setup))}`);
+    await reportClosed(servedProcess(rootPackage.log), foldersBefore);
+    removeSwiftExtensionBuild(setup, rootPackage);
+    // What the Swift extension made for the root package goes with the manifest.
+    for (const name of ['Package.swift', 'Package.resolved', '.build']) { fs.rmSync(path.join(setup.workspace, name), { recursive: true, force: true }); }
+
     // ── Package mode with the entry an in-memory window wrote: it goes, after the destination's arguments ──
     // The folder as an existing workspace has it, an outdated manifest of VSXcode's, by which the window is in package
     // mode, and the entry the in-memory windows left in the settings; what says that VSXcode wrote it is in the profile.

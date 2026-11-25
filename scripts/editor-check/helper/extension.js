@@ -204,6 +204,12 @@ async function runSteps(root, check, startedAt) {
                     result.found = read();
                     break;
                 }
+                case 'setting': {
+                    // A workspace setting, written as VS Code's settings editor writes it; null removes it.
+                    await vscode.workspace.getConfiguration(step.section).update(step.key, step.value === null ? undefined : step.value, vscode.ConfigurationTarget.Workspace);
+                    result.written = true;
+                    break;
+                }
                 case 'hover': {
                     let hovers = await hoversAt(step);
                     if (step.atLeast) {

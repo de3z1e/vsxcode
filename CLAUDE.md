@@ -108,7 +108,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `npm run test:language-support` — Check that the in-memory mode keeps the build server current: activation in plain
   Node (the harness of `test:swiftpm-project`) with a stand-in for the client library, on temp copies of fixtures,
   with real `xcodebuild` runs for the editor's builds, Xcode's own arguments, the modules VSXcode makes, the scheme
-  for the file in front, and the entries beside the Swift extension. Its removal of unused editor folders and its
+  for the file in front, the entries beside the Swift extension, and the commands that turn that extension's server
+  off and on beside a root `Package.swift`. Its removal of unused editor folders and its
   Clean DerivedData cases run under the real home: it says at its end how many folders it removed there, and leaves
   the Clean DerivedData cases out when a folder of the fixture's scheme already exists under
   `~/Library/Developer/VSCode/DerivedData`. Requires a full Xcode with Swift 6.4 or later. The full description is in

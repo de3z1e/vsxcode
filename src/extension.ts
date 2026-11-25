@@ -67,6 +67,8 @@ import { editorBuildCommandLine, editorListingCommandLine } from './generators/b
 import { UserActivity } from './utils/userActivity';
 import { resolveProductName } from './utils/productName';
 import { EXCLUSIONS_KEY, EXCLUSIONS_SECTION, EXCLUSIONS_STATE_KEY, SWIFT_EXTENSION_ID, planExclusions, planRemoval, wantedEntries } from './utils/swiftExtensionExclusions';
+import { DISABLE_KEY, DISABLE_SETTING, SERVER_SECTION, SERVER_STATE_KEY, isTrackedByGit, planOnStart, planOnStop, stateOf, turnOffDialog, turnOffRefusal } from './utils/swiftExtensionServer';
+import type { ServerOffPlan, ServerOffState } from './utils/swiftExtensionServer';
 import type { ExclusionsPlan } from './utils/swiftExtensionExclusions';
 import { XcodeDebugConfigProvider } from './providers/debugConfigProvider';
 import { SidebarProvider, autoConfigureBuildTasks, promptXcodeFirstLaunch } from './providers/sidebarProvider';
@@ -142,6 +144,15 @@ const SWIFT_EXTENSION_NOTICE_KEY = 'swiftExtensionNoticeDismissed';
 let noteSwiftExtensionMissing: () => void = () => undefined;
 /** Removes the entries with which VSXcode kept the Swift extension off the workspace's packages; set at activation, where the workspace state is. */
 let removeSwiftExclusionsFor: (logger: (message: string) => void) => Promise<void> = async () => undefined;
+let swiftServerOffSaid = false;
+/** In package mode the Swift extension's server is the only one: says once per window when a setting still turns it off. */
+function noteSwiftServerOff(logger: (message: string) => void): void {
+    if (swiftServerOffSaid || !vscode.extensions.getExtension(SWIFT_EXTENSION_ID)) { return; }
+    if (vscode.workspace.getConfiguration(SERVER_SECTION).get<boolean>(DISABLE_KEY) === true) {
+        swiftServerOffSaid = true;
+        logger(`[sourcekit-lsp] ${DISABLE_SETTING} is on for this workspace: the Swift extension's language server is off, so this window has no language server`);
+    }
+}
 /** Workspace state: the notice about a kept manifest was shown in this workspace. */
 const KEPT_MANIFEST_NOTICE_KEY = 'keptManifestNoticeShown';
 /** Says that the root's manifest is kept: once per window in the log, once per workspace in a notice; set at activation, where the workspace state is. */
@@ -274,12 +285,13 @@ async function configureSourceKitLSP(dest: DestinationType, platforms: Deploymen
         await write('swift.sourcekit-lsp', 'serverArguments', serverOwn.length > 0 ? serverOwn : undefined);
     }
 
-    // After the arguments: the entries VSXcode wrote in in-memory mode would take the local packages' files from this
-    // server, the only one here. Removing one starts or restarts nothing, so the restart follows the arguments alone.
+    // After the arguments: what VSXcode wrote in in-memory mode (entries, the server turned off) would take files from
+    // this server, the only one here. Removing an entry restarts nothing, so the restart follows the arguments alone.
     if (packageWritesStopped) {
         return;
     }
     await removeSwiftExclusionsFor(logger);
+    noteSwiftServerOff(logger);
     if (changed) {
         restartSourceKitLSP(logger);
     }
@@ -1569,11 +1581,45 @@ export function activate(context: vscode.ExtensionContext): void {
     };
     const remembered = (): string[] => context.workspaceState.get<string[]>(EXCLUSIONS_STATE_KEY) ?? [];
     const workspaceExclusions = (): unknown => vscode.workspace.getConfiguration(EXCLUSIONS_SECTION).inspect<unknown>(EXCLUSIONS_KEY)?.workspaceValue;
-    /** Brings VSXcode's entries to the package folders there are, while its own client runs beside the Swift extension. */
+    const servedByVSXcode = (): boolean => languageMode === 'in-memory' && ownClientRuns && workspaceManaged;
+
+    // The Swift extension's server, turned off on request: VSXcode's write goes when its own client stops and returns when it runs.
+    const serverOffState = (): ServerOffState | undefined => stateOf(context.workspaceState.get<unknown>(SERVER_STATE_KEY));
+    const workspaceDisable = (): unknown => vscode.workspace.getConfiguration(SERVER_SECTION).inspect<unknown>(DISABLE_KEY)?.workspaceValue;
+    /** Writes or removes the workspace's value; VS Code's reason when it refuses, which is logged. */
+    const writeDisable = async (value: true | undefined, logger: (message: string) => void): Promise<string | undefined> => {
+        try {
+            await vscode.workspace.getConfiguration(SERVER_SECTION).update(DISABLE_KEY, value, vscode.ConfigurationTarget.Workspace);
+            return undefined;
+        } catch (error) {
+            const reason = (error as { message?: string }).message || String(error);
+            logger(`[swift-extension] could not write ${DISABLE_SETTING}: ${reason}`);
+            return reason;
+        }
+    };
+    /** Applies a plan to the setting and the state; false when its write failed, which leaves the state as it was. */
+    const applyServerOffPlan = async (plan: ServerOffPlan, why: string, logger: (message: string) => void): Promise<boolean> => {
+        if (plan.write && (await writeDisable(true, logger)) !== undefined) { return false; }
+        if (plan.remove && (await writeDisable(undefined, logger)) !== undefined) { return false; }
+        if (JSON.stringify(plan.next) !== JSON.stringify(serverOffState())) {
+            await context.workspaceState.update(SERVER_STATE_KEY, plan.next);
+        }
+        if (plan.write) {
+            logger(`[swift-extension] ${why}: the Swift extension's language server is off again in this workspace, as asked (${DISABLE_SETTING})`);
+        } else if (plan.remove) {
+            logger(`[swift-extension] ${why}: turned the Swift extension's language server back on (removed the ${DISABLE_SETTING} VSXcode wrote)`);
+        } else if (plan.forgotten) {
+            logger(`[swift-extension] ${DISABLE_SETTING} was changed outside VSXcode, which no longer turns that server off here`);
+        }
+        return true;
+    };
+
+    /** Brings VSXcode's entries to the package folders there are, and writes again a turning off of that extension's server asked for, while its own client runs beside the Swift extension. */
     const syncSwiftExclusions = (why: string): Promise<void> => {
         exclusionsChain = exclusionsChain.then(async () => {
-            const due = (): boolean => languageMode === 'in-memory' && ownClientRuns && workspaceManaged && vscode.extensions.getExtension(SWIFT_EXTENSION_ID) !== undefined;
+            const due = (): boolean => servedByVSXcode() && vscode.extensions.getExtension(SWIFT_EXTENSION_ID) !== undefined;
             if (!due()) { return; }
+            await applyServerOffPlan(planOnStart(serverOffState(), workspaceDisable(), rootManifest(projectRoot) !== 'none'), why, log);
             // The same package folders the language support serves the manifests of.
             const folders = packageFolders(projectRoot, await walkTargetDirectory(projectRoot, isPackageManifest));
             // Read again after the walk: the mode can have ended, or the start failed, meanwhile.
@@ -1594,11 +1640,13 @@ export function activate(context: vscode.ExtensionContext): void {
         }).catch((error) => log(`[swift-extension] ${(error as { message?: string }).message || String(error)}`));
         return exclusionsChain;
     };
-    /** Takes VSXcode's entries out again: its own client no longer runs here, and in package mode they take the local packages' files from the only server. */
+    /** Takes back VSXcode's entries and server-off write once its own client stops: they'd take files from the only server. */
     const removeSwiftExclusions = (why: string, logger: (message: string) => void = log): Promise<void> => {
         exclusionsChain = exclusionsChain.then(async () => {
+            if (!vscode.extensions.getExtension(SWIFT_EXTENSION_ID)) { return; }
+            await applyServerOffPlan(planOnStop(serverOffState(), workspaceDisable()), why, logger);
             const mine = remembered();
-            if (mine.length === 0 || !vscode.extensions.getExtension(SWIFT_EXTENSION_ID)) { return; }
+            if (mine.length === 0) { return; }
             const plan = planRemoval(workspaceExclusions(), mine);
             if (plan.changed && !(await writeExclusions(plan, logger))) { return; }
             await rememberExclusions(plan.remembered);
@@ -1609,6 +1657,14 @@ export function activate(context: vscode.ExtensionContext): void {
         return exclusionsChain;
     };
     removeSwiftExclusionsFor = (logger) => removeSwiftExclusions('package mode', logger);
+    /** Takes VSXcode's turning off of the Swift extension's server back where VSXcode's own client is not serving the window. */
+    const takeBackServerOff = (why: string): Promise<void> => {
+        exclusionsChain = exclusionsChain.then(async () => {
+            if (!vscode.extensions.getExtension(SWIFT_EXTENSION_ID) || servedByVSXcode()) { return; }
+            await applyServerOffPlan(planOnStop(serverOffState(), workspaceDisable()), why, log);
+        }).catch((error) => log(`[swift-extension] ${(error as { message?: string }).message || String(error)}`));
+        return exclusionsChain;
+    };
     // A Package.swift that comes or goes, or a folder created or deleted as a whole (a rename or move), brings one walk.
     let exclusionsTimer: ReturnType<typeof setTimeout> | undefined;
     let exclusionsSince: number | undefined;
@@ -1641,6 +1697,8 @@ export function activate(context: vscode.ExtensionContext): void {
         } else if (appeared && languageMode === 'in-memory') {
             // Its setting can be written only now that the extension is there.
             void syncSwiftExclusions('the Swift extension is there now');
+            // Where VSXcode's own client is not serving (a start that failed while the extension was away), its write goes.
+            void takeBackServerOff("the Swift extension is there now while VSXcode's own server is not running");
         }
     }));
 
@@ -1995,7 +2053,11 @@ export function activate(context: vscode.ExtensionContext): void {
         const projectFile = firstXcodeProject();
         if (projectFile) {
             const decision = await decideSwiftPMProject(projectFile, false, async () => (await decideMode()).mode);
-            if (!decision || decision.outcome === 'keep' || decision.outcome === 'dismissed') { return; }
+            if (!decision || decision.outcome === 'keep' || decision.outcome === 'dismissed') {
+                // An earlier window's turning off of the Swift extension's server would leave this one with none.
+                void takeBackServerOff('the workspace is not managed');
+                return;
+            }
         }
         // Before managing, whose file sync would otherwise regenerate Package.swift while the start is under way.
         const { mode, why, toolchain } = await decideMode();
@@ -2033,6 +2095,8 @@ export function activate(context: vscode.ExtensionContext): void {
             if (!start) {
                 log("[language] nothing is selected yet (a project, a target and a destination): VSXcode's language support starts once there is");
                 laterStartArmed = true;
+                // Until that start, the Swift extension's server is the only one: the start writes the setting again.
+                void takeBackServerOff('nothing is selected yet');
                 return;
             }
             await followStart(start, 'could not start');
@@ -2042,7 +2106,7 @@ export function activate(context: vscode.ExtensionContext): void {
         let projectText: string | undefined;
         try { projectText = projectFile ? fs.readFileSync(definitionFileOf(path.join(projectRoot, projectFile)).path, 'utf8') : undefined; } catch { projectText = undefined; }
         if (keepsRootManifest(projectRoot, projectText)) {
-            void removeSwiftExclusions('package mode over a Package.swift VSXcode did not write');
+            void removeSwiftExclusions('package mode over a Package.swift VSXcode did not write').then(() => noteSwiftServerOff(log));
         }
         // A Generate command can switch the workspace to keep while build tasks are configured, so the run checks again.
         await generatePackageSwift(projectRoot, 'Debug', true, currentDestinationType(context.workspaceState), log, { onlyIf: () => workspaceManaged }).catch(() => {});
@@ -2388,6 +2452,68 @@ export function activate(context: vscode.ExtensionContext): void {
             }
         }
     );
+
+    // ── The Swift extension's own server beside a root Package.swift ──
+
+    const TURN_OFF = 'Turn Off';
+    const turnOffFacts = (): Parameters<typeof turnOffRefusal>[0] => ({
+        folders: vscode.workspace.workspaceFolders?.length ?? 0,
+        swiftExtensionThere: vscode.extensions.getExtension(SWIFT_EXTENSION_ID) !== undefined,
+        servedByVSXcode: servedByVSXcode(),
+        rootManifest: rootManifest(projectRoot),
+        alreadyOff: vscode.workspace.getConfiguration(SERVER_SECTION).get<unknown>(DISABLE_KEY) === true
+    });
+    const turnOffSwiftExtensionServerCommand = vscode.commands.registerCommand('vsxcode.turnOffSwiftExtensionServer', async () => {
+        const refusal = turnOffRefusal(turnOffFacts());
+        if (refusal) {
+            void vscode.window.showInformationMessage(`VSXcode: ${refusal}`);
+            return;
+        }
+        // VS Code writes workspace settings to a saved workspace file, an untitled one's own storage (no git), else .vscode.
+        const workspaceFile = vscode.workspace.workspaceFile;
+        const savedWorkspace = workspaceFile?.scheme === 'file' ? workspaceFile.fsPath : undefined;
+        const settingsFile = workspaceFile ? savedWorkspace : path.join(projectRoot, '.vscode', 'settings.json');
+        const shown = savedWorkspace ? path.basename(savedWorkspace) : workspaceFile ? "the untitled workspace's settings" : path.join('.vscode', 'settings.json');
+        const { message, detail } = turnOffDialog(shown, settingsFile ? await isTrackedByGit(settingsFile, projectRoot) : null);
+        if (await vscode.window.showWarningMessage(message, { modal: true, detail }, TURN_OFF) !== TURN_OFF) { return; }
+        exclusionsChain = exclusionsChain.then(async () => {
+            // The window can have changed while the question was open: VSXcode's own client stopped, say.
+            const now = turnOffRefusal(turnOffFacts());
+            if (now) {
+                void vscode.window.showInformationMessage(`VSXcode: ${now}`);
+                return;
+            }
+            const failed = await writeDisable(true, log);
+            if (failed !== undefined) {
+                void vscode.window.showWarningMessage(`VSXcode could not turn the Swift extension's language server off. ${failed}`);
+                return;
+            }
+            await context.workspaceState.update(SERVER_STATE_KEY, { wanted: true, written: true });
+            log(`[swift-extension] the Swift extension's language server is off in this workspace, as asked (${DISABLE_SETTING} in ${shown})`);
+        }).catch((error) => log(`[swift-extension] ${(error as { message?: string }).message || String(error)}`));
+        await exclusionsChain;
+    });
+    const turnOnSwiftExtensionServerCommand = vscode.commands.registerCommand('vsxcode.turnOnSwiftExtensionServer', async () => {
+        exclusionsChain = exclusionsChain.then(async () => {
+            if (workspaceDisable() !== true) {
+                await context.workspaceState.update(SERVER_STATE_KEY, undefined);
+                const inUserSettings = vscode.workspace.getConfiguration(SERVER_SECTION).inspect<unknown>(DISABLE_KEY)?.globalValue === true;
+                void vscode.window.showInformationMessage(inUserSettings
+                    ? "VSXcode: the Swift extension's language server is turned off in your user settings, which VSXcode leaves alone."
+                    : "VSXcode: the Swift extension's language server is not turned off in this workspace.");
+                return;
+            }
+            const failed = await writeDisable(undefined, log);
+            if (failed !== undefined) {
+                void vscode.window.showWarningMessage(`VSXcode could not turn the Swift extension's language server back on. ${failed}`);
+                return;
+            }
+            await context.workspaceState.update(SERVER_STATE_KEY, undefined);
+            log(`[swift-extension] the Swift extension's language server is on again in this workspace, as asked (removed ${DISABLE_SETTING})`);
+            void vscode.window.showInformationMessage("VSXcode: the Swift extension's language server is on again in this workspace.");
+        }).catch((error) => log(`[swift-extension] ${(error as { message?: string }).message || String(error)}`));
+        await exclusionsChain;
+    });
 
     // ── Manual configure command (fallback) ───────────────────
 
@@ -3852,6 +3978,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
     context.subscriptions.push(
         generateCommand, generateWithOptionsCommand, generateBuildTasksCommand, restartLanguageServerCommand, removeGeneratedPackageCommand,
+        turnOffSwiftExtensionServerCommand, turnOnSwiftExtensionServerCommand,
         taskProvider, debugProvider, treeView, testController,
         changeProjectCmd, changeTargetCmd, changeSchemeCmd, changeBundleIdCmd,
         toggleDevBundleIdCmd, enableDevBundleIdCmd, disableDevBundleIdCmd, uninstallStaleAppsCmd,
