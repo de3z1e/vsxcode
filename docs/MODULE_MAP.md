@@ -108,12 +108,12 @@ src/
 │   │                              folder, file renames and moves paired by VS Code's rename event or identity
 │   │                              (dev + ino), adds, same-name re-homes, removals, letter-case fixes, group
 │   │                              creation; catch-up repair (re-point renamed folders, fix letter case, re-home
-│   │                              by unique name, ask before removing gone entries, add by path); edits go
-│   │                              through writers/projectEdit.ts, each logical change in inChange, whose
+│   │                              by unique name, ask before removing gone entries, add by path on request); edits
+│   │                              go through writers/projectEdit.ts, each logical change in inChange, whose
 │   │                              bookkeeping, logs and counts follow only when it landed
 │   └── dataModelSync.ts         — FileSystemWatcher for *.xcdatamodeld directory bundles,
 │                                  reads .xccurrentversion, orchestrates the five project-file
-│                                  structures; catch-up reconcile (add + refresh + remove); edits
+│                                  structures; catch-up reconcile (refresh + remove; add on request); edits
 │                                  go through writers/projectEdit.ts, a JSON decline logged and
 │                                  never counted
 ├── buildServer/

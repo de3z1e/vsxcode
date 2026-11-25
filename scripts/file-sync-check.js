@@ -1277,7 +1277,7 @@ const SCENARIOS = [
         project: SYNCKIT_LENDS,
         run: (s) => {
             s.write('SyncKit/Lent.swift', 'struct Lent {}\n');
-            return s.repair();
+            return s.repair({ adds: true });
         },
         result: counts(),
         textUnchanged: true
@@ -1322,10 +1322,34 @@ const SCENARIOS = [
         changes: { models: { [STORE]: null } }
     },
     {
-        name: 'repair registers a Swift file added without events',
+        name: 'an open adds no Swift file added without events',
         run: (s) => {
             s.write('MyKit/Unregistered.swift', 'struct Unregistered {}\n');
             return s.repair();
+        },
+        result: counts(),
+        textUnchanged: true
+    },
+    {
+        // The file an open leaves unregistered stays a candidate of the name rules until Sync Files adds it.
+        name: 'a gone entry waits for an unregistered file of its name an open left, and the next open re-homes it',
+        run: async (s) => {
+            s.write('MyApp/Views/Helpers.swift', 'enum ViewHelpers {}\n');
+            await s.repair();
+            s.remove('MyKit/Helpers.swift');
+            s.fire('delete', 'MyKit/Helpers.swift');
+            await s.wait(500);
+            return s.repair();
+        },
+        result: counts({ rehomed: 1 }),
+        logIncludes: ['MyKit/Helpers.swift is gone but Helpers.swift exists in MyApp/Views, keeping its entry'],
+        changes: { swift: { 'MyKit/Helpers.swift': null, 'MyApp/Views/Helpers.swift': { ids: [fixtureId('0210')], targets: ['MyKit'] } } }
+    },
+    {
+        name: 'repair registers a Swift file added without events',
+        run: (s) => {
+            s.write('MyKit/Unregistered.swift', 'struct Unregistered {}\n');
+            return s.repair({ adds: true });
         },
         result: counts({ added: 1 }),
         changes: { swift: { 'MyKit/Unregistered.swift': { ids: NEW_ID, targets: ['MyKit'] } } }
@@ -1334,7 +1358,7 @@ const SCENARIOS = [
         name: 'repair registers a Swift file in a folder with no group',
         run: (s) => {
             s.write('MyKit/Sub/Unregistered.swift', 'struct Unregistered {}\n');
-            return s.repair();
+            return s.repair({ adds: true });
         },
         result: counts({ added: 1 }),
         changes: { swift: { 'MyKit/Sub/Unregistered.swift': { ids: NEW_ID, targets: ['MyKit'] } } }
@@ -1400,7 +1424,7 @@ const SCENARIOS = [
             s.remove('MyApp/Helpers.swift');
             s.write('MyApp/Views/Helpers.swift', 'enum ViewHelpers {}\n');
             s.write('MyApp/Models/Helpers.swift', 'enum ModelHelpers {}\n');
-            return s.repair();
+            return s.repair({ adds: true });
         },
         result: counts(),
         textUnchanged: true
@@ -1478,7 +1502,7 @@ const SCENARIOS = [
         run: async (s) => {
             s.move('MyApp/Views/Rename.swift', 'MyApp/Views/Constants.swift');
             const ask = prompt(['keep']);
-            const result = await s.repair({ confirmRemoval: ask });
+            const result = await s.repair({ confirmRemoval: ask, adds: true });
             return { ...result, calls: ask.calls };
         },
         // Rename.swift's entry has no same-named file to follow, so it is asked about; Constants.swift is new to MyApp.
@@ -1526,7 +1550,7 @@ const SCENARIOS = [
             s.remove('MyKit/Helpers.swift');
             s.write('MyKit/Sub/Helpers.swift', 'enum KitHelpers {}\n');
             const ask = prompt([]);
-            const result = await s.repair({ confirmRemoval: ask });
+            const result = await s.repair({ confirmRemoval: ask, adds: true });
             return { ...result, calls: ask.calls };
         },
         // Neither entry may take the file, and neither is asked about while a candidate exists; the same-target skip leaves the file.
@@ -1562,6 +1586,15 @@ const SCENARIOS = [
         },
         result: { added: 0, updated: 0, removed: 1 },
         changes: { models: { [STORE]: null } }
+    },
+    {
+        name: 'an open registers no Core Data model added without events',
+        run: (s) => {
+            s.writeModel('MyApp/Models/Archive.xcdatamodeld', 'Archive.xcdatamodel');
+            return reconcileDataModels(s.root, s.log);
+        },
+        result: { added: 0, updated: 0, removed: 0 },
+        textUnchanged: true
     },
     {
         name: 'reconcile keeps a model whose bundle lies outside every folder named after a target',
@@ -1624,7 +1657,7 @@ const SCENARIOS = [
         project: SYNCKIT_LENDS_BESIDE_A_GROUP,
         run: (s) => {
             s.writeModel('SyncKit/Data.xcdatamodeld', 'Data.xcdatamodel');
-            return reconcileDataModels(s.root, s.log);
+            return reconcileDataModels(s.root, s.log, { adds: true });
         },
         result: { added: 0, updated: 0, removed: 0 },
         textUnchanged: true
@@ -1683,7 +1716,7 @@ const SCENARIOS = [
         run: (s) => {
             s.write('MyApp/Services/Declined.swift', 'struct Declined {}\n');
             s.write('MyKit/Landed.swift', 'struct Landed {}\n');
-            return s.repair();
+            return s.repair({ adds: true });
         },
         result: counts({ added: 1 }),
         logIncludes: ['repeats "kind"'],
@@ -1710,7 +1743,7 @@ const SCENARIOS = [
         project: SERVICES_REPEATS_A_KEY,
         run: (s) => {
             s.writeModel('MyApp/Services/Archive.xcdatamodeld', 'Archive.xcdatamodel');
-            return reconcileDataModels(s.root, s.log);
+            return reconcileDataModels(s.root, s.log, { adds: true });
         },
         result: { added: 0, updated: 0, removed: 0 },
         logIncludes: ['repeats "kind"', 'Archive.xcdatamodeld left unregistered'],

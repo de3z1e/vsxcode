@@ -1668,10 +1668,11 @@ export function activate(context: vscode.ExtensionContext): void {
     // Swift entries the user chose to keep although their files are gone; startup doesn't ask about them again.
     const SWIFT_KEPT_ENTRIES_KEY = 'swiftSyncKeptEntries';
 
-    // Catch-up repair for what the watchers missed; the gone-entry notification isn't awaited, and Sync Files asks about kept ones again.
-    const reconcileProjectFiles = async (askAgain = false): Promise<string | null> => {
+    // Catch-up repair for what the watchers missed; the gone-entry notification isn't awaited, and only onRequest re-asks and adds.
+    const reconcileProjectFiles = async (onRequest = false): Promise<string | null> => {
         const swift = await reconcileSwiftFiles(projectRoot, log, {
-            askAgain,
+            askAgain: onRequest,
+            adds: onRequest,
             kept: {
                 get: () => context.workspaceState.get<string[]>(SWIFT_KEPT_ENTRIES_KEY, []),
                 set: async (ids) => { await context.workspaceState.update(SWIFT_KEPT_ENTRIES_KEY, [...ids]); }
@@ -1698,7 +1699,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 vscode.window.showInformationMessage(`VSXcode: removed ${count} stale Swift entr${count === 1 ? 'y' : 'ies'} from the Xcode project.`);
             }
         });
-        const dataModels = await reconcileDataModels(projectRoot, log);
+        const dataModels = await reconcileDataModels(projectRoot, log, { adds: onRequest });
 
         const changes: string[] = [];
         if (swift.repointed > 0) { changes.push(`re-pointed ${swift.repointed} renamed folder(s)`); }
@@ -1709,7 +1710,7 @@ export function activate(context: vscode.ExtensionContext): void {
         if (dataModels.updated > 0) { changes.push(`refreshed ${dataModels.updated} Core Data model(s)`); }
         if (dataModels.removed > 0) { changes.push(`removed ${dataModels.removed} stale Core Data model(s)`); }
         // Sync Files reports entries put to the user, so it never claims everything is in sync while the notification shows.
-        const pending = askAgain && swift.asked > 0
+        const pending = onRequest && swift.asked > 0
             ? `${swift.asked} Swift entr${swift.asked === 1 ? 'y points' : 'ies point'} at a missing file; see the notification.`
             : null;
         if (changes.length === 0) { return pending ? `VSXcode: ${pending}` : null; }

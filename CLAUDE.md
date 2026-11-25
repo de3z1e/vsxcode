@@ -34,7 +34,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   harness in `scripts/lib/extension-harness.js`, shared with `test:language-support`) on temp workspaces: the
   SwiftPM-generated project prompt, the language mode and its rule, package mode's manifest, settings and local
   packages, the Swift extension being optional, a manifest of the user's own, a stored simulator that is gone, each
-  target's files, and the offer to remove a generated package. Requires a full Xcode, since activation runs
+  target's files, the offer to remove a generated package, and that an open adds no file to the project while Sync
+  Project Files does. Requires a full Xcode, since activation runs
   `xcodebuild -list` and lists simulators (one scenario needs an available iOS simulator), and Xcode 27.2 or later for
   the JSON cases. The full description is in `scripts/swiftpm-project-check.js`.
 - `npm run test:sidebar` — Check that the sidebar's Swift Language Version row and the commands acting on the

@@ -243,13 +243,14 @@ interface RegisterOutcome {
     notes: string[];
 }
 
-/** Add the bundle when missing, or re-register it when its versions drifted — a `currentVersion` pointing at a missing version is the same momc failure as no entry at all. */
+/** Add the bundle when missing and `adds` allows it, or re-register it when its versions drifted — a `currentVersion` pointing at a missing version is the same momc failure as no entry at all. */
 async function registerBundle(
     rootPath: string,
     pbxContents: string,
     bundlePath: string,
     mapping: TargetDirectoryMapping,
-    log: (message: string) => void
+    log: (message: string) => void,
+    adds: boolean
 ): Promise<RegisterOutcome> {
     const unchanged: RegisterOutcome = { pbxContents, result: 'unchanged', notes: [] };
     const bundleName = path.basename(bundlePath);
@@ -308,6 +309,9 @@ async function registerBundle(
 
         return notes.length > 0 ? { pbxContents: contents, result: 'updated', notes } : unchanged;
     }
+
+    // An unregistered bundle joins only when asked: a workspace opening adds nothing.
+    if (!adds) { return unchanged; }
 
     if (index.versionGroups.some((group) => versionGroupBaseName(group) === bundleName)) {
         log(`${LOG_PREFIX} ${bundleName} matches an existing XCVersionGroup that could not be placed on disk, skipping`);
@@ -406,7 +410,7 @@ export function createDataModelWatcher(
             return true;
         }
 
-        const outcome = await registerBundle(rootPath, pbxContents, bundlePath, mapping, log);
+        const outcome = await registerBundle(rootPath, pbxContents, bundlePath, mapping, log, true);
         if (outcome.result !== 'unchanged' && await writeProjectFile(project.bundle, project.format, outcome.pbxContents, log)) {
             for (const note of outcome.notes) { log(note); }
         }
@@ -455,7 +459,8 @@ export interface DataModelReconcileResult {
 /** Catch-up scan that also clears stale entries: an XCVersionGroup left behind by a bundle deleted outside the watcher fails the build with momc's "No current version for model". */
 export async function reconcileDataModels(
     rootPath: string,
-    log: (message: string) => void
+    log: (message: string) => void,
+    options: { adds?: boolean } = {}
 ): Promise<DataModelReconcileResult> {
     const none: DataModelReconcileResult = { added: 0, updated: 0, removed: 0 };
     const projectBundle = findProjectBundle(rootPath);
@@ -510,7 +515,7 @@ export async function reconcileDataModels(
             if (!mapping || leftToXcode(bundlePath)) { continue; }
 
             // Run against the accumulating contents so each pass sees the last one's edits.
-            const outcome = await registerBundle(rootPath, pbxContents, bundlePath, mapping, log);
+            const outcome = await registerBundle(rootPath, pbxContents, bundlePath, mapping, log, options.adds === true);
             if (outcome.result === 'unchanged') { continue; }
             pbxContents = outcome.pbxContents;
             notes.push(...outcome.notes);

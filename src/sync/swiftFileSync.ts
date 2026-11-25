@@ -1049,6 +1049,8 @@ export interface SwiftRepairOptions {
     kept?: KeptEntries;
     /** Ask about kept entries too, as Sync Files does. */
     askAgain?: boolean;
+    /** Add the unregistered files in target folders, as Sync Files does; absent, none is added, as when a workspace opens. */
+    adds?: boolean;
     onRemoved?: (count: number) => void;
 }
 
@@ -1174,7 +1176,7 @@ export async function reconcileSwiftFiles(
         // Assign each file to its most-specific (longest-prefix) target so nested-target files don't land in the enclosing target; dedup files reachable under multiple mappings.
         const seen = new Set<string>();
         let added = 0;
-        for (const mapping of pass.mappings) {
+        for (const mapping of options.adds ? pass.mappings : []) {
             for (const found of await walkSwiftFiles(mapping.absolutePath)) {
                 const filePath = pass.canonical(found);
                 if (seen.has(filePath) || pass.byPath.has(filePath)) { continue; }

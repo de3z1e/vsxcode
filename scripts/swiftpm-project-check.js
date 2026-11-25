@@ -11,6 +11,10 @@
  * workspace state persists between them in a JSON file. Activation runs real tools (xcodebuild -list, simctl), so a
  * full Xcode is required.
  *
+ * Opening a workspace adds nothing to its project: on test:file-sync's project with a Swift file and a Core Data model
+ * its target folders hold and it doesn't list, the open leaves the project file as it is, and the Sync Project Files
+ * command then adds both and says so.
+ *
  * Projects in Xcode's JSON format (project.xcproj) get the same choice, listing and backing up project.xcproj. The
  * extension's own handling of the project file is checked through the same activation: a setting command writes only a
  * changed text, which xcprojformatter leaves as it is; a project file appearing in a package checkout, or the workspace
@@ -298,6 +302,15 @@ function makeWorkspace(kind) {
         write('Extras/Helper.swift', 'enum Helper {}\n');
         if (kind === 'managed') { write('Package.swift', OUTDATED_MANIFEST); }
         write('.vscode/.swift-format', '{\n    "version": 1,\n    "lineLength": 120\n}\n');
+    } else if (kind === 'file-sync') {
+        // test:file-sync's project, with a Swift file and a Core Data model in its target folders that it doesn't list.
+        write('FixtureApp.xcodeproj/project.pbxproj', fs.readFileSync(path.join(FIXTURES, 'file-sync', 'FixtureApp.pbxproj.txt'), 'utf8'));
+        const sources = JSON.parse(fs.readFileSync(path.join(FIXTURES, 'file-sync', 'sources.json'), 'utf8')).files;
+        for (const [relative, text] of Object.entries(sources)) { write(relative, text); }
+        write('MyKit/Unregistered.swift', 'struct Unregistered {}\n');
+        write('MyApp/Models/Archive.xcdatamodeld/.xccurrentversion',
+            sources['MyApp/Models/Store.xcdatamodeld/.xccurrentversion'].replace('Store.xcdatamodel', 'Archive.xcdatamodel'));
+        write('MyApp/Models/Archive.xcdatamodeld/Archive.xcdatamodel/contents', sources['MyApp/Models/Store.xcdatamodeld/Store.xcdatamodel/contents']);
     } else {
         // No project yet; the scenario creates one. The config file makes the profile step visible, as above.
         write('.vscode/.swift-format', '{\n    "version": 1,\n    "lineLength": 120\n}\n');
@@ -605,6 +618,25 @@ const SCENARIOS = [
             expect.that(of(open, 'state').some((event) => event.key === 'swiftFormatProfileMode'), 'swift-format profile not set');
             expect.that(open.changed.includes('Package.swift'), 'Package.swift not generated');
             return { workspace, problems: expect.problems, logs: [open] };
+        }
+    },
+    {
+        name: 'an open adds no file to the project, Sync Project Files adds them',
+        run() {
+            const workspace = makeWorkspace('file-sync');
+            const [open, synced] = runPackage(workspace, [{ kind: 'activate' }, { kind: 'command', id: 'vsxcode.syncProjectFiles' }]);
+            const expect = expectations('open and Sync Files');
+            for (const result of [open, synced]) { checkNoCrash(result, expect); }
+            const project = 'FixtureApp.xcodeproj/project.pbxproj';
+            const openAdds = [...logLines(open, 'reconcile: added'), ...logLines(open, 'Registered Archive')];
+            expect.that(!open.changed.includes(project) && openAdds.length === 0, `the open wrote the project file: ${openAdds.join('; ')}`);
+            expect.that(synced.changed.includes(project), 'Sync Files did not write the project file');
+            expect.that(logLines(synced, 'reconcile: added Unregistered.swift to MyKit').length === 1, 'Sync Files did not add MyKit/Unregistered.swift');
+            expect.that(logLines(synced, 'Registered Archive.xcdatamodeld in MyApp').length === 1, 'Sync Files did not register Archive.xcdatamodeld');
+            const notices = of(synced, 'info').map((event) => event.message);
+            expect.that(notices.some((message) => message.includes('added 1 Swift file(s)') && message.includes('added 1 Core Data model(s)')),
+                `Sync Files' notice: ${notices.join(' | ')}`);
+            return { workspace, problems: expect.problems, logs: [open, synced] };
         }
     },
     {
