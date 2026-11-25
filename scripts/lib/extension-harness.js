@@ -589,7 +589,7 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                         record('exists', { found: step.exists.map((parts) => fs.existsSync(joined(parts))) });
                     }
                     if (step.untilNewer) {
-                        // Until a build has rewritten one of the files since the other was saved.
+                        // Until one of the files has been written since the other was.
                         const modified = (parts) => { try { return fs.statSync(joined(parts)).mtimeMs; } catch { return undefined; } };
                         const newer = () => {
                             const than = modified(step.untilNewer.than);

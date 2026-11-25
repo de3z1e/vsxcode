@@ -36,7 +36,8 @@
  *    target Xcode compiled must be the graph's on module name, sources, semantic flags, SDK, triple and main file: the
  *    file a module runs from, in place of `-parse-as-library` itself, since Xcode counts the files it generates (asset
  *    symbols beside a lone source make two files and no main file, which the graph gives the one file it serves by
- *    passing `-parse-as-library`). SwiftPM must load the Package.swift package mode generates for the copy. The copy,
+ *    passing `-parse-as-library`). SwiftPM must load the Package.swift package mode generates for the copy, and that
+ *    open of the copy must leave its project file byte for byte as it was. The copy,
  *    its DerivedData and its Core Data classes go when the line is done; a failed build's output stays in the temp
  *    folder. Such projects are private: only counts and line numbers are printed. A project whose packages or sources
  *    lie above the bundle's folder, or whose script phase runs git, fails to build in the copy.
@@ -81,7 +82,8 @@
 // path, a tab and a scheme, also compares the graph with Xcode on those local projects: each is copied without `.git`
 // into the temp folder and built there for testing (with `build` where xcodebuild refuses the scheme for testing),
 // every project target Xcode compiled must be the graph's on module name, sources, semantic flags, SDK, triple and main
-// file, and SwiftPM must load the package package mode generates for the copy; only counts and line numbers are
+// file, SwiftPM must load the package package mode generates for the copy, and opening the copy must leave its project
+// file as it was; only counts and line numbers are
 // printed, since such projects are private. Requires a full Xcode 27.2 or later and a simulator on iOS 27 or later;
 // **re-run after every Xcode upgrade**. The checks share `scripts/lib/xcodebuild.js`: how a Swift driver line is split
 // and which flags count as semantic, the simulator pick, and the reader of Xcode's file-type specs.
@@ -930,8 +932,18 @@ function checkCorpus(environment, listFile) {
 
             step = 'the generated package';
             const shim = writeXcrunShim(path.join(copyRoot, 'shim'));
+            const beforeOpen = fs.readFileSync(definition, 'utf8');
+            // A large open stays silent past a step's quiet and logs no end, so the manifest written after this marker ends it.
+            const opened = path.join(copyRoot, 'opened');
+            fs.writeFileSync(opened, '');
             // A large project's activation takes longer than the harness's own limit allows.
-            runSteps({ root: work, statePath: path.join(copyRoot, 'state.json') }, [{ kind: 'activate' }], { environment: shimEnvironment(shim, 'missing'), timeoutMs: 10 * 60 * 1000 });
+            runSteps({ root: work, statePath: path.join(copyRoot, 'state.json') }, [
+                { kind: 'activate' },
+                { kind: 'file', untilNewer: { files: [path.join(work, 'Package.swift')], than: opened }, timeoutMs: 5 * 60 * 1000 }
+            ], { environment: shimEnvironment(shim, 'missing'), timeoutMs: 10 * 60 * 1000 });
+            const afterOpen = fs.readFileSync(definition, 'utf8');
+            report(afterOpen === beforeOpen, `${label}: opening leaves the project file unchanged`,
+                afterOpen === beforeOpen ? '' : `${beforeOpen.split('\n').length} line(s) before, ${afterOpen.split('\n').length} after`);
             const described = fs.existsSync(path.join(work, 'Package.swift'))
                 ? spawnSync('xcrun', ['swift', 'package', '--package-path', work, '--scratch-path', path.join(copyRoot, 'swiftpm'), 'describe', '--type', 'json'],
                     { cwd: copyRoot, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 15 * 60 * 1000 })

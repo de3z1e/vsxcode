@@ -73,8 +73,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   types, the module names, and Package.swift's settings against `scripts/fixtures/build-graph/swift-settings.json`.
   `npm run test:build-graph -- --update` rewrites that file and stops — review that diff. Setting
   `VSXCODE_BUILD_GRAPH_CORPUS=<file>`, whose lines each name a project bundle's absolute path, a tab and a scheme,
-  also compares the graph with Xcode on those local projects, each built in a copy in the temp folder, printing counts
-  and line numbers only. Requires a full Xcode 27.2 or later and a simulator on iOS 27 or later; **re-run after every
+  also compares the graph with Xcode on those local projects, each built in a copy in the temp folder, and checks that
+  opening each copy leaves its project file unchanged, printing counts and line numbers only. Requires a full Xcode
+  27.2 or later and a simulator on iOS 27 or later; **re-run after every
   Xcode upgrade**. The full description is in `scripts/build-graph-check.js`.
 - `npm run test:build-server` — Check that the build server (`src/buildServer/server.ts`) serves Xcode's real
   SourceKit-LSP from memory (its folder and socket, diagnostics for the destination, preparing and refreshes, files

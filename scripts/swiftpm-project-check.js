@@ -13,7 +13,8 @@
  *
  * Opening a workspace adds nothing to its project: on test:file-sync's project with a Swift file and a Core Data model
  * its target folders hold and it doesn't list, the open leaves the project file as it is, and the Sync Project Files
- * command then adds both and says so.
+ * command then adds both and says so. The build-graph fixture's open, whose Core Data model lies outside every folder
+ * named after a target, leaves its project file byte for byte as it was too.
  *
  * Projects in Xcode's JSON format (project.xcproj) get the same choice, listing and backing up project.xcproj. The
  * extension's own handling of the project file is checked through the same activation: a setting command writes only a
@@ -417,6 +418,8 @@ const SCENARIOS = [
             try {
                 [open] = runPackage(workspace, [{ kind: 'activate' }]);
                 checkNoCrash(open, expect);
+                // The fixture's Classic.xcdatamodeld lies at the project root, outside every folder named after a target.
+                expect.that(!open.changed.includes('Graph.xcodeproj/project.xcproj'), 'the open changed the project file');
                 const manifest = fs.readFileSync(path.join(work, 'Package.swift'), 'utf8');
                 const { buildGraph } = require(path.join(OUT, 'buildServer', 'buildGraph.js'));
                 const { keptSources, hiddenToSwiftPM } = require(path.join(OUT, 'generators', 'targetFiles.js'));
