@@ -70,6 +70,7 @@
       "Notes/Readme.md",
       "Zeta.txt"
     ],
+    "bundleIdsInEveryConfiguration App": [],
     "parseBuildPhaseIds Kit": {
       "sourcesBuildPhaseId": "C1C1C1C1C1C1C1C1C1C1C1C1",
       "frameworksBuildPhaseId": "0CB19B80452D16D2CD521BA7"
@@ -77,13 +78,16 @@
     "parseExcludedFiles Kit": [
       "Common.swift"
     ],
+    "bundleIdsInEveryConfiguration Kit": [],
     "parseBuildPhaseIds AppTests": {
       "sourcesBuildPhaseId": "DF4400B02C95A2D823EF1A8D",
       "frameworksBuildPhaseId": "706D61BEF450B4220193F881"
     },
     "parseExcludedFiles AppTests": [],
+    "bundleIdsInEveryConfiguration AppTests": [],
     "parseBuildPhaseIds NoSuchTarget": {},
     "parseExcludedFiles NoSuchTarget": [],
+    "bundleIdsInEveryConfiguration NoSuchTarget": [],
     "parseBuildConfigurations": [
       [
         "099BC29B77EF22EF70CB3293",
@@ -335,6 +339,10 @@
           "productName": "$(TARGET_NAME)"
         }
       ]
+    ],
+    "projectConfigurationNames": [
+      "Debug",
+      "Release"
     ],
     "resolveConfigurationListId 614471660AA131A99883C67C": [
       "3BA04114FF1292D4529A89ED",

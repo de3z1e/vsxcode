@@ -17,8 +17,10 @@
       "frameworksBuildPhaseId": "818BF927EFFAD3C94D43D138"
     },
     "parseExcludedFiles EmptyKit": [],
+    "bundleIdsInEveryConfiguration EmptyKit": [],
     "parseBuildPhaseIds NoSuchTarget": {},
     "parseExcludedFiles NoSuchTarget": [],
+    "bundleIdsInEveryConfiguration NoSuchTarget": [],
     "parseBuildConfigurations": [
       [
         "0230E796866B8E66FB8B51DF",
@@ -72,6 +74,10 @@
           "sdkRoot": "iphoneos"
         }
       ]
+    ],
+    "projectConfigurationNames": [
+      "Debug",
+      "Release"
     ],
     "resolveConfigurationListId 614471660AA131A99883C67C": [
       "3BA04114FF1292D4529A89ED",

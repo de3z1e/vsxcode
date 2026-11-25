@@ -16,7 +16,8 @@ src/
 │   ├── buildSettings.ts         — XCBuildConfiguration settings from the project index: typed fields plus every
 │   │                              string or list setting in `raw` (keys in code-point order, values as plutil
 │   │                              unquotes them), configuration lists, project/target settings, mergeWithInherited;
-│   │                              settingsFromRaw (the typed fields rebuilt from a `raw` whose values were evaluated)
+│   │                              settingsFromRaw (the typed fields rebuilt from a `raw` whose values were evaluated);
+│   │                              projectConfigurationNames (the project's build configurations, which the sidebar offers)
 │   ├── schemes.ts               — the project's and a local package's scheme files and test plans (the shared ones
 │   │                              and the user's own):
 │   │                              which targets they name; xcodebuild's listing of a scheme's targets read; which
@@ -238,8 +239,11 @@ src/
     │                              probed lazily from `xcodebuild -help` (stderr) on the same key (no vscode import)
     ├── bundleId.ts              — Bundle id resolution (Info.plist, the project file), Dev Bundle ID suffix, installed
     │                              simulator apps via simctl; the ids builds produce for a PRODUCT_BUNDLE_IDENTIFIER
-    │                              holding build-setting references, from xcodebuild -showBuildSettings -json
-    ├── destination.ts           — Destination type, DerivedData paths, a workspace's index
+    │                              holding build-setting references, from xcodebuild -showBuildSettings -json; a
+    │                              target's literal id in every configuration, which the leftover checks expect
+    ├── destination.ts           — Destination type, the selection's build configuration (stored, else Debug; one the
+    │                              project defines, never a name with shell characters), DerivedData paths, products
+    │                              folders per configuration, a workspace's index
     │                              folder (~/Library/Developer/VSCode/Index/<key>) and in it the editor's build
     │                              folder, its stamps and the record of what a Mac build registered; the
     │                              destination the editor's build names; xcodebuild destination flags (never -sdk)

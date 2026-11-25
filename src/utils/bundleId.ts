@@ -2,7 +2,7 @@ import { promisify } from 'util';
 import { execFile as execFileCallback, exec as execCallback } from 'child_process';
 import { promises as fsp } from 'fs';
 import * as path from 'path';
-import { getBuildSettingsForTarget, getProjectBuildSettings } from '../parsers/buildSettings';
+import { getBuildSettingsForTarget, getProjectBuildSettings, projectConfigurationNames } from '../parsers/buildSettings';
 import { parseNativeTargets } from '../parsers/targets';
 import { isXcodeFirstLaunchComplete } from './version';
 import type { BuildTaskConfig } from '../types/interfaces';
@@ -43,6 +43,27 @@ export function counterpartBundleId(bundleId: string): string {
 /** Whether a bundle id still holds a build-setting reference (`$(…)` or `${…}`), which only Xcode can evaluate. */
 export function hasBuildSettingReference(value: string): boolean {
     return /\$[({]/.test(value);
+}
+
+/** The target's literal bundle id in each project configuration, each once (a formula needs Xcode's evaluation): a build in any may have installed it. */
+export function bundleIdsInEveryConfiguration(contents: string, targetName: string): string[] {
+    const target = parseNativeTargets(contents).find((candidate) => candidate.name === targetName);
+    const ids: string[] = [];
+    for (const configuration of projectConfigurationNames(contents)) {
+        const own = target?.buildConfigurationListId
+            ? getBuildSettingsForTarget(contents, target.buildConfigurationListId, configuration)?.bundleIdentifier
+            : undefined;
+        const id = own ?? getProjectBuildSettings(contents, configuration)?.bundleIdentifier;
+        if (id && !hasBuildSettingReference(id) && !ids.includes(id)) {
+            ids.push(id);
+        }
+    }
+    return ids;
+}
+
+/** The ids builds of these project-file ids install under: each as committed and with Dev Bundle ID's suffix. */
+export function installableBundleIds(ids: readonly string[]): string[] {
+    return ids.flatMap((id) => [id, effectiveBundleId(id, true)]);
 }
 
 /** A target listed once per platform keeps its first value; empty values and ones still holding a reference are dropped. */

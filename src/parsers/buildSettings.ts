@@ -65,6 +65,20 @@ export function parseBuildConfigurations(pbxContents: string): Map<string, Build
     return configs;
 }
 
+/** The project's build configurations in its list's order, as Xcode's scheme editor offers them (not a target's own); empty for unreadable text. */
+export function projectConfigurationNames(pbxContents: string): string[] {
+    const index = readProject(pbxContents);
+    if (typeof index === 'string') { return []; }
+    const listId = stringValue(index.project?.buildConfigurationList);
+    if (listId === undefined) { return []; }
+    const names: string[] = [];
+    for (const id of stringList(index.object(listId)?.buildConfigurations)) {
+        const name = stringValue(index.object(id)?.name);
+        if (name !== undefined && !names.includes(name)) { names.push(name); }
+    }
+    return names;
+}
+
 /** The configuration ids of a configuration list; empty for an unknown list or unreadable text. */
 export function resolveConfigurationListId(pbxContents: string, listId: string): string[] {
     const index = readProject(pbxContents);

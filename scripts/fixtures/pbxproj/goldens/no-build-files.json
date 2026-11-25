@@ -17,6 +17,7 @@
       "frameworksBuildPhaseId": "B20000000000000000000702"
     },
     "parseExcludedFiles EmptyKit": [],
+    "bundleIdsInEveryConfiguration EmptyKit": [],
     "parseBuildConfigurations": [
       [
         "7F0000000000000000000A03",
@@ -70,6 +71,10 @@
           "productName": "$(TARGET_NAME)"
         }
       ]
+    ],
+    "projectConfigurationNames": [
+      "Debug",
+      "Release"
     ],
     "resolveConfigurationListId 7F0000000000000000000A01": [
       "B20000000000000000000A02",

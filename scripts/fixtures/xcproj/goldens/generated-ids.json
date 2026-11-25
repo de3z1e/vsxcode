@@ -17,8 +17,12 @@
       "frameworksBuildPhaseId": "5DA4D9B6B3F0F3396632484E"
     },
     "parseExcludedFiles SampleKit": [],
+    "bundleIdsInEveryConfiguration SampleKit": [
+      "SampleKit"
+    ],
     "parseBuildPhaseIds NoSuchTarget": {},
     "parseExcludedFiles NoSuchTarget": [],
+    "bundleIdsInEveryConfiguration NoSuchTarget": [],
     "parseBuildConfigurations": [
       [
         "19CB39FC9A4F9896F5172AC6",
@@ -97,6 +101,10 @@
           "macosxDeploymentTarget": "10.13"
         }
       ]
+    ],
+    "projectConfigurationNames": [
+      "Debug",
+      "Release"
     ],
     "resolveConfigurationListId 614471660AA131A99883C67C": [
       "3BA04114FF1292D4529A89ED",

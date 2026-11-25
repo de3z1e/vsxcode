@@ -56,20 +56,30 @@
       "resourcesBuildPhaseId": "CA6D4D522CDB26997FC6C86C"
     },
     "parseExcludedFiles SampleApp": [],
+    "bundleIdsInEveryConfiguration SampleApp": [
+      "com.example.SampleApp"
+    ],
     "parseBuildPhaseIds SampleAppUITests": {
       "sourcesBuildPhaseId": "971A57C17F1702BC4298EC74",
       "frameworksBuildPhaseId": "D4FBD52DAF315571B9EFA7F7",
       "resourcesBuildPhaseId": "8B6BDE4BDC4D6F30E3B5ABC3"
     },
     "parseExcludedFiles SampleAppUITests": [],
+    "bundleIdsInEveryConfiguration SampleAppUITests": [
+      "com.example.SampleAppUITests"
+    ],
     "parseBuildPhaseIds SampleAppTests": {
       "sourcesBuildPhaseId": "F3ADEC45900B6B2E4D2AB18D",
       "frameworksBuildPhaseId": "EB1D8B1793DEF3CCF9DEDD99",
       "resourcesBuildPhaseId": "EFD7DE18E965FD2E1380F1BC"
     },
     "parseExcludedFiles SampleAppTests": [],
+    "bundleIdsInEveryConfiguration SampleAppTests": [
+      "com.example.SampleAppTests"
+    ],
     "parseBuildPhaseIds NoSuchTarget": {},
     "parseExcludedFiles NoSuchTarget": [],
+    "bundleIdsInEveryConfiguration NoSuchTarget": [],
     "parseBuildConfigurations": [
       [
         "185A7BE2D75569B050C7DAC5",
@@ -253,6 +263,10 @@
           "productName": "$(TARGET_NAME)"
         }
       ]
+    ],
+    "projectConfigurationNames": [
+      "Debug",
+      "Release"
     ],
     "resolveConfigurationListId 614471660AA131A99883C67C": [
       "3BA04114FF1292D4529A89ED",

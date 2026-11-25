@@ -23,8 +23,12 @@
       "Info.plist",
       "Supporting Files/Notes.txt"
     ],
+    "bundleIdsInEveryConfiguration SyncApp": [
+      "com.example.SyncApp"
+    ],
     "parseBuildPhaseIds NoSuchTarget": {},
     "parseExcludedFiles NoSuchTarget": [],
+    "bundleIdsInEveryConfiguration NoSuchTarget": [],
     "parseBuildConfigurations": [
       [
         "3BA04114FF1292D4529A89ED",
@@ -82,6 +86,10 @@
           "productName": "$(TARGET_NAME)"
         }
       ]
+    ],
+    "projectConfigurationNames": [
+      "Debug",
+      "Release"
     ],
     "resolveConfigurationListId 614471660AA131A99883C67C": [
       "3BA04114FF1292D4529A89ED",

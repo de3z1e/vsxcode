@@ -1,16 +1,19 @@
 import type { BuildTaskConfig } from '../types/interfaces';
 import { devBundleIdOverrideArgs } from '../utils/bundleId';
-import { derivedDataShellPathForScheme, editorBuildDestination, getDestinationType, productDirForDestination, xcodebuildDestinationFlags } from '../utils/destination';
+import { buildConfigurationOf, DEFAULT_BUILD_CONFIGURATION, derivedDataShellPathForScheme, editorBuildDestination, getDestinationType, productDirForDestination, xcodebuildDestinationFlags } from '../utils/destination';
 import { currentXcodeToolchain, revealSimulatorCommand } from '../utils/xcodeToolchain';
 import type { XcodeToolchain } from '../utils/xcodeToolchain';
 
-function xcodebuildArgs(config: BuildTaskConfig): string[] {
+/** Tests build Debug whatever is selected, as Xcode's Test action does: Release turns off testability, which `@testable import` needs. */
+const TEST_CONFIGURATION = DEFAULT_BUILD_CONFIGURATION;
+
+function xcodebuildArgs(config: BuildTaskConfig, configuration: string): string[] {
     const derivedData = derivedDataShellPathForScheme(config.schemeName);
     return [
         'set -eo pipefail; xcodebuild',
         `-project "${config.projectFile}"`,
         `-scheme "${config.schemeName}"`,
-        '-configuration Debug',
+        `-configuration ${shellQuoted(configuration)}`,
         ...xcodebuildDestinationFlags(config),
         `-derivedDataPath "${derivedData}"`,
         ...devBundleIdOverrideArgs(config),
@@ -22,16 +25,17 @@ function devicectlId(config: BuildTaskConfig): string {
     return config.deviceIdentifier || config.simulatorUdid || config.simulatorDevice;
 }
 
-// Shell-string path ($HOME-relative) to the built .app for the active destination.
+// Shell-string path ($HOME-relative) to the built .app for the active destination and configuration, for double quotes
+// (a configuration whose name holds what acts there can't be picked: isOfferableConfigurationName).
 function appBundleShellPath(config: BuildTaskConfig): string {
     const derivedData = derivedDataShellPathForScheme(config.schemeName);
-    const productDir = productDirForDestination(getDestinationType(config));
+    const productDir = productDirForDestination(getDestinationType(config), buildConfigurationOf(config));
     return `${derivedData}/Build/Products/${productDir}/${config.productName}.app`;
 }
 
 export function buildCommandLine(config: BuildTaskConfig): string {
     const parts = [
-        ...xcodebuildArgs(config),
+        ...xcodebuildArgs(config, buildConfigurationOf(config)),
         'build 2>&1',
     ];
     // IconServices keys its icon cache on the .app wrapper's mod date, which incremental
@@ -100,7 +104,7 @@ export function editorListingCommandLine(projectFile: string, scheme: string, de
 
 export function buildForTestingCommandLine(config: BuildTaskConfig): string {
     return [
-        ...xcodebuildArgs(config),
+        ...xcodebuildArgs(config, TEST_CONFIGURATION),
         `build-for-testing -only-testing:"${config.targetName}" 2>&1`,
     ].join(' ');
 }
@@ -127,7 +131,7 @@ export function buildInstallCommandLine(config: BuildTaskConfig, toolchain: Xcod
     if (getDestinationType(config) === 'device') {
         const devId = devicectlId(config);
         return [
-            ...xcodebuildArgs(config),
+            ...xcodebuildArgs(config, buildConfigurationOf(config)),
             'build 2>&1',
             `&& ${BUNDLE_ID_FROM_INFOPLIST(appPath)}`,
             `&& xcrun devicectl device install app --device "${devId}" "${appPath}"`,
@@ -137,7 +141,7 @@ export function buildInstallCommandLine(config: BuildTaskConfig, toolchain: Xcod
 
     const udid = config.simulatorUdid || config.simulatorDevice;
     return [
-        ...xcodebuildArgs(config),
+        ...xcodebuildArgs(config, buildConfigurationOf(config)),
         'build 2>&1',
         `&& ${BUNDLE_ID_FROM_INFOPLIST(appPath)}`,
         `&& { xcrun simctl boot "${udid}" 2>/dev/null || true`,
@@ -165,7 +169,7 @@ export function runAndDebugCommandLine(config: BuildTaskConfig): string {
 }
 
 export function testCommandLine(config: BuildTaskConfig, toolchain: XcodeToolchain = currentXcodeToolchain()): string {
-    const args = [...xcodebuildArgs(config), `test -only-testing:"${config.targetName}" 2>&1`];
+    const args = [...xcodebuildArgs(config, TEST_CONFIGURATION), `test -only-testing:"${config.targetName}" 2>&1`];
     if (getDestinationType(config) === 'simulator') {
         const udid = config.simulatorUdid || config.simulatorDevice;
         args.unshift(`xcrun simctl boot "${udid}" 2>/dev/null || true; ${revealSimulatorCommand(udid, toolchain)};`);

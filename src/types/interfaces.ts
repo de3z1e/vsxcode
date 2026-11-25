@@ -196,6 +196,8 @@ export interface BuildTaskConfig {
     // Build-time only: suffixes PRODUCT_BUNDLE_IDENTIFIER via an xcodebuild
     // override so the dev app installs beside the shipping one. Never writes pbxproj.
     devBundleId?: boolean;
+    // Read through buildConfigurationOf(): absent (a selection stored before the choice existed) builds Debug.
+    buildConfiguration?: string;
 }
 
 export interface SwiftFormatConfig {

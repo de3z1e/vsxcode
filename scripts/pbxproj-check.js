@@ -53,6 +53,7 @@ const versionGroups = load('parsers/versionGroups.js');
 const project = load('parsers/project.js');
 const projectIndex = load('parsers/projectIndex.js');
 const writers = load('writers/pbxproj.js');
+const bundleIds = load('utils/bundleId.js');
 
 // Entry families — the name before the first space, or `writer <function>` for edits — whose output on the
 // comment-stripped fixture must equal the commented golden. Every recorded family must be here: a new entry can't
@@ -62,6 +63,7 @@ const COMMENT_FREE = new Set([
     'parseGroups', 'findMainGroupId', 'buildGroupDirectories', 'resolveGroupForPath', 'parseVersionGroups',
     'findFileReferencePath', 'findBuildFileId',
     'parseBuildConfigurations', 'resolveConfigurationListId', 'getBuildSettingsForTarget', 'getProjectBuildSettings',
+    'projectConfigurationNames', 'bundleIdsInEveryConfiguration',
     'parseSwiftVersion', 'parseDeploymentTargets', 'parseDefaultLocalization', 'parseExcludedFiles',
     'parseSwiftPackageReferences', 'parseSwiftPackageProductDependencies',
     'parseFrameworksBuildPhase', 'parseLinkedFrameworksForTarget', 'parseResourcesBuildPhase', 'parseResourcesForTarget',
@@ -534,8 +536,10 @@ function parserEntries(text, inputs) {
     for (const name of inputs.targets) {
         record(`parseBuildPhaseIds ${name}`, () => targets.parseBuildPhaseIds(text, name));
         record(`parseExcludedFiles ${name}`, () => project.parseExcludedFiles(text, name));
+        record(`bundleIdsInEveryConfiguration ${name}`, () => bundleIds.bundleIdsInEveryConfiguration(text, name));
     }
     record('parseBuildConfigurations', () => mapEntries(buildSettings.parseBuildConfigurations(text)));
+    record('projectConfigurationNames', () => buildSettings.projectConfigurationNames(text));
     for (const listId of inputs.configurationLists) {
         record(`resolveConfigurationListId ${listId}`, () => buildSettings.resolveConfigurationListId(text, listId));
         for (const configuration of CONFIGURATIONS) {

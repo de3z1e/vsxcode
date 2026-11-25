@@ -23,8 +23,12 @@
       "Info.plist",
       "Supporting Files/Notes.txt"
     ],
+    "bundleIdsInEveryConfiguration SyncApp": [
+      "com.example.SyncApp"
+    ],
     "parseBuildPhaseIds NoSuchTarget": {},
     "parseExcludedFiles NoSuchTarget": [],
+    "bundleIdsInEveryConfiguration NoSuchTarget": [],
     "parseBuildConfigurations": [
       [
         "A10000000000000000000A03",
@@ -82,6 +86,10 @@
           "productName": "$(TARGET_NAME)"
         }
       ]
+    ],
+    "projectConfigurationNames": [
+      "Debug",
+      "Release"
     ],
     "resolveConfigurationListId A10000000000000000000A01": [
       "E70000000000000000000A02",

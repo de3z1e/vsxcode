@@ -61,20 +61,30 @@
     "parseExcludedFiles StoryboardSample": [
       "Info.plist"
     ],
+    "bundleIdsInEveryConfiguration StoryboardSample": [
+      "com.example.StoryboardSample"
+    ],
     "parseBuildPhaseIds StoryboardSampleTests": {
       "sourcesBuildPhaseId": "2091ECFD305908CA0023A3C6",
       "frameworksBuildPhaseId": "2091ECFE305908CA0023A3C6",
       "resourcesBuildPhaseId": "2091ECFF305908CA0023A3C6"
     },
     "parseExcludedFiles StoryboardSampleTests": [],
+    "bundleIdsInEveryConfiguration StoryboardSampleTests": [
+      "com.example.StoryboardSampleTests"
+    ],
     "parseBuildPhaseIds StoryboardSampleUITests": {
       "sourcesBuildPhaseId": "2091ED07305908CA0023A3C6",
       "frameworksBuildPhaseId": "2091ED08305908CA0023A3C6",
       "resourcesBuildPhaseId": "2091ED09305908CA0023A3C6"
     },
     "parseExcludedFiles StoryboardSampleUITests": [],
+    "bundleIdsInEveryConfiguration StoryboardSampleUITests": [
+      "com.example.StoryboardSampleUITests"
+    ],
     "parseBuildPhaseIds NoSuchTarget": {},
     "parseExcludedFiles NoSuchTarget": [],
+    "bundleIdsInEveryConfiguration NoSuchTarget": [],
     "parseBuildConfigurations": [
       [
         "2091ED13305908CA0023A3C6",
@@ -397,6 +407,10 @@
           "productName": "$(TARGET_NAME)"
         }
       ]
+    ],
+    "projectConfigurationNames": [
+      "Debug",
+      "Release"
     ],
     "resolveConfigurationListId 2091ECE6305908C90023A3C6": [
       "2091ED15305908CA0023A3C6",

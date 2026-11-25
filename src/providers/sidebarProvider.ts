@@ -7,9 +7,9 @@ import type { BuildTaskConfig, NativeTarget } from '../types/interfaces';
 import { listAvailableSimulators, listPhysicalDevices, type SimulatorDevice, type PhysicalDevice } from '../utils/simulator';
 import { parseNativeTargets, isTestTarget } from '../parsers/targets';
 import { getBuildSettingsForTarget, getProjectBuildSettings, platformsSupported } from '../parsers/buildSettings';
-import { getDestinationType } from '../utils/destination';
+import { buildConfigurationOf, DEFAULT_BUILD_CONFIGURATION, getDestinationType, productDirForDestination } from '../utils/destination';
 import { detectSupportedSwiftVersions, isXcodeFirstLaunchComplete } from '../utils/version';
-import { listInstalledSimulatorApps, effectiveBundleId, hasBuildSettingReference, resolveBuiltBundleIds, DEV_BUNDLE_ID_SUFFIX, type InstalledAppSummary } from '../utils/bundleId';
+import { listInstalledSimulatorApps, effectiveBundleId, installableBundleIds, bundleIdsInEveryConfiguration, hasBuildSettingReference, resolveBuiltBundleIds, DEV_BUNDLE_ID_SUFFIX, type InstalledAppSummary } from '../utils/bundleId';
 import { describeResolution, resolveProjectFile } from '../utils/projectFile';
 import { describeXcprojProblem } from '../parsers/xcprojIndex';
 import { resolveProductName } from '../utils/productName';
@@ -86,6 +86,7 @@ type SidebarItemType =
     | 'config-target'
     | 'config-scheme'
     | 'config-bundleId'
+    | 'config-buildConfiguration'
     | 'config-simulator'
     | 'config-swiftVersion'
     | 'config-strictConcurrency';
@@ -209,6 +210,7 @@ export class SidebarProvider implements vscode.TreeDataProvider<SidebarItem> {
             items.push(this.createConfigItem('config-strictConcurrency', 'Strict Concurrency Checking',
                 concurrency, 'vsxcode.sidebar.changeStrictConcurrency', 'shield'));
         }
+        items.push(this.createBuildConfigurationItem(config));
         const deviceLabel = this.formatDeviceLabel(config);
         items.push(this.createConfigItem('config-simulator', 'Device', deviceLabel,
             'vsxcode.sidebar.selectSimulator', 'device-mobile'));
@@ -251,6 +253,17 @@ export class SidebarProvider implements vscode.TreeDataProvider<SidebarItem> {
             item.tooltip = `Bundle id from ${this.projectData?.definitionFileName ?? 'the project file'} (the source of truth). Click to edit PRODUCT_BUNDLE_IDENTIFIER.${resolvedNote}${devTooltip}`;
             item.contextValue = `config-bundleId-${devContext}`;
         }
+        return item;
+    }
+
+    private createBuildConfigurationItem(config: BuildTaskConfig): SidebarItem {
+        const configuration = buildConfigurationOf(config);
+        const item = this.createConfigItem('config-buildConfiguration', 'Build Configuration', configuration,
+            'vsxcode.sidebar.changeBuildConfiguration', 'tools');
+        const folder = productDirForDestination(getDestinationType(config), configuration);
+        item.tooltip = `Build and Build & Run build ${configuration} and install the app from its ${folder} folder.`
+            + `\n\nTests build Debug, as Xcode's Test action does, and the editor's language support reads Debug.`
+            + `\n\nClick to pick another configuration the project defines.`;
         return item;
     }
 
@@ -378,6 +391,10 @@ export class SidebarProvider implements vscode.TreeDataProvider<SidebarItem> {
         const bundleIdByTarget: Record<string, string> = {};
         const productNameByTarget: Record<string, string> = {};
         const macSupportByTarget: Record<string, boolean> = {};
+        // What a build produces, its product name and bundle id, is the selected configuration's.
+        const configuration = config ? buildConfigurationOf(config) : DEFAULT_BUILD_CONFIGURATION;
+        // The selected target's id in every configuration: an install under any of them is no leftover.
+        let everyConfigurationBundleId: string[] = [];
 
         const projectFile = config?.projectFile || xcodeProjects[0];
         let definitionFileName: string | undefined;
@@ -397,11 +414,16 @@ export class SidebarProvider implements vscode.TreeDataProvider<SidebarItem> {
                 // Project-level settings act as the inheritance fallback for the
                 // per-target lookups below (platforms, swift version, bundle id).
                 const projectSettings = getProjectBuildSettings(pbxContents, 'Debug');
+                // The bundle id row shows what a build produces; the Swift, concurrency and platform rows read Debug.
+                const builtProjectSettings = configuration === DEFAULT_BUILD_CONFIGURATION
+                    ? projectSettings : getProjectBuildSettings(pbxContents, configuration);
                 for (const t of targets) {
-                    productNameByTarget[t.name] = resolveProductName(pbxContents, t, projectFile);
+                    productNameByTarget[t.name] = resolveProductName(pbxContents, t, projectFile, configuration);
                     const settings = t.buildConfigurationListId
                         ? getBuildSettingsForTarget(pbxContents, t.buildConfigurationListId, 'Debug')
                         : null;
+                    const builtSettings = configuration === DEFAULT_BUILD_CONFIGURATION || !t.buildConfigurationListId
+                        ? settings : getBuildSettingsForTarget(pbxContents, t.buildConfigurationListId, configuration);
                     macSupportByTarget[t.name] = platformsSupported(settings, projectSettings).mac;
                     if (settings?.swiftVersion) {
                         swiftVersionByTarget[t.name] = settings.swiftVersion;
@@ -409,8 +431,8 @@ export class SidebarProvider implements vscode.TreeDataProvider<SidebarItem> {
                     if (settings?.strictConcurrency) {
                         strictConcurrencyByTarget[t.name] = settings.strictConcurrency;
                     }
-                    if (settings?.bundleIdentifier) {
-                        bundleIdByTarget[t.name] = settings.bundleIdentifier;
+                    if (builtSettings?.bundleIdentifier) {
+                        bundleIdByTarget[t.name] = builtSettings.bundleIdentifier;
                     }
                 }
                 if (Object.keys(swiftVersionByTarget).length === 0 && projectSettings?.swiftVersion) {
@@ -423,12 +445,15 @@ export class SidebarProvider implements vscode.TreeDataProvider<SidebarItem> {
                         strictConcurrencyByTarget[t.name] = projectSettings.strictConcurrency;
                     }
                 }
-                if (projectSettings?.bundleIdentifier) {
+                if (builtProjectSettings?.bundleIdentifier) {
                     for (const t of targets) {
                         if (!bundleIdByTarget[t.name]) {
-                            bundleIdByTarget[t.name] = projectSettings.bundleIdentifier;
+                            bundleIdByTarget[t.name] = builtProjectSettings.bundleIdentifier;
                         }
                     }
+                }
+                if (config) {
+                    everyConfigurationBundleId = bundleIdsInEveryConfiguration(pbxContents, config.targetName);
                 }
                 // When SWIFT_STRICT_CONCURRENCY is absent, infer "minimal" for pre-Swift 6
                 // (Swift 6+ has complete by default — hide the row instead of showing it)
@@ -448,7 +473,7 @@ export class SidebarProvider implements vscode.TreeDataProvider<SidebarItem> {
             }
 
             // Started before -list, so its xcodebuild run overlaps that one instead of following it; it never rejects.
-            bundleIdEvaluation = this.evaluateBundleIds(xcodeReady ? bundlePath : undefined, bundleIdByTarget);
+            bundleIdEvaluation = this.evaluateBundleIds(xcodeReady ? bundlePath : undefined, bundleIdByTarget, configuration);
 
             // Scheme discovery needs xcodebuild; skip it when Xcode isn't ready.
             if (xcodeReady) {
@@ -471,7 +496,7 @@ export class SidebarProvider implements vscode.TreeDataProvider<SidebarItem> {
             listAvailableSimulators(),
             listPhysicalDevices(),
             detectSupportedSwiftVersions(),
-            this.findStaleSimulatorInstalls(config, bundleIdByTarget, productNameByTarget),
+            this.findStaleSimulatorInstalls(config, bundleIdByTarget, productNameByTarget, everyConfigurationBundleId),
             bundleIdEvaluation,
         ]);
 
@@ -486,11 +511,11 @@ export class SidebarProvider implements vscode.TreeDataProvider<SidebarItem> {
     }
 
     /** Empty when no id holds a reference, Xcode isn't ready (no projectPath), or xcodebuild fails (logged). */
-    private async evaluateBundleIds(projectPath: string | undefined, bundleIdByTarget: Record<string, string>): Promise<Record<string, string>> {
+    private async evaluateBundleIds(projectPath: string | undefined, bundleIdByTarget: Record<string, string>, configuration: string): Promise<Record<string, string>> {
         const templated = Object.keys(bundleIdByTarget).filter((target) => hasBuildSettingReference(bundleIdByTarget[target]));
         if (!projectPath || templated.length === 0) { return {}; }
         try {
-            const built = await resolveBuiltBundleIds(projectPath, 'Debug');
+            const built = await resolveBuiltBundleIds(projectPath, configuration);
             const evaluated: Record<string, string> = {};
             for (const target of templated) {
                 if (built[target]) {
@@ -510,6 +535,7 @@ export class SidebarProvider implements vscode.TreeDataProvider<SidebarItem> {
         config: BuildTaskConfig | null | undefined,
         bundleIdByTarget: Record<string, string>,
         productNameByTarget: Record<string, string>,
+        everyConfigurationBundleId: readonly string[],
     ): Promise<InstalledAppSummary[]> {
         if (!config || config.isPhysicalDevice || !config.simulatorUdid) { return []; }
         const pbxBundleId = bundleIdByTarget[config.targetName];
@@ -521,8 +547,8 @@ export class SidebarProvider implements vscode.TreeDataProvider<SidebarItem> {
         const productName = productNameByTarget[config.targetName] || config.productName;
         if (!productName) { return []; }
         const installed = await listInstalledSimulatorApps(config.simulatorUdid);
-        // Both halves of the dev/production pair are expected, whichever way the toggle currently sits.
-        const expected = new Set([pbxBundleId, effectiveBundleId(pbxBundleId, true)]);
+        // Both halves of the dev/production pair are expected, whichever way the toggle sits, in every configuration.
+        const expected = new Set(installableBundleIds([pbxBundleId, ...everyConfigurationBundleId]));
         // Match on CFBundleName (defaults to the Xcode product name and is
         // rarely customized). CFBundleDisplayName isn't reliable because
         // users often override it independently of the product name, so a

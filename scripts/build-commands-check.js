@@ -7,12 +7,18 @@
  * can't run on the Mac, so the app that uses it fails to build.
  *
  * Shape (no Xcode needed): the flag list of src/utils/destination.ts for a simulator, a device and My Mac, and
- * the four command lines of src/generators/buildTasks.ts built from it.
+ * the four command lines of src/generators/buildTasks.ts built from it. Then the build configuration: with none
+ * stored, `Release` and `App Store`, Build and Build and Install pass `-configuration '<name>'` (Debug when none is
+ * stored) and every app path names `<name><platform suffix>`; Build for Testing and Test pass Debug whatever is
+ * stored; the products folder the editor's callers get is still Debug's.
  *
  * Live (Xcode 27 or later with a simulator on the fixture's iOS version or later; skipped under an older Xcode,
  * which can't build the fixture): the SwiftUI fixture is built for a simulator with those flags, and the build
  * request Xcode records must carry no SDKROOT among its command-line overrides. A control build with
- * `-sdk iphonesimulator` put back must show the override, so the assertion is one that can fail.
+ * `-sdk iphonesimulator` put back must show the override, so the assertion is one that can fail. Then a Release
+ * build with the configuration words Build passes lands in `Release-iphonesimulator`, its dSYM beside the app, and a
+ * name the project doesn't define builds the project's default configuration without a word, which is why VSXcode
+ * never stores such a name.
  *
  * Usage: npm run test:build-commands
  */
@@ -20,11 +26,14 @@
 // `npm run test:build-commands` — Check the xcodebuild flags the build commands pass for a destination
 // (`src/utils/destination.ts`, `src/generators/buildTasks.ts`): a simulator or a device is named by `-destination
 // "id=…"` alone, in the flag list and in each of the four command lines, with no `-sdk`; a device keeps
-// `-allowProvisioningUpdates`; My Mac's flags are unchanged. Then, under Xcode 27 or later, it builds the SwiftUI
-// fixture for a simulator with those flags and requires that the build request Xcode records overrides no `SDKROOT`
-// (the override reaches package macro targets and breaks them on the simulator); a control build with `-sdk
-// iphonesimulator` put back must show the override. The first half needs no Xcode; the build needs a full Xcode 27 or
-// later and a simulator on iOS 27 or later, and is reported as skipped under an older Xcode.
+// `-allowProvisioningUpdates`; My Mac's flags are unchanged. And the build configuration: Build and Build and Install
+// pass the stored one (Debug when none is stored) and look for the app in its products folder; Build for Testing and
+// Test pass Debug. Then, under Xcode 27 or later, it builds the SwiftUI fixture for a simulator with those flags and
+// requires that the build request Xcode records overrides no `SDKROOT` (the override reaches package macro targets and
+// breaks them on the simulator); a control build with `-sdk iphonesimulator` put back must show the override; a
+// Release build lands in `Release-iphonesimulator` with its dSYM, and an unknown configuration name builds the
+// project's default configuration. The first half needs no Xcode; the builds need a full Xcode 27 or later and a
+// simulator on iOS 27 or later, and are reported as skipped under an older Xcode.
 'use strict';
 
 const fs = require('fs');
@@ -38,7 +47,7 @@ const FIXTURE = path.join(__dirname, 'fixtures', 'pbxproj', 'xcode27-swiftui.txt
 /** The fixture's project needs the iOS 27 SDK. */
 const FIXTURE_MIN_XCODE_MAJOR = 27;
 
-const { xcodebuildDestinationFlags } = require(path.join(OUT, 'utils/destination.js'));
+const { builtAppPath, productDirForDestination, xcodebuildDestinationFlags } = require(path.join(OUT, 'utils/destination.js'));
 const tasks = require(path.join(OUT, 'generators/buildTasks.js'));
 const { currentXcodeToolchain } = require(path.join(OUT, 'utils/xcodeToolchain.js'));
 const { compareVersions, pickSimulator } = require('./lib/xcodebuild.js');
@@ -98,6 +107,43 @@ function checkShape() {
                 `${name}: ${task} passes those flags and no -sdk`);
         }
     }
+}
+
+/** The configuration words of a command line, as zsh would pass them: `-configuration 'App Store'` gives `App Store`. */
+function configurationOf(line) {
+    const found = /-configuration '((?:[^']|'\\'')*)'/.exec(line);
+    return found ? found[1].replace(/'\\''/g, "'") : undefined;
+}
+
+const SUFFIX = { simulator: '-iphonesimulator', device: '-iphoneos', 'device (stored without a destination type)': '-iphoneos', mac: '' };
+
+function checkConfigurations() {
+    console.log('build configuration');
+    for (const [name, base] of Object.entries(CONFIGS)) {
+        for (const stored of [undefined, 'Release', 'App Store']) {
+            const config = stored === undefined ? base : { ...base, buildConfiguration: stored };
+            const expected = stored ?? 'Debug';
+            const label = `${name}, ${stored === undefined ? 'nothing stored' : stored}`;
+            const folder = `Build/Products/${expected}${SUFFIX[name]}/MyApp.app`;
+            const build = tasks.buildCommandLine(config);
+            report(configurationOf(build) === expected, `${label}: Build builds ${expected}`, configurationOf(build));
+            report(configurationOf(tasks.buildForTestingCommandLine(config)) === 'Debug' && configurationOf(tasks.testCommandLine(config, NO_XCODE)) === 'Debug',
+                `${label}: Build for Testing and Test build Debug`);
+            report(builtAppPath(config).endsWith(`/${folder}`), `${label}: the app is looked for in ${expected}${SUFFIX[name]}`, builtAppPath(config));
+            if (name === 'mac') {
+                report(build.includes(`touch -c "$HOME/Library/Developer/VSCode/DerivedData/MyApp/${folder}"`), `${label}: Build touches that app`);
+                continue;
+            }
+            const install = tasks.buildInstallCommandLine(config, NO_XCODE);
+            report(configurationOf(install) === expected && install.includes(`/${folder}`), `${label}: Build and Install builds ${expected} and installs from its folder`);
+            report(tasks.runAndDebugCommandLine(config).includes(`/${folder}/Info.plist`), `${label}: Run and Debug reads the bundle id of that app`);
+            if (name !== 'simulator') {
+                report(tasks.debugConsoleCommandLine(config).includes(`/${folder}/Info.plist`), `${label}: the device console reads the bundle id of that app`);
+            }
+        }
+    }
+    report(productDirForDestination('simulator') === 'Debug-iphonesimulator' && productDirForDestination('device') === 'Debug-iphoneos' && productDirForDestination('mac') === 'Debug',
+        "the products folder the editor's callers ask for is still Debug's");
 }
 
 // ── Live ─────────────────────────────────────────────────────────────────────────────
@@ -168,10 +214,10 @@ function checkLive() {
         fs.writeFileSync(path.join(work, 'SwiftUISample', 'ContentView.swift'), VIEW_SOURCE);
 
         // The shape xcodebuildArgs gives the tasks, with a DerivedData of its own and signing off (the fixture's team is a placeholder).
-        const build = (name, flags) => {
+        const build = (name, flags, configurationWords = "-configuration 'Debug'") => {
             const derivedData = path.join(tmp, `DerivedData-${name}`);
             const commandLine = [
-                'xcodebuild', '-project "SwiftUISample.xcodeproj"', '-scheme "SwiftUISample"', '-configuration Debug',
+                'xcodebuild', '-project "SwiftUISample.xcodeproj"', '-scheme "SwiftUISample"', configurationWords,
                 ...flags, `-derivedDataPath "${derivedData}"`, 'CODE_SIGNING_ALLOWED=NO', 'build 2>&1'
             ].join(' ');
             const result = spawnSync('/bin/zsh', ['-c', commandLine], { cwd: work, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
@@ -195,6 +241,20 @@ function checkLive() {
         report(control.overrides !== undefined && 'SDKROOT' in control.overrides,
             'control: with -sdk put back, the build request does override SDKROOT',
             control.overrides ? `SDKROOT = ${control.overrides.SDKROOT}` : `exit ${control.status}, no build request`);
+
+        // The configuration words exactly as Build passes them for a stored Release.
+        const releaseLine = tasks.buildCommandLine({ ...BASE, simulatorDevice: simulator.name, simulatorUdid: simulator.udid, destinationType: 'simulator', buildConfiguration: 'Release' });
+        const releaseWords = /-configuration '[^']*'/.exec(releaseLine)[0];
+        const release = build('release', flags, releaseWords);
+        const releaseProducts = path.join(release.derivedData, 'Build', 'Products', 'Release-iphonesimulator');
+        report(release.status === 0 && fs.existsSync(path.join(releaseProducts, 'SwiftUISample.app')) && fs.existsSync(path.join(releaseProducts, 'SwiftUISample.app.dSYM')),
+            `with ${releaseWords} the build succeeds into Release-iphonesimulator, its dSYM beside the app`, `exit ${release.status}`);
+        // xcodebuild takes a name it doesn't know for the project's default configuration (the fixture's is Release).
+        const unknown = build('unknown', flags, "-configuration 'Nope'");
+        const unknownProducts = fs.existsSync(path.join(unknown.derivedData, 'Build', 'Products')) ? fs.readdirSync(path.join(unknown.derivedData, 'Build', 'Products')) : [];
+        report(unknown.status === 0 && unknownProducts.includes('Release-iphonesimulator') && !unknownProducts.includes('Nope-iphonesimulator'),
+            "an unknown name builds the project's default configuration, which is why only a name the project defines is stored",
+            `exit ${unknown.status}, products: ${unknownProducts.join(', ') || 'none'}`);
     } catch (error) {
         // Something threw before the checks finished: say where the logs are instead of leaving the folder unnamed.
         console.log(`        work folder kept in ${tmp}`);
@@ -209,6 +269,7 @@ function checkLive() {
 }
 
 checkShape();
+checkConfigurations();
 checkLive();
 
 if (failures > 0) {

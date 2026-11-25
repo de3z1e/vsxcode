@@ -162,6 +162,7 @@ const { writeXcrunShim, shimEnvironment } = require('./lib/xcrun-shim.js');
 
 const OUT = path.join(__dirname, '..', 'out');
 const { indexPathForWorkspace } = require(path.join(OUT, 'utils', 'destination.js'));
+const { bundleIdsInEveryConfiguration } = require(path.join(OUT, 'utils', 'bundleId.js'));
 const { derivedSourcesPathForWorkspace } = require(path.join(OUT, 'utils', 'coreDataCodegen.js'));
 
 const FIXTURES = path.join(__dirname, 'fixtures');
@@ -218,6 +219,17 @@ function replaceOnce(text, from, to) {
     if (count !== 1) { throw new Error(`the fixture holds ${count} of ${JSON.stringify(from)}, not one`); }
     return text.replace(from, () => to);
 }
+
+/** `text` with `from` replaced by `to` inside the pbxproj object whose id is `id`, which must hold it once. */
+function replaceInObject(text, id, from, to) {
+    const start = text.indexOf(`\t\t${id} `);
+    const end = start === -1 ? -1 : text.indexOf('\n\t\t};', start);
+    if (end === -1) { throw new Error(`the fixture has no object ${id}`); }
+    return text.slice(0, start) + replaceOnce(text.slice(start, end), from, to) + text.slice(end);
+}
+/** SyncApp's Release configurations in pbxproj/synchronized.txt: the project's and the target's. */
+const RELEASE_OF_PROJECT = 'A10000000000000000000A03';
+const RELEASE_OF_TARGET = 'E70000000000000000000A06';
 
 /** xcprojformatter's canonical form of a bundle's project.xcproj, or undefined when it rejects the file. */
 function xcprojCanonical(bundle) {
@@ -939,6 +951,127 @@ const SCENARIOS = [
             expect.that(logLines(edited, 'SyncApp builds Renamed, not SyncApp: the stored selection follows').length === 1 && state().buildTaskConfig.productName === 'Renamed',
                 `after PRODUCT_NAME changed in the project file the stored product is ${JSON.stringify(state().buildTaskConfig.productName)}`);
             return { workspace, problems: expect.problems, logs: [open, reopen, edited] };
+        }
+    },
+    {
+        name: "the build configuration: picked among the project's own, stored with the product name it builds, and kept by the build-task wizard, in both formats",
+        run() {
+            const expect = expectations('build configuration');
+            const simulator = availableSimulatorName();
+            const logs = [];
+            for (const [kind, projectPath, project] of [
+                ['ordinary', 'SyncApp.xcodeproj/project.pbxproj',
+                    replaceInObject(SYNC_APP_PBXPROJ, RELEASE_OF_TARGET, 'PRODUCT_NAME = "$(TARGET_NAME)";', 'PRODUCT_NAME = SyncAppRelease;')],
+                // A plain key wins over a [config=…] one in Xcode's lowering, so both configurations get one of their own.
+                ['ordinary-json', 'SyncApp.xcodeproj/project.xcproj',
+                    replaceOnce(SYNC_APP_JSON, '"PRODUCT_NAME": "$(TARGET_NAME)",', '"PRODUCT_NAME[config=Debug]": "$(TARGET_NAME)",\n        "PRODUCT_NAME[config=Release]": "SyncAppRelease",')]
+            ]) {
+                const workspace = makeWorkspace(kind);
+                fs.writeFileSync(path.join(workspace.root, projectPath), project);
+                const stored = () => JSON.parse(fs.readFileSync(workspace.statePath, 'utf8')).buildTaskConfig || {};
+                const [open] = runSteps(workspace, [{ kind: 'activate' }]);
+                checkNoCrash(open, expect);
+                expect.that(stored().buildConfiguration === undefined && stored().productName === 'SyncApp',
+                    `${kind}: a new workspace stored the configuration ${JSON.stringify(stored().buildConfiguration)} and the product ${JSON.stringify(stored().productName)}`);
+                const [reopen, picked] = runSteps(workspace, [
+                    { kind: 'activate' },
+                    { kind: 'command', id: 'vsxcode.sidebar.changeBuildConfiguration', inputs: ['Release'] }
+                ]);
+                for (const result of [reopen, picked]) { checkNoCrash(result, expect); }
+                const offered = of(picked, 'createQuickPick')[0];
+                expect.that(offered !== undefined && JSON.stringify(offered.labels) === '["Debug","Release"]',
+                    `${kind}: the picker offered ${JSON.stringify(offered && offered.labels)}`);
+                expect.that(logLines(picked, '[build-configuration] Build and Build & Run build Release').length === 1
+                    && stored().buildConfiguration === 'Release' && stored().productName === 'SyncAppRelease',
+                    `${kind}: after picking Release the selection holds ${JSON.stringify(stored().buildConfiguration)} and ${JSON.stringify(stored().productName)}`);
+                const [, configured] = runSteps(workspace, [
+                    { kind: 'activate' },
+                    { kind: 'command', id: 'vsxcode.generateBuildTasks', inputs: simulator ? [simulator] : [] }
+                ]);
+                checkNoCrash(configured, expect);
+                expect.that(of(configured, 'state').some((event) => event.key === 'buildTaskConfig'), `${kind}: the build-task wizard stored nothing`);
+                expect.that(stored().buildConfiguration === 'Release' && stored().productName === 'SyncAppRelease',
+                    `${kind}: after the wizard the selection holds ${JSON.stringify(stored().buildConfiguration)} and ${JSON.stringify(stored().productName)}`);
+                logs.push(open, reopen, picked, configured);
+            }
+            return { problems: expect.problems, logs };
+        }
+    },
+    {
+        name: "a stored build configuration the project doesn't define is replaced when the workspace opens, and when a project-file change removes the selected one, in both formats",
+        run() {
+            const expect = expectations('configuration gone');
+            const logs = [];
+            for (const [kind, projectPath, glob, project, renamed] of [
+                ['ordinary', 'SyncApp.xcodeproj/project.pbxproj', '**/*.pbxproj', SYNC_APP_PBXPROJ,
+                    replaceInObject(replaceInObject(SYNC_APP_PBXPROJ, RELEASE_OF_PROJECT, 'name = Release;', 'name = Production;'),
+                        RELEASE_OF_TARGET, 'name = Release;', 'name = Production;').split('defaultConfigurationName = Release;').join('defaultConfigurationName = Production;')],
+                ['ordinary-json', 'SyncApp.xcodeproj/project.xcproj', '**/*.xcproj', SYNC_APP_JSON,
+                    replaceOnce(replaceOnce(SYNC_APP_JSON, '"default-configuration": "Release",', '"default-configuration": "Production",'),
+                        '    "Debug",\n    "Release",\n', '    "Debug",\n    "Production",\n')]
+            ]) {
+                const workspace = makeWorkspace(kind);
+                const state = () => JSON.parse(fs.readFileSync(workspace.statePath, 'utf8'));
+                const [open] = runSteps(workspace, [{ kind: 'activate' }]);
+                checkNoCrash(open, expect);
+                // A selection stored for a configuration this project lacks (another project's, or one since deleted).
+                fs.writeFileSync(workspace.statePath, JSON.stringify({ ...state(), buildTaskConfig: { ...state().buildTaskConfig, buildConfiguration: 'Staging' } }));
+                const [reopen, picked, removed] = runSteps(workspace, [
+                    { kind: 'activate' },
+                    { kind: 'command', id: 'vsxcode.sidebar.changeBuildConfiguration', inputs: ['Release'] },
+                    { kind: 'fire', glob, event: 'change', relative: projectPath, write: { relative: projectPath, contents: renamed } }
+                ]);
+                for (const result of [reopen, picked, removed]) { checkNoCrash(result, expect); }
+                expect.that(logLines(reopen, 'defines no configuration Staging: Debug is selected in its place').length === 1
+                    && of(reopen, 'state').some((event) => event.key === 'buildTaskConfig'),
+                    `${kind}: a stored configuration the project lacks was not replaced when the workspace opened`);
+                expect.that(logLines(picked, 'Build and Build & Run build Release').length === 1, `${kind}: Release could not be picked`);
+                expect.that(logLines(removed, 'defines no configuration Release: Debug is selected in its place').length === 1
+                    && state().buildTaskConfig.buildConfiguration === 'Debug',
+                    `${kind}: after the project dropped Release the selection holds ${JSON.stringify(state().buildTaskConfig.buildConfiguration)}`);
+                expect.that(project !== renamed, `${kind}: the renamed project is the fixture itself`);
+                logs.push(open, reopen, picked, removed);
+            }
+            return { problems: expect.problems, logs };
+        }
+    },
+    {
+        name: "bundle ids that differ per configuration: a pick is no rename, a rename of the selected configuration's id is, in both formats",
+        run() {
+            const expect = expectations('rename per configuration');
+            const logs = [];
+            const RELEASE_ID = 'com.example.SyncApp.release';
+            const RENAMED_ID = 'com.example.SyncApp.release2';
+            for (const [kind, projectPath, glob, project] of [
+                ['ordinary', 'SyncApp.xcodeproj/project.pbxproj', '**/*.pbxproj',
+                    replaceInObject(SYNC_APP_PBXPROJ, RELEASE_OF_TARGET, 'PRODUCT_BUNDLE_IDENTIFIER = com.example.SyncApp;', `PRODUCT_BUNDLE_IDENTIFIER = ${RELEASE_ID};`)],
+                ['ordinary-json', 'SyncApp.xcodeproj/project.xcproj', '**/*.xcproj',
+                    replaceOnce(SYNC_APP_JSON, '"PRODUCT_BUNDLE_IDENTIFIER": "com.example.SyncApp",',
+                        `"PRODUCT_BUNDLE_IDENTIFIER[config=Debug]": "com.example.SyncApp",\n        "PRODUCT_BUNDLE_IDENTIFIER[config=Release]": "${RELEASE_ID}",`)]
+            ]) {
+                expect.that(JSON.stringify(bundleIdsInEveryConfiguration(project, 'SyncApp')) === JSON.stringify(['com.example.SyncApp', RELEASE_ID]),
+                    `${kind}: the ids in every configuration are ${JSON.stringify(bundleIdsInEveryConfiguration(project, 'SyncApp'))}`);
+                const workspace = makeWorkspace(kind);
+                fs.writeFileSync(path.join(workspace.root, projectPath), project);
+                const renamed = project.split(RELEASE_ID).join(RENAMED_ID);
+                const [open, picked, rename, same] = runSteps(workspace, [
+                    { kind: 'activate' },
+                    { kind: 'command', id: 'vsxcode.sidebar.changeBuildConfiguration', inputs: ['Release'] },
+                    // The first save after the pick renames the Release id: told apart from the pick, which changed no file.
+                    { kind: 'fire', glob, event: 'change', relative: projectPath, write: { relative: projectPath, contents: renamed } },
+                    // Saved again as it is: no rename.
+                    { kind: 'fire', glob, event: 'change', relative: projectPath, write: { relative: projectPath, contents: renamed } }
+                ]);
+                for (const result of [open, picked, rename, same]) { checkNoCrash(result, expect); }
+                const prompts = (result) => of(result, 'notice').filter((event) => event.message.startsWith('Bundle id changed'));
+                expect.that(logLines(picked, 'Build and Build & Run build Release').length === 1, `${kind}: Release could not be picked`);
+                expect.that([open, picked, same].every((result) => prompts(result).length === 0),
+                    `${kind}: a bundle-id prompt came without a rename: ${[open, picked, same].flatMap(prompts).map((event) => event.message).join(' | ')}`);
+                expect.that(prompts(rename).length === 1 && prompts(rename)[0].message.startsWith(`Bundle id changed: ${RELEASE_ID} → ${RENAMED_ID}.`),
+                    `${kind}: renaming the Release id brought ${JSON.stringify(prompts(rename).map((event) => event.message))}`);
+                logs.push(open, picked, rename, same);
+            }
+            return { problems: expect.problems, logs };
         }
     },
     {

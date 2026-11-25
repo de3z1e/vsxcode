@@ -17,6 +17,9 @@
       "frameworksBuildPhaseId": "OBJ_17"
     },
     "parseExcludedFiles SampleKit": [],
+    "bundleIdsInEveryConfiguration SampleKit": [
+      "SampleKit"
+    ],
     "parseBuildConfigurations": [
       [
         "OBJ_13",
@@ -102,6 +105,10 @@
           "macosxDeploymentTarget": "10.13"
         }
       ]
+    ],
+    "projectConfigurationNames": [
+      "Debug",
+      "Release"
     ],
     "resolveConfigurationListId OBJ_2": [
       "OBJ_3",

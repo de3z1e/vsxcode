@@ -259,7 +259,8 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
         return task;
     }
 
-    private createRunAndDebugTask(config: BuildTaskConfig, folder: vscode.WorkspaceFolder): vscode.Task {
+    /** The simulator's launch for a selection; Build & Run makes it from the selection its run began with. */
+    createRunAndDebugTask(config: BuildTaskConfig, folder: vscode.WorkspaceFolder): vscode.Task {
         const cwd = folder.uri.fsPath;
         const task = new vscode.Task(
             { type: TASK_TYPE, task: 'run-and-debug', dontTriggerTestDiscovery: true },

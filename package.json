@@ -122,6 +122,10 @@
                 "title": "Change Scheme"
             },
             {
+                "command": "vsxcode.sidebar.changeBuildConfiguration",
+                "title": "Change Build Configuration"
+            },
+            {
                 "command": "vsxcode.sidebar.changeBundleId",
                 "title": "Change Bundle Identifier"
             },

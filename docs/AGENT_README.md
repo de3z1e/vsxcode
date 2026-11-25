@@ -62,7 +62,7 @@ The extension activates on `workspaceContains:**/*.pbxproj`, `workspaceContains:
 - **Don't tell the user to change the selected scheme to get language support for another target's files**: that happens by itself. The user's Build and Run still use the selected scheme.
 
 ### Workspace-state persistence
-- **What**: Selected project, target, scheme, simulator/device, Swift version, and strict-concurrency setting are persisted in VS Code workspace state (not in any file the user can edit). Auto-detected on first activation. A stored simulator that the selected Xcode no longer lists as available (an Xcode update removes the simulators of old iOS versions) is replaced when the folder opens, by one of the same name or else an iPhone; VSXcode's log then holds a line that begins `[build-tasks] the simulator`.
+- **What**: Selected project, target, scheme, build configuration, simulator/device, Swift version, and strict-concurrency setting are persisted in VS Code workspace state (not in any file the user can edit). Auto-detected on first activation; the build configuration starts as Debug. A stored build configuration the project no longer defines is replaced when the folder opens, by Debug or else the project's first configuration; VSXcode's log then holds a line that begins `[build-configuration]`. A stored simulator that the selected Xcode no longer lists as available (an Xcode update removes the simulators of old iOS versions) is replaced when the folder opens, by one of the same name or else an iPhone; VSXcode's log then holds a line that begins `[build-tasks] the simulator`.
 - **Bundle id is NOT cached.** It's read live from the project file on every read, and from the freshly-built `.app/Info.plist` on every install/launch/terminate. Edits to `PRODUCT_BUNDLE_IDENTIFIER` take effect immediately with no resync step.
 - **Don't try to write these to `.vscode/settings.json` or any other file.** They live in the extension's `BuildTaskConfig` workspace state.
 
@@ -117,6 +117,7 @@ User-facing commands (palette and programmatic):
 | `vsxcode.sidebar.changeProject` | Select a different `.xcodeproj` |
 | `vsxcode.sidebar.changeTarget` | Select a different target within current project |
 | `vsxcode.sidebar.changeScheme` | Select a different scheme |
+| `vsxcode.sidebar.changeBuildConfiguration` | Pick the build configuration Build and Build & Run build: Debug, Release, or one the project defines. Tests always build Debug |
 | `vsxcode.sidebar.changeBundleId` | Edit `PRODUCT_BUNDLE_IDENTIFIER` in the project file |
 | `vsxcode.sidebar.toggleDevBundleId` | Toggle the `-dev` bundle id suffix used for builds (optional boolean arg sets it explicitly; `enableDevBundleId`/`disableDevBundleId` are the sidebar's inline-button wrappers) |
 | `vsxcode.sidebar.uninstallStaleAppsOnSimulator` | Uninstall orphan apps left on the selected simulator after a bundle id rename |
@@ -137,10 +138,10 @@ Or suggest the user run them from the Command Palette (`Cmd+Shift+P`).
 ### Sidebar UI
 
 There's a "VSXcode" activity-bar item with two views when an Xcode project is detected:
-- **Xcode Build** — Tree view showing current project, target, scheme, bundle ID, swift version, strict concurrency, device. Each row is clickable to change the corresponding setting. The Bundle ID row reads from the project file (a formula such as the one Xcode 27's untitled app projects get, `devplaceholder.$(PROJECT_UNIQUE_VALUE:identifier).$(PRODUCT_NAME:rfc1034identifier)`, is shown as the id Xcode evaluates it to) and shows a warning when an app with the same product name but different bundle id is installed on the selected simulator (typically an orphan from a previous rename); an inline trash action on that row offers to uninstall it. That row also carries the Dev Bundle ID toggle as an inline button (`○`/`✓`) plus a `Dev: On/Off` marker in its description: when on, every `xcodebuild` invocation gets `PRODUCT_BUNDLE_IDENTIFIER=$(inherited)-dev`, so development builds install beside the shipping app. It never edits the project file.
+- **Xcode Build** — Tree view showing current project, target, scheme, bundle ID, swift version, strict concurrency, build configuration, device. Each row is clickable to change the corresponding setting. The Bundle ID row reads from the project file (a formula such as the one Xcode 27's untitled app projects get, `devplaceholder.$(PROJECT_UNIQUE_VALUE:identifier).$(PRODUCT_NAME:rfc1034identifier)`, is shown as the id Xcode evaluates it to) and shows a warning when an app with the same product name but different bundle id is installed on the selected simulator (typically an orphan from a previous rename); an inline trash action on that row offers to uninstall it. That row also carries the Dev Bundle ID toggle as an inline button (`○`/`✓`) plus a `Dev: On/Off` marker in its description: when on, every `xcodebuild` invocation gets `PRODUCT_BUNDLE_IDENTIFIER=$(inherited)-dev`, so development builds install beside the shipping app. It never edits the project file.
 - **Code Format** — Webview for swift-format rule configuration and the Homebrew install button.
 
-When the user asks to change build configuration, suggest the sidebar instead of editing config files.
+When the user wants a Release build, or another configuration's, point them at the sidebar's **Build Configuration** row (`vsxcode.sidebar.changeBuildConfiguration`): never edit the scheme file or pass `-configuration` by hand. For the rest of the build setup too, suggest the sidebar instead of editing config files.
 
 ### Test integration
 

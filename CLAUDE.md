@@ -34,8 +34,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   harness in `scripts/lib/extension-harness.js`, shared with `test:language-support`) on temp workspaces: the
   SwiftPM-generated project prompt, the language mode and its rule, package mode's manifest, settings and local
   packages, the Swift extension being optional, a manifest of the user's own, a stored simulator that is gone, each
-  target's files, the offer to remove a generated package, and that an open adds no file to the project while Sync
-  Project Files does. Requires a full Xcode, since activation runs
+  target's files, the offer to remove a generated package, that an open adds no file to the project while Sync
+  Project Files does, and the build configuration choice (picked among the project's own, stored with the product
+  name it builds, kept by the wizard, replaced when the project drops it, a rename of its bundle id told apart from a
+  pick). Requires a full Xcode, since activation runs
   `xcodebuild -list` and lists simulators (one scenario needs an available iOS simulator), and Xcode 27.2 or later for
   the JSON cases. The full description is in `scripts/swiftpm-project-check.js`.
 - `npm run test:sidebar` — Check that the sidebar's Swift Language Version row and the commands acting on the
@@ -61,9 +63,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   upgrade.** The full description is in `scripts/sourcekit-lsp-check.js`.
 
 - `npm run test:build-commands` — Check the xcodebuild flags the build commands pass for each kind of destination, and
-  that the request of a build for a simulator overrides no `SDKROOT`. The first half needs no Xcode; the build needs a
-  full Xcode 27 or later and a simulator on iOS 27 or later, and is reported as skipped under an older Xcode. The full
-  description is in `scripts/build-commands-check.js`.
+  that the request of a build for a simulator overrides no `SDKROOT`; and the build configuration they build and the
+  products folder they install from (the stored one for Build and Build and Install, Debug for the test commands), a
+  Release build's products folder, and that an unknown configuration name builds the project's default one. The first
+  half needs no Xcode; the builds need a full Xcode 27 or later and a simulator on iOS 27 or later, and are reported as
+  skipped under an older Xcode. The full description is in `scripts/build-commands-check.js`.
 - `npm run test:product-name` — Check that VSXcode names a target's product as Xcode does
   (`src/utils/productName.ts`), against `xcodebuild -showBuildSettings` for sixteen forms of `PRODUCT_NAME`. Requires
   a full Xcode; **re-run after every Xcode upgrade**. The full description is in `scripts/product-name-check.js`.
@@ -189,4 +193,4 @@ Swift settings (.define, .unsafeFlags, .swiftLanguageMode), C settings (.define 
 
 ### Build & Debug Features
 
-Custom `xcode-build` task type with build/build-install/run-and-debug/test subtasks, lldb-dap debug attachment, simulator boot + app install via xcrun simctl with the simulator revealed in Device Hub (Xcode 27+) or Simulator.app (earlier), physical device support via devicectl, DerivedData isolation per scheme, Cmd+R and Cmd+Shift+B keybindings, sidebar UI for configuration management, XCTest controller with code coverage.
+Custom `xcode-build` task type with build/build-install/run-and-debug/test subtasks, lldb-dap debug attachment, simulator boot + app install via xcrun simctl with the simulator revealed in Device Hub (Xcode 27+) or Simulator.app (earlier), physical device support via devicectl, a build configuration choice (Debug, Release or the project's own) for Build and Build & Run, DerivedData isolation per scheme, Cmd+R and Cmd+Shift+B keybindings, sidebar UI for configuration management, XCTest controller with code coverage.

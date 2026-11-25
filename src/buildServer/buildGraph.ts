@@ -23,7 +23,7 @@ export interface BuildGraphInput {
     contents: string;
     /** The folder holding the `.xcodeproj` bundle. */
     projectDir: string;
-    /** The configuration whose settings apply; every build and test command builds `Debug`. */
+    /** The configuration whose settings apply; the editor's builds and the test commands build `Debug`, whatever Build and Build & Run build. */
     configurationName: string;
     destination: DestinationType;
     /** The selected Xcode's developer folder (`xcode-select -p`); SDK and toolchain paths derive from it. */

@@ -20,8 +20,10 @@
       "resourcesBuildPhaseId": "000000000000000140000000"
     },
     "parseExcludedFiles SwiftUISample": [],
+    "bundleIdsInEveryConfiguration SwiftUISample": [],
     "parseBuildPhaseIds NoSuchTarget": {},
     "parseExcludedFiles NoSuchTarget": [],
+    "bundleIdsInEveryConfiguration NoSuchTarget": [],
     "parseBuildConfigurations": [
       [
         "000000000000000011000000",
@@ -263,6 +265,10 @@
           "sdkRoot": "auto"
         }
       ]
+    ],
+    "projectConfigurationNames": [
+      "Debug",
+      "Release"
     ],
     "resolveConfigurationListId 000000000000000010000000": [
       "000000000000000011000000",

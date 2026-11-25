@@ -406,6 +406,7 @@ const resources = load('parsers/resources.js');
 const versionGroups = load('parsers/versionGroups.js');
 const project = load('parsers/project.js');
 const writers = load('writers/pbxproj.js');
+const bundleIds = load('utils/bundleId.js');
 
 /** Keys sorted at every level, so two readings compare by content. */
 function canonical(value) {
@@ -580,6 +581,11 @@ for (const name of validFixtures) {
     const theirs = projectIndex.readProject(conversion.text);
     const found = typeof theirs === 'string' ? [`Xcode's conversion reads ${theirs}`] : differences(dump(ours), dump(theirs));
     report(ours.format === 'xcproj' && found.length === 0, `${name}: matches Xcode's conversion`, found.slice(0, 4).join('; ') || undefined);
+    // The build configurations the sidebar offers: the project's list, a target's own configurations left out.
+    const offered = buildSettings.projectConfigurationNames(text);
+    const xcodes = buildSettings.projectConfigurationNames(conversion.text);
+    report(offered.length > 0 && JSON.stringify(offered) === JSON.stringify(xcodes), `${name}: offers the build configurations of Xcode's conversion`,
+        offered.join(', '));
 }
 
 console.log('refusals: every invalid fixture is refused by Xcode and by the reader, for the reason its header names');
@@ -1421,8 +1427,10 @@ function parserEntries(text) {
     for (const name of [...nativeTargets.map((target) => target.name), 'NoSuchTarget']) {
         record(`parseBuildPhaseIds ${name}`, () => targets.parseBuildPhaseIds(text, name));
         record(`parseExcludedFiles ${name}`, () => project.parseExcludedFiles(text, name));
+        record(`bundleIdsInEveryConfiguration ${name}`, () => bundleIds.bundleIdsInEveryConfiguration(text, name));
     }
     record('parseBuildConfigurations', () => mapEntries(buildSettings.parseBuildConfigurations(text)));
+    record('projectConfigurationNames', () => buildSettings.projectConfigurationNames(text));
     for (const listId of lists) {
         record(`resolveConfigurationListId ${listId}`, () => buildSettings.resolveConfigurationListId(text, listId));
         for (const configuration of CONFIGURATIONS) {

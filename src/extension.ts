@@ -24,7 +24,7 @@ import { followsFolderRule, keptSources, targetLayout, usableFiles } from './gen
 import type { TargetLayout } from './generators/targetFiles';
 import { readProject, resolvedPath } from './parsers/projectIndex';
 import { findLocalPackageFolders, parseSwiftPackageReferences, parseSwiftPackageProductDependencies } from './parsers/packages';
-import { getBuildSettingsForTarget, getProjectBuildSettings, resolveConfigurationListId, platformsSupported } from './parsers/buildSettings';
+import { getBuildSettingsForTarget, getProjectBuildSettings, resolveConfigurationListId, platformsSupported, projectConfigurationNames } from './parsers/buildSettings';
 import { parseDefaultLocalization, parseDeploymentTargets, parseExcludedFiles, parseSwiftVersion, usesSwiftPMObjectIds } from './parsers/project';
 import { SWIFTPM_PROJECT_CHOICES_KEY, createSwiftPMProjects } from './utils/swiftPMProject';
 import type { SwiftPMProjectChoice, SwiftPMProjectDecision, SwiftPMProjectPrompt } from './utils/swiftPMProject';
@@ -36,7 +36,7 @@ import { buildPackageSwift, formatPackageDependencyEntry } from './generators/pa
 import { listAvailableSimulators, replacementSimulator, listPhysicalDevices, devicectlInstall, checkDeviceReady, getMyMacDestination, listSimulatorAppProcesses, waitForNewSimulatorAppProcess } from './utils/simulator';
 import { findDeviceSymbols, deviceSupportFolderName, prepareDeviceSupport, PrepareAbortedError } from './utils/deviceSupport';
 import type { SimulatorAppQuery, SimulatorAppProcess, PhysicalDevice } from './utils/simulator';
-import { getDestinationType, builtAppPath, derivedDataBasePath, editorDerivedDataPath, indexPathForWorkspace } from './utils/destination';
+import { getDestinationType, builtAppPath, buildConfigurationOf, configurationForProject, derivedDataBasePath, editorDerivedDataPath, indexPathForWorkspace, isOfferableConfigurationName } from './utils/destination';
 import { detectXcodeToolchain, revealSimulator, canPrepareDeviceSupport, needsNewerXcodeForJSON } from './utils/xcodeToolchain';
 import type { XcodeToolchain } from './utils/xcodeToolchain';
 import {
@@ -95,6 +95,8 @@ import {
     readInfoPlistExecutable,
     effectiveBundleId,
     counterpartBundleId,
+    installableBundleIds,
+    bundleIdsInEveryConfiguration,
     DEV_BUNDLE_ID_SUFFIX,
 } from './utils/bundleId';
 import type { BuildTaskConfig, DestinationType } from './types/interfaces';
@@ -990,7 +992,10 @@ async function configureBuildTasks(rootPath: string, workspaceState: vscode.Meme
         selectedTarget = nativeTargets.find((t) => t.name === pick.targetName)!;
     }
 
-    const resolvedProductName = resolveProductName(pbxContents, selectedTarget, selectedProject);
+    // Not one of the wizard's prompts, so carried over, kept to one the picked project defines.
+    const buildConfiguration = configurationForProject(
+        workspaceState.get<BuildTaskConfig>('buildTaskConfig')?.buildConfiguration, projectConfigurationNames(pbxContents));
+    const resolvedProductName = resolveProductName(pbxContents, selectedTarget, selectedProject, buildConfiguration);
 
     const targetSettings = selectedTarget.buildConfigurationListId
         ? getBuildSettingsForTarget(pbxContents, selectedTarget.buildConfigurationListId, 'Debug')
@@ -1077,6 +1082,7 @@ async function configureBuildTasks(rootPath: string, workspaceState: vscode.Meme
         // its prompts, so carry it over rather than silently reverting builds
         // to the shipping bundle id.
         devBundleId: workspaceState.get<BuildTaskConfig>('buildTaskConfig')?.devBundleId,
+        buildConfiguration,
     };
 
     await workspaceState.update('buildTaskConfig', buildTaskConfig);
@@ -1108,6 +1114,8 @@ let consoleExecution: vscode.TaskExecution | undefined;
 let buildExecution: vscode.TaskExecution | undefined;
 let currentRunId = 0;
 let activeDebugSession: vscode.DebugSession | undefined;
+// The selection the run of activeDebugSession built and launched, which its end cleans up after.
+let activeDebugConfig: BuildTaskConfig | undefined;
 
 interface SymbolPreparation {
     folderName: string;
@@ -1208,6 +1216,8 @@ const DISMISSED_STALE_INSTALL_WARNINGS_KEY = 'dismissedStaleInstallWarnings';
 // source of truth, this is just session-scoped state for detecting the
 // "edit happened just now" transition.
 let lastKnownPbxBundleId: string | undefined;
+// The configuration lastKnownPbxBundleId was read for: another configuration's id is a pick, not a rename.
+let lastKnownBundleIdConfiguration: string | undefined;
 let lastRenameNotifiedFor: string | undefined;
 async function handlePossibleBundleIdRename(
     log: (message: string) => void,
@@ -1219,11 +1229,16 @@ async function handlePossibleBundleIdRename(
     const bundlePath = path.join(projectRoot, config.projectFile);
     const projectFilePath = definitionFileIfAny(bundlePath);
     if (!projectFilePath) { return false; }
-    const fromPbx = await parseBundleIdFromPbxproj(projectFilePath, config.targetName, 'Debug');
+    const configuration = buildConfigurationOf(config);
+    const fromPbx = await parseBundleIdFromPbxproj(projectFilePath, config.targetName, configuration);
     if (!fromPbx) { return false; }
     const previous = lastKnownPbxBundleId;
+    const previousConfiguration = lastKnownBundleIdConfiguration;
     lastKnownPbxBundleId = fromPbx;
+    lastKnownBundleIdConfiguration = configuration;
     if (!previous) { return false; }
+    // Read for another configuration: the selection changed since, not the project, so this one only reseeds.
+    if (previousConfiguration !== configuration) { return false; }
     if (previous === fromPbx) { return false; }
     // Skip interpolated templates — comparing a raw template to a
     // previously-resolved value would produce false positives.
@@ -1265,7 +1280,7 @@ async function handlePossibleBundleIdRename(
 
     // The prompt outlives further edits, so a revert meanwhile could make "previous" the current id again.
     const currentPath = definitionFileIfAny(bundlePath);
-    const currentPbx = currentPath ? await parseBundleIdFromPbxproj(currentPath, config.targetName, 'Debug') : undefined;
+    const currentPbx = currentPath ? await parseBundleIdFromPbxproj(currentPath, config.targetName, configuration) : undefined;
     if (currentPbx === previous) {
         log(`[pbxproj-watcher] skipping uninstall — ${previous} is the current bundle id again`);
         return false;
@@ -1302,16 +1317,15 @@ async function offerSimulatorTwinUninstall(
     udid: string,
     appPath: string,
     newBundleId: string,
+    everyConfigurationBundleId: readonly string[] = [],
 ): Promise<boolean> {
     const newNames = await readInfoPlistDisplayNames(path.join(appPath, 'Info.plist'));
     const productName = newNames.name;
     if (!productName) { return false; }
     const installed = await listInstalledSimulatorApps(udid);
-    // The dev/production counterpart is a deliberate side-by-side install, never an orphan.
-    const sibling = counterpartBundleId(newBundleId);
-    const twin = installed.find((app) =>
-        app.bundleId !== newBundleId && app.bundleId !== sibling && app.bundleName === productName
-    );
+    // The dev/production counterpart and other configurations' ids are deliberate side-by-side installs, never orphans.
+    const expected = new Set([newBundleId, counterpartBundleId(newBundleId), ...installableBundleIds(everyConfigurationBundleId)]);
+    const twin = installed.find((app) => !expected.has(app.bundleId) && app.bundleName === productName);
     if (!twin) { return false; }
     const dismissed = workspaceState.get<string[]>(DISMISSED_STALE_INSTALL_WARNINGS_KEY, []);
     if (dismissed.includes(twin.bundleId)) {
@@ -1870,7 +1884,7 @@ export function activate(context: vscode.ExtensionContext): void {
         ensureTerminalSkipsBuildCommands();
         startProjectFileSync();
         await autoConfigureBuildTasks(context.workspaceState, sidebarProvider);
-        await reconcileProductName();
+        await reconcileSelectionWithProject();
     };
 
     const leaveWorkspaceUnmanaged = (): void => {
@@ -2280,13 +2294,17 @@ export function activate(context: vscode.ExtensionContext): void {
         if (!current) { return; }
         const projectFilePath = definitionFileIfAny(path.join(projectRoot, current.projectFile));
         if (!projectFilePath) { return; }
-        const seed = await parseBundleIdFromPbxproj(projectFilePath, current.targetName, 'Debug');
-        if (seed && lastKnownPbxBundleId === undefined) { lastKnownPbxBundleId = seed; }
+        const seed = await parseBundleIdFromPbxproj(projectFilePath, current.targetName, buildConfigurationOf(current));
+        if (seed && lastKnownPbxBundleId === undefined) {
+            lastKnownPbxBundleId = seed;
+            lastKnownBundleIdConfiguration = buildConfigurationOf(current);
+        }
     })();
 
-    /** Selection fields the loaded sidebar data depends on: the leftover-install warning checks the selected simulator for the selected target's app. */
+    /** Selection fields the loaded sidebar data depends on: the leftover-install warning and the Bundle ID row read them. */
     const SELECTION_FIELDS_IN_DATA: ReadonlyArray<keyof BuildTaskConfig> = [
-        'targetName', 'productName', 'simulatorDevice', 'simulatorUdid', 'isPhysicalDevice', 'deviceIdentifier', 'destinationType'
+        'targetName', 'productName', 'simulatorDevice', 'simulatorUdid', 'isPhysicalDevice', 'deviceIdentifier', 'destinationType',
+        'buildConfiguration'
     ];
 
     /** Stores a selection and shows it at once; only a change of project drops the sidebar's data. */
@@ -2312,26 +2330,79 @@ export function activate(context: vscode.ExtensionContext): void {
         refreshLanguageSupport('[selection]');
     }
 
-    /** A stored name can predate a PRODUCT_NAME edit, or be the target's `productName` field an earlier version stored. */
-    async function reconcileProductName(): Promise<void> {
+    /** The selected target's literal bundle id in every configuration, from the project file as it is now; none when unreadable. */
+    async function everyConfigurationBundleIdOf(config: BuildTaskConfig): Promise<string[]> {
+        const file = definitionFileIfAny(path.join(projectRoot, config.projectFile));
+        if (!file) { return []; }
+        try {
+            return bundleIdsInEveryConfiguration(await fsp.readFile(file, 'utf8'), config.targetName);
+        } catch {
+            return [];
+        }
+    }
+
+    /** Rebases the rename detector on the selected configuration's id, read now so a rename saved right after a pick still counts. */
+    async function reseedBundleIdBaseline(): Promise<void> {
+        const current = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
+        if (!current) { return; }
+        const file = definitionFileIfAny(path.join(projectRoot, current.projectFile));
+        if (!file) { return; }
+        const configuration = buildConfigurationOf(current);
+        const id = await parseBundleIdFromPbxproj(file, current.targetName, configuration);
+        if (id) {
+            lastKnownPbxBundleId = id;
+            lastKnownBundleIdConfiguration = configuration;
+        }
+    }
+
+    /** Names of configurations that can't be picked, each logged once per window. */
+    const unofferableConfigurationsLogged = new Set<string>();
+    function logUnofferableConfigurations(projectFile: string, names: readonly string[]): void {
+        for (const name of names.filter((candidate) => !isOfferableConfigurationName(candidate))) {
+            if (unofferableConfigurationsLogged.has(name)) { continue; }
+            unofferableConfigurationsLogged.add(name);
+            log(`[build-configuration] ${projectFile}'s configuration ${JSON.stringify(name)} can't be picked: a quote, $, backtick or backslash in its name would act in the commands that name its products folder`);
+        }
+    }
+
+    /**
+     * Replaces a configuration the project doesn't define (xcodebuild would silently build its default one), then the
+     * product name, which can predate a PRODUCT_NAME edit, be an earlier version's `productName`, or be another configuration's.
+     */
+    async function reconcileSelectionWithProject(): Promise<void> {
         const config = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
         if (!config) { return; }
         try {
             const file = definitionFileIfAny(path.join(projectRoot, config.projectFile));
             if (!file) { return; }
             const contents = await fsp.readFile(file, 'utf8');
+            const names = projectConfigurationNames(contents);
+            logUnofferableConfigurations(config.projectFile, names);
+            const configuration = configurationForProject(config.buildConfiguration, names) ?? buildConfigurationOf(config);
+            // Without the target (after Change Project, say) the configuration is still put right.
             const target = parseNativeTargets(contents).find((candidate) => candidate.name === config.targetName);
-            if (!target) { return; }
-            const productName = resolveProductName(contents, target, config.projectFile);
-            // Read again after the file: a pick made meanwhile names another target, whose product this is not.
+            const productName = target ? resolveProductName(contents, target, config.projectFile, configuration) : undefined;
+            // Read again after the file: a pick made meanwhile names another target or configuration, which this is not about.
             const current = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
-            if (!current || current.targetName !== config.targetName || current.projectFile !== config.projectFile) { return; }
-            if (productName !== current.productName) {
+            if (!current || current.targetName !== config.targetName || current.projectFile !== config.projectFile
+                || current.buildConfiguration !== config.buildConfiguration) { return; }
+            const patch: Partial<BuildTaskConfig> = {};
+            if (configuration !== buildConfigurationOf(current)) {
+                log(`[build-configuration] ${current.projectFile} defines no configuration ${buildConfigurationOf(current)}: ${configuration} is selected in its place`);
+                patch.buildConfiguration = configuration;
+            }
+            if (productName !== undefined && productName !== current.productName) {
                 log(`[build-tasks] ${current.targetName} builds ${productName}, not ${current.productName}: the stored selection follows`);
-                await updateConfig({ productName });
+                patch.productName = productName;
+            }
+            if (Object.keys(patch).length > 0) {
+                await updateConfig(patch);
+            }
+            if (patch.buildConfiguration !== undefined) {
+                await reseedBundleIdBaseline();
             }
         } catch (error) {
-            log(`[build-tasks] the product name could not be read: ${(error as { message?: string }).message || String(error)}`);
+            log(`[build-tasks] the selection could not be checked against the project file: ${(error as { message?: string }).message || String(error)}`);
         }
     }
 
@@ -2547,6 +2618,7 @@ export function activate(context: vscode.ExtensionContext): void {
             if (pick) {
                 await updateConfig({ projectFile: pick });
                 sidebarProvider.refresh();
+                await reconcileSelectionWithProject();
             }
         }
     );
@@ -2579,7 +2651,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 let productName = target.productName || target.name;
                 try {
                     const pbxContents = await fsp.readFile(definitionFileOf(path.join(rootPath, config.projectFile)).path, 'utf8');
-                    productName = resolveProductName(pbxContents, target, config.projectFile);
+                    productName = resolveProductName(pbxContents, target, config.projectFile, buildConfigurationOf(config));
                 } catch { /* the target's own fields */ }
                 await updateConfig({ targetName: pick.targetName, productName });
             }
@@ -2605,6 +2677,50 @@ export function activate(context: vscode.ExtensionContext): void {
             if (pick) {
                 await updateConfig({ schemeName: pick });
             }
+        }
+    );
+
+    const changeBuildConfigurationCmd = vscode.commands.registerCommand(
+        'vsxcode.sidebar.changeBuildConfiguration',
+        async () => {
+            const config = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
+            const data = await sidebarProvider.ensureProjectData(config);
+            if (!data || !config) { return; }
+            // The project file as it is now: the choices are the configurations it defines.
+            let contents: string | undefined;
+            try {
+                const file = definitionFileIfAny(path.join(projectRoot, config.projectFile));
+                contents = file ? await fsp.readFile(file, 'utf8') : undefined;
+            } catch (error) {
+                log(`[build-configuration] ${config.projectFile} could not be read: ${(error as { message?: string }).message || String(error)}`);
+            }
+            const names = contents === undefined ? [] : projectConfigurationNames(contents);
+            logUnofferableConfigurations(config.projectFile, names);
+            const offered = names.filter(isOfferableConfigurationName);
+            if (offered.length === 0) {
+                log(`[build-configuration] ${config.projectFile} gives no build configuration to pick`);
+                vscode.window.showWarningMessage(`VSXcode couldn't read the build configurations of ${config.projectFile}.`);
+                return;
+            }
+            const current = buildConfigurationOf(config);
+            const pick = await new Promise<string | undefined>((resolve) => {
+                const qp = vscode.window.createQuickPick();
+                qp.items = offered.map((name) => ({ label: name, description: name === current ? 'current' : undefined }));
+                qp.placeholder = 'Select the build configuration Build and Build & Run build';
+                const active = qp.items.find((item) => item.label === current);
+                if (active) { qp.activeItems = [active]; }
+                qp.onDidAccept(() => { resolve(qp.selectedItems[0]?.label); qp.dispose(); });
+                qp.onDidHide(() => { resolve(undefined); qp.dispose(); });
+                qp.show();
+            });
+            if (!pick || pick === current) { return; }
+            // The app is looked for by its product name, which can differ per configuration.
+            const target = data.targets.find((candidate) => candidate.name === config.targetName);
+            const productName = target && contents !== undefined
+                ? resolveProductName(contents, target, config.projectFile, pick) : config.productName;
+            log(`[build-configuration] Build and Build & Run build ${pick}`);
+            await updateConfig({ buildConfiguration: pick, productName });
+            await reseedBundleIdBaseline();
         }
     );
 
@@ -3007,6 +3123,7 @@ export function activate(context: vscode.ExtensionContext): void {
             appPath,
             pbxprojPath: definitionFileIfAny(path.join(projectRoot, config.projectFile)),
             targetName: config.targetName,
+            configurationName: buildConfigurationOf(config),
             devBundleId: config.devBundleId,
         });
         if (!resolved) {
@@ -3018,7 +3135,8 @@ export function activate(context: vscode.ExtensionContext): void {
         if (runId !== currentRunId) return;
 
         // Not awaited so the prompt can't gate install/launch; the orphan's bundle id differs, so removing it can't touch this build.
-        offerSimulatorTwinUninstall(log, context.workspaceState, udid, appPath, bundleId)
+        everyConfigurationBundleIdOf(config)
+            .then((ids) => offerSimulatorTwinUninstall(log, context.workspaceState, udid, appPath, bundleId, ids))
             .then((didUninstall) => {
                 // The post-install refresh usually runs before the prompt resolves, leaving a stale orphan warning behind.
                 if (didUninstall) { sidebarProvider.refresh(); }
@@ -3081,13 +3199,13 @@ export function activate(context: vscode.ExtensionContext): void {
 
         // 4. Launch app with console streaming via task. --wait-for-debugger leaves
         //    the process suspended indefinitely, so attaching after launch is safe.
-        const allTasks = await vscode.tasks.fetchTasks();
-        if (runId !== currentRunId) return;
-        const launchTask = allTasks.find((t) => t.name === 'Run and Debug');
-        if (!launchTask) {
-            log('[simulator-debug] ERROR: Run and Debug task not found');
+        // From this run's selection: a pick made since the build began must not send the launch to another products folder.
+        const launchFolder = vscode.workspace.workspaceFolders?.[0];
+        if (!launchFolder) {
+            log('[simulator-debug] ERROR: no workspace folder for the Run and Debug task');
             return;
         }
+        const launchTask = buildTaskProvider.createRunAndDebugTask(config, launchFolder);
         log('[simulator-debug] starting console task...');
         consoleExecution = await vscode.tasks.executeTask(launchTask);
         if (runId !== currentRunId) return;
@@ -3162,6 +3280,7 @@ export function activate(context: vscode.ExtensionContext): void {
             log('[simulator-debug] debug session started');
             buildTaskProvider.writeToConsole('\r\n\x1b[32m** APP LAUNCH SUCCEEDED **\x1b[0m\r\n\r\n');
             activeDebugSession = startedSession ?? vscode.debug.activeDebugSession;
+            activeDebugConfig = config;
         }
     }
 
@@ -3238,6 +3357,7 @@ export function activate(context: vscode.ExtensionContext): void {
             log('[mac-debug] debug session started');
             printToSharedPanel('** APP LAUNCH SUCCEEDED **', '32');
             activeDebugSession = session;
+            activeDebugConfig = config;
         }
     }
 
@@ -3391,6 +3511,7 @@ export function activate(context: vscode.ExtensionContext): void {
             appPath,
             pbxprojPath: definitionFileIfAny(path.join(projectRoot, config.projectFile)),
             targetName: config.targetName,
+            configurationName: buildConfigurationOf(config),
             devBundleId: config.devBundleId,
         });
         if (!resolved) {
@@ -3516,6 +3637,7 @@ export function activate(context: vscode.ExtensionContext): void {
             consoleExecution = undefined;
         } else {
             activeDebugSession = vscode.debug.activeDebugSession;
+            activeDebugConfig = config;
         }
     }
 
@@ -3782,7 +3904,7 @@ export function activate(context: vscode.ExtensionContext): void {
         sidebarProvider.refresh();
         testController.refresh();
         regeneratePackageSwift('[file-watcher]');
-        void reconcileProductName();
+        void reconcileSelectionWithProject();
         // Not awaited: the prompt can sit unanswered indefinitely.
         handlePossibleBundleIdRename(log, context.workspaceState, projectRoot)
             .then((didUninstall) => { if (didUninstall) { sidebarProvider.refresh(); } })
@@ -3917,10 +4039,13 @@ export function activate(context: vscode.ExtensionContext): void {
     const onDebugEnd = vscode.debug.onDidTerminateDebugSession(async (session) => {
         if (session !== activeDebugSession) return;
         activeDebugSession = undefined;
+        const runConfig = activeDebugConfig;
+        activeDebugConfig = undefined;
 
         // Physical device: killing the console process (devicectl --console) terminates the app.
         // Next launch uses --terminate-existing as a safety net.
-        const config = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
+        // The run's own selection: one picked during the session names another products folder than the app it launched.
+        const config = runConfig ?? context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
         const dest = config ? getDestinationType(config) : 'simulator';
 
         // macOS: lldb-dap owns the launched process; ending the session already
@@ -3940,6 +4065,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 appPath,
                 pbxprojPath: definitionFileIfAny(path.join(projectRoot, config.projectFile)),
                 targetName: config.targetName,
+                configurationName: buildConfigurationOf(config),
                 devBundleId: config.devBundleId,
             });
             if (resolved) {
@@ -3980,7 +4106,7 @@ export function activate(context: vscode.ExtensionContext): void {
         generateCommand, generateWithOptionsCommand, generateBuildTasksCommand, restartLanguageServerCommand, removeGeneratedPackageCommand,
         turnOffSwiftExtensionServerCommand, turnOnSwiftExtensionServerCommand,
         taskProvider, debugProvider, treeView, testController,
-        changeProjectCmd, changeTargetCmd, changeSchemeCmd, changeBundleIdCmd,
+        changeProjectCmd, changeTargetCmd, changeSchemeCmd, changeBuildConfigurationCmd, changeBundleIdCmd,
         toggleDevBundleIdCmd, enableDevBundleIdCmd, disableDevBundleIdCmd, uninstallStaleAppsCmd,
         selectSimulatorCmd, changeSwiftVersionCmd, changeStrictConcurrencyCmd, buildCmd, buildAndRunCmd, refreshCmd,
         cleanDerivedDataCmd, copyAgentPromptCmd,

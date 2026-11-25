@@ -68,6 +68,31 @@ export function derivedDataShellPathForScheme(schemeName: string): string {
     return `$HOME/${DERIVED_DATA_SEGMENTS.join('/')}/${schemeName}`;
 }
 
+/** The configuration a selection stored before the choice existed builds, and the one tests and the editor build. */
+export const DEFAULT_BUILD_CONFIGURATION = 'Debug';
+
+/** The configuration Build and Build & Run build for a selection: the stored one, else Debug. */
+export function buildConfigurationOf(config: BuildTaskConfig): string {
+    return config.buildConfiguration ?? DEFAULT_BUILD_CONFIGURATION;
+}
+
+/** The name reaches double-quoted shell text through the app's path, where these characters would act; spaces are safe. */
+export function isOfferableConfigurationName(name: string): boolean {
+    return name.length > 0 && !/["$`\\]/.test(name);
+}
+
+/**
+ * `wanted` when the project defines it, else Debug, else its first; undefined when none can be picked. xcodebuild
+ * silently builds the default configuration for an unknown name, and the app would be looked for in another folder.
+ */
+export function configurationForProject(wanted: string | undefined, names: readonly string[]): string | undefined {
+    const offered = names.filter(isOfferableConfigurationName);
+    if (wanted !== undefined && offered.includes(wanted)) {
+        return wanted;
+    }
+    return offered.includes(DEFAULT_BUILD_CONFIGURATION) ? DEFAULT_BUILD_CONFIGURATION : offered[0];
+}
+
 /**
  * Resolve the destination type for a config. Prefers the explicit
  * `destinationType`; falls back to the legacy `isPhysicalDevice` boolean so
@@ -81,17 +106,17 @@ export function getDestinationType(config: BuildTaskConfig): DestinationType {
 }
 
 /**
- * The product subdirectory under `Build/Products` for a destination. macOS
- * builds have no SDK suffix; iOS device/simulator builds do.
+ * The product subdirectory under `Build/Products`, as Xcode names it: `<configuration><platform suffix>`, no suffix
+ * for macOS. The default is the editor's builds' configuration.
  */
-export function productDirForDestination(dest: DestinationType): string {
+export function productDirForDestination(dest: DestinationType, configuration: string = DEFAULT_BUILD_CONFIGURATION): string {
     switch (dest) {
         case 'device':
-            return 'Debug-iphoneos';
+            return `${configuration}-iphoneos`;
         case 'simulator':
-            return 'Debug-iphonesimulator';
+            return `${configuration}-iphonesimulator`;
         case 'mac':
-            return 'Debug';
+            return configuration;
     }
 }
 
@@ -113,10 +138,10 @@ export function xcodebuildDestinationFlags(config: BuildTaskConfig): string[] {
 }
 
 /**
- * Absolute path to the built `.app` bundle in the extension's DerivedData.
+ * Absolute path to the built `.app` bundle in the extension's DerivedData, in the selected configuration's folder.
  */
 export function builtAppPath(config: BuildTaskConfig): string {
-    const productDir = productDirForDestination(getDestinationType(config));
+    const productDir = productDirForDestination(getDestinationType(config), buildConfigurationOf(config));
     return path.join(
         derivedDataPathForScheme(config.schemeName),
         'Build', 'Products', productDir, `${config.productName}.app`

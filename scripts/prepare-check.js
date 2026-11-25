@@ -1752,6 +1752,9 @@ async function checkEditorBuild() {
         report(!/allowProvisioningUpdates|-sdk |PRODUCT_BUNDLE_IDENTIFIER|touch /.test(line), 'with no provisioning flag, no SDK, no bundle id override and nothing touched');
     }
     report(/ -destination 'generic\/platform=iOS' /.test(editorBuildCommandLine(device, folder, 'build-for-testing')), 'a device is any iOS device: no phone is named');
+    report([simulator, device, mac].every((config) => ['build-for-testing', 'build'].every((action) =>
+        editorBuildCommandLine({ ...config, buildConfiguration: 'Release' }, folder, action) === editorBuildCommandLine(config, folder, action))),
+        "the build configuration the user's Build is set to leaves the editor's command as it is: the editor builds Debug");
     const plain = words(editorBuildCommandLine(simulator, folder, 'build'));
     const skipping = words(editorBuildCommandLine(simulator, folder, 'build', true));
     report(plain[plain.length - 1] === 'build' && !plain.includes('-skipPackageUpdates') && !plain.includes('-enableCodeCoverage')

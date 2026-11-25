@@ -35,18 +35,22 @@
       "frameworksBuildPhaseId": "DA3C91666181A5FB97AB5600"
     },
     "parseExcludedFiles MyApp": [],
+    "bundleIdsInEveryConfiguration MyApp": [],
     "parseBuildPhaseIds MyKit": {
       "sourcesBuildPhaseId": "D9B57A375F11F35796B7B2D1",
       "frameworksBuildPhaseId": "8F50C29C3C6AE3C33CDCEA12"
     },
     "parseExcludedFiles MyKit": [],
+    "bundleIdsInEveryConfiguration MyKit": [],
     "parseBuildPhaseIds SyncKit": {
       "sourcesBuildPhaseId": "0ACD933C5EC059D46D6A10A5",
       "frameworksBuildPhaseId": "D8E0614BEC07918B5BD5A4AB"
     },
     "parseExcludedFiles SyncKit": [],
+    "bundleIdsInEveryConfiguration SyncKit": [],
     "parseBuildPhaseIds NoSuchTarget": {},
     "parseExcludedFiles NoSuchTarget": [],
+    "bundleIdsInEveryConfiguration NoSuchTarget": [],
     "parseBuildConfigurations": [
       [
         "3BA04114FF1292D4529A89ED",
@@ -148,6 +152,10 @@
           "productName": "$(TARGET_NAME)"
         }
       ]
+    ],
+    "projectConfigurationNames": [
+      "Debug",
+      "Release"
     ],
     "resolveConfigurationListId 614471660AA131A99883C67C": [
       "3BA04114FF1292D4529A89ED",

@@ -61,20 +61,30 @@
     "parseExcludedFiles StoryboardSample": [
       "Info.plist"
     ],
+    "bundleIdsInEveryConfiguration StoryboardSample": [
+      "com.example.StoryboardSample"
+    ],
     "parseBuildPhaseIds StoryboardSampleTests": {
       "sourcesBuildPhaseId": "AFA35C4AEEB619CD06FD91FF",
       "frameworksBuildPhaseId": "8909D2A56328729E73032263",
       "resourcesBuildPhaseId": "A101CF217160659D9F9EAE29"
     },
     "parseExcludedFiles StoryboardSampleTests": [],
+    "bundleIdsInEveryConfiguration StoryboardSampleTests": [
+      "com.example.StoryboardSampleTests"
+    ],
     "parseBuildPhaseIds StoryboardSampleUITests": {
       "sourcesBuildPhaseId": "68427999B0E8B1FE24A808A4",
       "frameworksBuildPhaseId": "4FA8818876BBC1ABD3B6B665",
       "resourcesBuildPhaseId": "1C3A35B4DC8833697A41E164"
     },
     "parseExcludedFiles StoryboardSampleUITests": [],
+    "bundleIdsInEveryConfiguration StoryboardSampleUITests": [
+      "com.example.StoryboardSampleUITests"
+    ],
     "parseBuildPhaseIds NoSuchTarget": {},
     "parseExcludedFiles NoSuchTarget": [],
+    "bundleIdsInEveryConfiguration NoSuchTarget": [],
     "parseBuildConfigurations": [
       [
         "0CB70D1B637B09AB46CD61A8",
@@ -397,6 +407,10 @@
           "sdkRoot": "iphoneos"
         }
       ]
+    ],
+    "projectConfigurationNames": [
+      "Debug",
+      "Release"
     ],
     "resolveConfigurationListId 614471660AA131A99883C67C": [
       "3BA04114FF1292D4529A89ED",

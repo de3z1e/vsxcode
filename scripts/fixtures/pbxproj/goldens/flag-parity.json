@@ -25,11 +25,13 @@
       "frameworksBuildPhaseId": "AA0000000000000000000004"
     },
     "parseExcludedFiles FlagParityTarget": [],
+    "bundleIdsInEveryConfiguration FlagParityTarget": [],
     "parseBuildPhaseIds FlagParityInherited": {
       "sourcesBuildPhaseId": "AA0000000000000000000018",
       "frameworksBuildPhaseId": "AA0000000000000000000014"
     },
     "parseExcludedFiles FlagParityInherited": [],
+    "bundleIdsInEveryConfiguration FlagParityInherited": [],
     "parseBuildConfigurations": [
       [
         "AA000000000000000000000D",
@@ -106,6 +108,9 @@
           "productName": "FlagParityInherited"
         }
       ]
+    ],
+    "projectConfigurationNames": [
+      "Debug"
     ],
     "resolveConfigurationListId AA000000000000000000000C": [
       "AA000000000000000000000D"

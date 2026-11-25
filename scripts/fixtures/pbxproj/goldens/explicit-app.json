@@ -56,20 +56,30 @@
       "resourcesBuildPhaseId": "5A0000000000000000000703"
     },
     "parseExcludedFiles SampleApp": [],
+    "bundleIdsInEveryConfiguration SampleApp": [
+      "com.example.SampleApp"
+    ],
     "parseBuildPhaseIds SampleAppTests": {
       "sourcesBuildPhaseId": "C30000000000000000000704",
       "frameworksBuildPhaseId": "5A0000000000000000000705",
       "resourcesBuildPhaseId": "C30000000000000000000706"
     },
     "parseExcludedFiles SampleAppTests": [],
+    "bundleIdsInEveryConfiguration SampleAppTests": [
+      "com.example.SampleAppTests"
+    ],
     "parseBuildPhaseIds SampleAppUITests": {
       "sourcesBuildPhaseId": "5A0000000000000000000707",
       "frameworksBuildPhaseId": "C30000000000000000000708",
       "resourcesBuildPhaseId": "5A0000000000000000000709"
     },
     "parseExcludedFiles SampleAppUITests": [],
+    "bundleIdsInEveryConfiguration SampleAppUITests": [
+      "com.example.SampleAppUITests"
+    ],
     "parseBuildPhaseIds NoSuchTarget": {},
     "parseExcludedFiles NoSuchTarget": [],
+    "bundleIdsInEveryConfiguration NoSuchTarget": [],
     "parseBuildConfigurations": [
       [
         "5A0000000000000000000A03",
@@ -253,6 +263,10 @@
           "productName": "$(TARGET_NAME)"
         }
       ]
+    ],
+    "projectConfigurationNames": [
+      "Debug",
+      "Release"
     ],
     "resolveConfigurationListId 5A0000000000000000000A01": [
       "C30000000000000000000A02",
