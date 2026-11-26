@@ -18,6 +18,8 @@ Lightweight Xcode project integration for VS Code — IntelliSense, build tasks,
 
 **Release builds.** A **Build Configuration** row in the sidebar picks the configuration Build and Build & Run build: Debug, Release, or one your project defines. A bug that only shows in an optimized build can now be reproduced and debugged from VS Code, and the editor follows the choice, so `#if DEBUG` code reads as that configuration compiles it. Tests keep building Debug.
 
+**Every test in the Testing view.** With Xcode 27 or later the Testing view lists every XCTest test of your test targets, as SourceKit-LSP finds them: classes on a base class of your own and test methods declared in extensions included, where earlier versions found only classes declared directly on `XCTestCase`. Tests are grouped under their test target, and a target runs as a whole. The list is fetched when you open the view, so a window where you never open it does no extra work.
+
 **Smaller changes.** When an Xcode update removes the selected simulator, VSXcode selects one of the same name. The built app is named by its `PRODUCT_NAME`. Simulator builds no longer force the SDK, which broke package macros. **Clean DerivedData** offers the editor's build folder and index as a pick of its own, and the editor's folders of workspaces you haven't opened for 30 days are removed.
 
 ### How It Works
@@ -131,7 +133,9 @@ A dedicated Code Format panel in the sidebar provides native [swift-format](http
 
 ### Testing
 
-XCTest integration via the VS Code Testing sidebar — tests are discovered from the Xcode project and run with `xcodebuild`.
+XCTest integration via the VS Code Testing sidebar: tests are listed under their test target and run with `xcodebuild`.
+
+- **Every XCTest test in the project** (Xcode 27 and later): SourceKit-LSP lists each test class and method of the test targets, classes on a base class of your own and methods declared in extensions included, and the list follows saved changes. With an earlier Xcode the Testing view finds classes declared directly on `XCTestCase` in a folder named after the test target.
 
 - **Run, Debug, and Coverage** profiles in the Testing sidebar, powered by `xcodebuild test`.
 - **Test debugging with breakpoints** — the Debug profile builds for testing, arms an LLDB DAP attach, then runs `test-without-building` so the debugger catches the test host as it launches: by process id on simulators, by name with `--waitfor` on physical devices. Tests on My Mac run without a debugger.

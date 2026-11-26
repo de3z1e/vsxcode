@@ -67,7 +67,8 @@
  *    editor's build folder) and one elsewhere under that
  *    folder, and adds a package target for the two to the kept arguments: the first gets hover on a type from the
  *    second through VSXcode's client, the file elsewhere gets none and nothing about it reaches the server. This
- *    window has the message trace on as well.
+ *    window has the message trace on as well. At its end the helper runs `testing.refreshTests`, and VSXcode's log
+ *    then says the Testing view lists the fixture's one test from SourceKit-LSP.
  *    A package's file is opened last in its window, and what VSXcode's own server answered is read from the trace:
  *    with the Swift extension installed, VSXcode's entry keeps that extension from taking the package's folder; where
  *    it takes one all the same, the check says which and removes its build folder before the next window. No editor
@@ -306,6 +307,8 @@ const STARTED = 'background build started';
 const ENDED = 'background build ended';
 const STOPPED = 'background build stopped';
 const LOOKED = 'open files asked to look at the build output again';
+/** What VSXcode logs once the Testing view lists the fixture's tests through SourceKit-LSP: its one test class. */
+const TESTS_LISTED = '\\[tests\\] the Testing view lists 1 test\\(s\\) in 1 class\\(es\\) of 1 target\\(s\\), from SourceKit-LSP';
 /** The refresh a build's lines bring when they changed what is kept of Xcode's arguments. */
 const RECORDED = '\\[xcode-arguments\\]: build graph refreshed';
 const HELPER = path.join(__dirname, 'helper');
@@ -1245,7 +1248,10 @@ async function checkInMemory(setup) {
             { do: 'hover', name: 'checkout', file: checkoutOne, find: 'CheckedOutOther', offset: 2, atLeast: 1, timeoutMs: 60000 },
             { do: 'open', file: GREETER },
             { do: 'hover', name: 'packageHover', file: GREETER, find: 'PackageWords', offset: 2, atLeast: 1, timeoutMs: 60000 },
-            { do: 'wait', ms: 2000 }
+            { do: 'wait', ms: 2000 },
+            // The Testing view's refresh button: SourceKit-LSP lists the fixture's one test class.
+            { do: 'command', name: 'refreshTests', command: 'testing.refreshTests' },
+            { do: 'waitForLog', name: 'testsListed', pattern: TESTS_LISTED, timeoutMs: 60000 }
         ]
     });
     const again = reopened.result('diagnostics');
@@ -1275,6 +1281,8 @@ async function checkInMemory(setup) {
         "and so does a file of the local package", `${reopened.result('packageHover').count} result(s) in the window; VSXcode's: ${(packageHoversAgain[0] || 'none').replace(/\s+/g, ' ').slice(0, 60)}`);
     report((reopened.result('files').files || []).every((file) => file === SETTINGS_FILE || !GENERATED.some((name) => file === name || file.startsWith(`${name}/`))) && holdsEntryAlone(setup),
         'still nothing generated in the workspace folder, and the settings file holds that entry alone');
+    report(reopened.result('testsListed').found === true,
+        "the Testing view's refresh lists the fixture's tests from SourceKit-LSP", (reopened.log.match(/\[tests\][^\n]*/g) || ['no [tests] line']).join(' | '));
     await reportClosed(servedProcess(reopened.log), foldersBefore);
     removeSwiftExtensionBuild(setup, reopened);
 

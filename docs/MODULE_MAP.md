@@ -208,9 +208,12 @@ src/
 │   │                              binary detection, config file management, lint mode)
 │   ├── codeQualityWebviewProvider.ts — WebviewViewProvider for Code Format sidebar panel
 │   │                              (swift-format config UI, rule toggles, Homebrew install)
-│   └── testController.ts        — vscode.TestController for XCTest discovery, execution,
-│                                  result parsing, and xccov code coverage integration; each run is counted
-│                                  as the user's activity from its build to its end
+│   └── testController.ts        — vscode.TestController ("Xcode Tests"): the Testing view's tree of target →
+│                                  class → method from SourceKit-LSP (in-memory mode, through the language
+│                                  support's workspaceTests) or from the scan (package mode), discovered when
+│                                  asked and held during runs; execution, XCTest console parsing, and xccov
+│                                  code coverage; each run is counted as the user's activity from its build
+│                                  to its end
 └── utils/
     ├── version.ts               — Swift/macOS version detection via xcrun, version comparison, cleanup(); the
     │                              first-launch check, one passed answer shared for a minute per selected Xcode
@@ -273,6 +276,10 @@ src/
     │                              name: NFC, then `_` for every character outside ASCII letters, digits, `_` and
     │                              the C99 table extracted from Xcode, and for a digit in first place (no vscode
     │                              import)
+    ├── testTree.ts              — The Testing view's tree as plain nodes: from SourceKit-LSP's workspace/tests
+    │                              answer (placed by the files each test target holds, XCTest only), from the
+    │                              scan of a test target's folder, the item an XCTest console line names, and
+    │                              DiscoveryQueue, when a discovery runs (no vscode import)
     ├── userActivity.ts          — What the user has under way in a scheme's build folder: the build tasks and
     │                              the test runs bracket theirs; the in-memory language support listens, so a
     │                              build of the editor's is gone before a build or test run of the user's

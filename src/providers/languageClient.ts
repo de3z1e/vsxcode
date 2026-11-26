@@ -38,6 +38,7 @@ import { editorBuildStampPath, editorDerivedDataPath, editorProductsRoot, indexP
 import type { UserActivity } from '../utils/userActivity';
 import type { LanguageToolchain } from '../utils/languageMode';
 import { isXcodeFirstLaunchComplete } from '../utils/version';
+import type { LanguageTests, SourceKitTestItem, TestTargetSources } from '../utils/testTree';
 
 /** SourceKit-LSP's scheme for the documents it generates (interfaces, macro expansions). */
 const SERVER_SCHEME = 'sourcekit-lsp';
@@ -55,6 +56,12 @@ const DISK_QUIET_MS = 300;
 const DISK_CAP_MS = 2000;
 /** When the active document is named to the server again after a change notice, unless a prepare request came meanwhile. */
 const LOOK_AGAIN_MS = [250, 1000];
+/**
+ * How long a request for the tests waits for the server's first `workspace/tests/refresh`. Until it, a server that knows
+ * the client takes refreshes answers `workspace/tests` with nothing (measured: 6.2 to 14.1 s after the start for 2,080
+ * tests); one that never sends a refresh (a project without tests) is asked anyway after this.
+ */
+const TESTS_READY_CAP_MS = 30000;
 /** What a build's output for the editor doesn't depend on: changes there don't make it older (xcodebuild reads none of VS Code's settings, tasks or launch files). */
 const NOT_BUILD_INPUT_FOLDERS: ReadonlySet<string> = new Set(['.git', 'xcuserdata', '.vscode']);
 const NOT_BUILD_INPUT_FILES: ReadonlySet<string> = new Set(['.DS_Store']);
@@ -105,6 +112,11 @@ export interface LanguageSupportOptions {
      */
     selectionChecked?: () => Promise<void>;
     log: (message: string) => void;
+    /**
+     * SourceKit-LSP's `workspace/tests/refresh` only; never at the client's start, since a `workspace/tests` beside the
+     * first diagnostics delays them.
+     */
+    testsChanged?: () => void;
 }
 
 export interface LanguageSupport {
@@ -124,6 +136,13 @@ export interface LanguageSupport {
      * folder; resolves once the build's and the server's processes are gone, within the time a closing window gives.
      */
     stop(): Promise<void>;
+    /**
+     * SourceKit-LSP's `workspace/tests` answer with the test targets as the build graph gives them, before a shared file is
+     * kept by one of its holders. `'stopped'` when the client stopped while the request was under way (a restart, or the
+     * library restarting a server that crashed); undefined when nothing serves, the server doesn't offer the request, or it
+     * failed otherwise.
+     */
+    workspaceTests(): Promise<LanguageTests | 'stopped' | undefined>;
 }
 
 // vscode.Uri does not round-trip a query that holds both `=` and `%3D`, which SourceKit-LSP's URIs do; Node's URL does.
@@ -224,6 +243,36 @@ class PeekDocuments implements StaticFeature {
             await vscode.commands.executeCommand('editor.action.peekLocations', uri, beside, placeholder, 'peek');
             await vscode.commands.executeCommand('editor.action.peekLocations', uri, position, locations, 'peek');
             return { success: true };
+        });
+    }
+
+    getState(): FeatureState {
+        return { kind: 'static' };
+    }
+
+    clear(): void {
+        this.registration?.dispose();
+        this.registration = undefined;
+    }
+}
+
+/**
+ * SourceKit-LSP's request that the client ask for the tests again, which it sends only to a client that declares it, when
+ * the list of tests changed and once after its first indexing (measured with Xcode 27.2's).
+ */
+class TestsRefresh implements StaticFeature {
+    private registration: vscode.Disposable | undefined;
+
+    constructor(private readonly client: LanguageClient, private readonly changed: () => void) {}
+
+    fillClientCapabilities(capabilities: ClientCapabilities): void {
+        declare(capabilities, 'workspace/tests/refresh');
+    }
+
+    initialize(): void {
+        this.registration = this.client.onRequest('workspace/tests/refresh', () => {
+            this.changed();
+            return null;
         });
     }
 
@@ -503,6 +552,18 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     let builtTargets = new Set<string>();
     /** Whether some file is held by several targets: an answer of the selected scheme's listing can then move a keeper. */
     let sharedFiles = false;
+    /** The test targets with every file they hold, as of the last model: the Testing view places a shared file under each. */
+    let heldTestTargets: TestTargetSources[] = [];
+    /** Whether the server process running now has sent its first `workspace/tests/refresh`, and who waits for it. */
+    let testsListed = false;
+    let testsListedWaiters: Array<() => void> = [];
+    const testsRefreshed = (): void => {
+        testsListed = true;
+        const waiting = testsListedWaiters;
+        testsListedWaiters = [];
+        waiting.forEach((resolve) => resolve());
+        options.testsChanged?.();
+    };
     /** The selection the last model was computed for: another scheme forgets what was listed. */
     let listedFor: string | undefined;
     /** The prepare requests of SourceKit-LSP, counted here: with another scheme in front some are answered without the coordinator. */
@@ -808,6 +869,8 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         graphDependencies = new Map(graph.map((target) => [target.name, target.dependencies]));
         graphFolders = folders;
         sharedFiles = holdsSharedSource(served.targets);
+        heldTestTargets = served.targets.filter((target) => target.isTest)
+            .map((target) => ({ name: target.name, moduleName: target.moduleName, sources: target.sources }));
         // After withStandIns, whose targets need every source; a package target is in the model only from a build's lines.
         const targets = oneHolderPerSource(served.targets, {
             compiled: new Set([...applied.built, ...packagesHeld.targets.map((target) => target.name)]),
@@ -1083,6 +1146,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         libraryHandler = started.createDefaultErrorHandler();
         started.registerFeature(new ReferenceDocuments(started));
         started.registerFeature(new PeekDocuments(started));
+        started.registerFeature(new TestsRefresh(started, testsRefreshed));
         const served = started.protocol2CodeConverter.asDocumentSelector(documentSelector);
         const activeDocument = new ActiveDocument(started, (document) => vscode.languages.match(served, document) > 0, log);
         started.registerFeature(activeDocument);
@@ -1092,6 +1156,10 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         started.onDidChangeState((event) => {
             if (serving && event.newState === library.State.Running) {
                 log(`[language] sourcekit-lsp is running again (process ${started.serverProcess?.pid ?? 'unknown'})`);
+            }
+            if (event.newState !== library.State.Running) {
+                // A server the library starts again lists the tests anew, and answers nothing until it has.
+                testsListed = false;
             }
         });
 
@@ -1326,9 +1394,50 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         return {
             refresh,
             diskChanged,
+            async workspaceTests(): Promise<LanguageTests | 'stopped' | undefined> {
+                if (stopped) {
+                    return 'stopped';
+                }
+                if (!serving) {
+                    return undefined;
+                }
+                const offered = (started.initializeResult?.capabilities.experimental as Record<string, unknown> | undefined)?.['workspace/tests'];
+                if (!offered) {
+                    return undefined;
+                }
+                if (!testsListed) {
+                    // Until its first refresh the server answers with no tests at all.
+                    await new Promise<void>((resolve) => {
+                        const done = (): void => {
+                            clearTimeout(timer);
+                            testsListedWaiters = testsListedWaiters.filter((waiter) => waiter !== done);
+                            resolve();
+                        };
+                        const timer = setTimeout(done, TESTS_READY_CAP_MS);
+                        testsListedWaiters.push(done);
+                    });
+                    if (stopped) {
+                        return 'stopped';
+                    }
+                }
+                // Taken before the request: the answer is placed by the files the targets held when it was asked.
+                const targets = heldTestTargets;
+                try {
+                    const items = await started.sendRequest<SourceKitTestItem[] | null>('workspace/tests', {});
+                    return { items: items ?? [], targets };
+                } catch (error) {
+                    if (stopped || !started.isRunning()) {
+                        return 'stopped';
+                    }
+                    log(`[tests] SourceKit-LSP's workspace/tests failed: ${messageOf(error)}`);
+                    return undefined;
+                }
+            },
             async stop(): Promise<void> {
                 serving = false;
                 stopped = true;
+                // A request for the tests waiting for the server's first refresh answers `'stopped'` now.
+                testsListedWaiters.slice().forEach((waiter) => waiter());
                 if (diskTimer) {
                     clearTimeout(diskTimer);
                 }

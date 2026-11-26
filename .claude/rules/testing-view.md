@@ -1,0 +1,35 @@
+---
+paths:
+  - "src/providers/testController.ts"
+  - "src/utils/testTree.ts"
+  - "scripts/testing-view-check.js"
+  - "scripts/fixtures/testing-view/**"
+---
+
+- **The Testing view**: `providers/testController.ts` is the `vscode.TestController` ("Xcode Tests"). Its tree is target → class → method in both language modes, and every id is xcodebuild's identifier, which `-only-testing:` takes as it is: `Target`, `Target/Class`, `Target/Class/method`. `utils/testTree.ts` (no `vscode`) builds the tree as plain nodes, maps an XCTest console line to its item, and schedules discoveries; the controller turns the nodes into test items. Pinned by `npm run test:testing-view` (and, through the activation harness, `npm run test:language-support`, `npm run test:swiftpm-project` and `npm run test:editor`).
+- **Where the tests come from**:
+  - In in-memory mode SourceKit-LSP lists them (`workspace/tests`, through VSXcode's own client: `LanguageSupport.workspaceTests()`). The build server tags the project's test targets `test`. Without the tag Xcode 27.2's SourceKit-LSP lists no tests at all, and with it, measured, nothing else changes: the same targets are prepared, the same index is written, and the first diagnostics come as fast.
+  - Its answer holds every class SourceKit-LSP finds: on a base class of the project's own, with methods declared in extensions merged into their class, and a class without tests kept as a leaf. On a 2,080-test project it lists all of them, where the scan found 16.
+  - `testTreeFromSourceKit` takes the module from the item's id (`<module>.<Class>/<method>()`, the longest test-target module name that fits). It places the item under every test target whose sources hold its file, as the graph gives them before a shared file is kept by one holder (`computeModel` keeps them as `heldTestTargets`). An item whose file no target holds goes under the targets of its module. So a file two test targets hold is listed under both, and doesn't move when the keeper does.
+  - XCTest's `()` is dropped from method ids; xcodebuild takes both forms (measured).
+  - In package mode, and where no server answers (a start that failed), the scan of today answers (`scanTestFiles`). It looks in a folder named after the target, finds classes declared directly on `XCTestCase`, and counts every `func test…()` written between one such class and the next to the first. `test:testing-view` pins that output, misplaced methods included.
+- **When it discovers** (`DiscoveryQueue`):
+  - **Explicitly**: VS Code resolves the root (read in VS Code 1.145.2: only for the Testing view's tree and its chat tool, never for an editor's gutter decorations or the run-tests-in-file commands), and the view's refresh button.
+  - **Automatically**: `refresh()` (the project-file watcher, leaving in-memory mode) and SourceKit-LSP's `workspace/tests/refresh`, which the client's `TestsRefresh` feature declares and passes on as `testsChanged`.
+  - While SourceKit-LSP is the source (`lazy`), an automatic ask before the first explicit one does nothing. A `workspace/tests` sent at the start beside the first diagnostics delays them 0.4 to 0.6 s on a 2,080-test project, and after the start costs them nothing measurable. So a window whose view is never shown asks for no tests, and its gutter icons come once the view has been opened or refreshed. In package mode every ask discovers, as before.
+  - One discovery runs at a time, and asks meanwhile bring one more. Each run handler (Run, Debug, Coverage) is bracketed from its start to `run.end()` (`asRun`): no discovery starts during a run, and one whose answer lands after a run began is refused (`mayApply`), with one discovery after the last run ends. A run collects its leaves first and resolves console lines against the tree.
+  - The tree is replaced when an answer arrives, never emptied first. Each discovery logs `[tests] the Testing view lists N test(s) in M class(es) of K target(s), from SourceKit-LSP` (or `from a scan of the targets' folders`).
+- **The server's readiness**:
+  - A server that knows the client takes refreshes answers `workspace/tests` with nothing until it has listed the tests, which it says with its first `workspace/tests/refresh`. That came 2.4 s after the start on the check's fixture, and 6.2 to 14.1 s on the 2,080-test project, before its indexing ended. After that, answers take 20 to 45 ms there; undeclared, every answer takes about 0.6 s.
+  - So `workspaceTests()` waits for that first refresh, at most `TESTS_READY_CAP_MS` (30 s), and a server the library starts again lists anew.
+  - The source waits for the setup to settle the language mode (`languageModeSettled` in `extension.ts`): a resolve that comes as the window opens doesn't get the scan.
+  - `'stopped'` (a restart cut the request) makes the controller ask again, which awaits the new start. An answer of undefined gives the scan unless the tree already came from SourceKit-LSP in this window: after a crash the restarted server refreshes once it has listed the tests.
+- **Runs**: Run All passes one `-only-testing:Target/Class` per class the view lists; a target node runs its whole target. A console line `-[Module.Class method]` finds its item through `consoleTestId`, which takes the module's targets from the source (the scan: module = target name), the first by name whose tree holds the id. Coverage leaves out the files of the scanned test targets' folders, as before (`loadTestTargets` runs on both paths).
+- **Known limits**:
+  - A method a subclass inherits is listed under its base class only: SourceKit-LSP lists it there, while xcodebuild runs it under each subclass too. Its console lines under the subclass reach no item.
+  - The tree follows saved files, not unsaved edits (no `textDocument/tests`).
+  - Swift Testing tests are left out of the tree, and a run doesn't read their results.
+  - A test target outside the selected scheme is listed, and running it fails as before.
+  - Without a stored selection a discovery does nothing, as before: a first open lists tests once the server's first refresh comes (in-memory mode) or the view is refreshed.
+  - Package mode keeps the scan's misses.
+  - The first answer at a cold start waits for the server's listing: 6 to 14 s on a 2,080-test project.

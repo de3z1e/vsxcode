@@ -54,6 +54,9 @@
  * simulators along) is replaced when the workspace opens, in both modes: by one of the same name, else an iPhone;
  * the project, target and scheme stay, the log says so once, and a stored My Mac or physical device is left alone.
  *
+ * The Testing view in package mode, on the storyboard fixture's two test targets: resolved as the window opens, it
+ * lists the scan's tree under each target, and the log says the tests come from a scan.
+ *
  * Usage: npm run test:swiftpm-project [-- <part of a scenario's name> …]
  */
 // What this check covers, in full (moved from CLAUDE.md):
@@ -314,6 +317,13 @@ function makeWorkspace(kind) {
         write('SyncApp/ContentView.swift', 'struct ContentView {}\n');
         write('Extras/Helper.swift', 'enum Helper {}\n');
         if (kind === 'managed') { write('Package.swift', OUTDATED_MANIFEST); }
+        write('.vscode/.swift-format', '{\n    "version": 1,\n    "lineLength": 120\n}\n');
+    } else if (kind === 'storyboard') {
+        // A unit-test and a UI-test target in folders named after them, where the scan of package mode looks.
+        write('StoryboardSample.xcodeproj/project.pbxproj', fs.readFileSync(path.join(FIXTURES, 'pbxproj', 'xcode27-storyboard.txt'), 'utf8'));
+        write('StoryboardSample/AppDelegate.swift', 'import UIKit\n\n@main\nclass AppDelegate: UIResponder, UIApplicationDelegate {}\n');
+        write('StoryboardSampleTests/HostedTests.swift', 'import XCTest\n\nfinal class HostedTests: XCTestCase {\n    func testHosted() {}\n}\n');
+        write('StoryboardSampleUITests/UITests.swift', 'import XCTest\n\nfinal class UITests: XCTestCase {\n    func testUI() {}\n}\n');
         write('.vscode/.swift-format', '{\n    "version": 1,\n    "lineLength": 120\n}\n');
     } else if (kind === 'file-sync') {
         // test:file-sync's project, with a Swift file and a Core Data model in its target folders that it doesn't list.
@@ -2170,6 +2180,34 @@ const SCENARIOS = [
             logs.push(open);
             expect.that(asked() === 1 && language(open, 'started').length === 1, `a window in in-memory mode looked sourcekit-lsp up ${asked()} time(s)`);
             return { problems: expect.problems, logs };
+        }
+    },
+    {
+        name: 'the Testing view in package mode: the scan\'s tree under each test target, also when resolved as the window opens',
+        run() {
+            const expect = expectations('Testing view');
+            const workspace = makeWorkspace('storyboard');
+            // The first window stores the selection; the second has the view resolved at its first moment, as VS Code does
+            // when the view shows as the window opens, before the setup has settled the mode.
+            const [first] = runPackage(workspace, [{ kind: 'activate' }]);
+            checkNoCrash(first, expect);
+            const [second] = runPackage(workspace, [{ kind: 'activate', resolveTestsAfterMs: 0, untilLog: '\\[tests\\] the Testing view lists' }]);
+            checkNoCrash(second, expect);
+            const trees = of(second, 'tests').map((event) => event.tree);
+            const tree = trees[trees.length - 1] || [];
+            const expected = [
+                'StoryboardSampleTests | StoryboardSampleTests',
+                'StoryboardSampleTests/HostedTests | HostedTests',
+                'StoryboardSampleTests/HostedTests/testHosted | testHosted()',
+                'StoryboardSampleUITests | StoryboardSampleUITests',
+                'StoryboardSampleUITests/UITests | UITests',
+                'StoryboardSampleUITests/UITests/testUI | testUI()'
+            ];
+            expect.that(JSON.stringify(tree) === JSON.stringify(expected), `the tree: ${tree.join(' ; ') || 'none'}`);
+            const listed = (second.log || []).filter((line) => /\[tests\]/.test(line));
+            expect.that(listed.length >= 1 && listed.every((line) => /lists 2 test\(s\) in 2 class\(es\) of 2 target\(s\), from a scan of the targets' folders$/.test(line)),
+                `the log: ${listed.join(' | ') || 'no [tests] line'}`);
+            return { problems: expect.problems, logs: [first, second] };
         }
     },
     {

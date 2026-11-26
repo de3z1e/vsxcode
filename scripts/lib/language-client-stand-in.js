@@ -16,6 +16,14 @@
  *
  * It initializes the client's active-document feature, as a server that offers `window/didChangeActiveDocument` does.
  *
+ * Tests, as Xcode 27.2's SourceKit-LSP answers a client that declares `workspace/tests/refresh` (measured): with
+ * `workspaceTests` (a recorded `workspace/tests` answer whose files are named under `file:///WORKSPACE`) it offers
+ * `workspace/tests` and initializes the client's feature that declares the refresh. It answers with no tests until
+ * it has sent its first `workspace/tests/refresh`, `testsListedAfterMs` after each start (or on a step), and then with
+ * the answer's items whose file a target the build server tags `test` holds. `testsAnswerDelayMs` holds each answer
+ * back; a stop rejects an answer under way, as the library does. Each request is recorded (`tests asked`), and each
+ * refresh it sends (`tests refresh sent`).
+ *
  * Options: `startDelayMs` holds every start back, `failStart` makes the start of that number reject,
  * `processOutlivesStop` keeps the server process alive after a stop until it is killed, and `watch` names a path
  * whose existence each kill records. It asks to prepare every target at the start of number `prepareAtStart`, after
@@ -37,6 +45,8 @@ module.exports = function standIn({ record, options, repo, root }) {
     let starts = 0;
     let processIds = 70000;
     let notices = 0;
+    /** The recorded answer to `workspace/tests`; a step may change it. */
+    let workspaceTestsAnswer = options.workspaceTests;
     /** The client that runs now: what a step of the harness asks to prepare. */
     let current;
 
@@ -69,6 +79,11 @@ module.exports = function standIn({ record, options, repo, root }) {
             this.clientOptions = clientOptions;
             this.running = false;
             this.features = [];
+            /** The server's requests the client answers, by method. */
+            this.handlers = new Map();
+            /** Counts the starts and stops: an answer whose server stopped meanwhile is rejected. */
+            this.generation = 0;
+            this.testsListed = false;
             // The library registers its features from this constructor, through the method a subclass overrides.
             for (const method of ['textDocument/hover', 'textDocument/formatting', 'textDocument/rangeFormatting', 'textDocument/onTypeFormatting']) {
                 this.registerFeature({ registrationType: { method } });
@@ -110,6 +125,45 @@ module.exports = function standIn({ record, options, repo, root }) {
         isRunning() { return this.running; }
         get serverProcess() { return this.process; }
 
+        /** What the server offers, as the library holds it once `initialize` is answered. */
+        get initializeResult() {
+            if (!this.running) { return undefined; }
+            return { capabilities: { experimental: { 'window/didChangeActiveDocument': { version: 1 }, ...(workspaceTestsAnswer ? { 'workspace/tests': { version: 2 } } : {}) } } };
+        }
+
+        onRequest(method, handler) {
+            this.handlers.set(method, handler);
+            return { dispose: () => { if (this.handlers.get(method) === handler) { this.handlers.delete(method); } } };
+        }
+
+        /** `workspace/tests`, answered as SourceKit-LSP answers a client that takes refreshes. */
+        async sendRequest(method) {
+            if (method !== 'workspace/tests' || !workspaceTestsAnswer) {
+                throw new Error(`the stand-in answers no ${method}`);
+            }
+            record('language', { what: 'tests asked', at: Date.now() });
+            const asked = this.generation;
+            if (options.testsAnswerDelayMs) { await sleep(options.testsAnswerDelayMs); }
+            if (!this.running || this.generation !== asked) {
+                throw new Error('Pending response rejected since connection got disposed');
+            }
+            if (!this.testsListed) { return []; }
+            const { targets } = await this.connection.sendRequest('workspace/buildTargets', {});
+            const tested = targets.filter((target) => (target.tags || []).includes('test'));
+            const { items } = await this.connection.sendRequest('buildTarget/sources', { targets: tested.map((target) => target.id) });
+            const testFiles = new Set(items.flatMap((item) => item.sources.map((source) => source.uri)));
+            const answer = JSON.parse(JSON.stringify(workspaceTestsAnswer).split('file:///WORKSPACE').join(pathToFileURL(root).href));
+            return answer.filter((item) => item.location && testFiles.has(item.location.uri));
+        }
+
+        /** The server's request that the client ask for the tests again, which it sends once it has listed them. */
+        sendTestsRefresh() {
+            this.testsListed = true;
+            record('language', { what: 'tests refresh sent', at: Date.now() });
+            const handler = this.handlers.get('workspace/tests/refresh');
+            if (handler) { handler(); }
+        }
+
         async start() {
             const number = (starts += 1);
             notices = 0;
@@ -138,11 +192,19 @@ module.exports = function standIn({ record, options, repo, root }) {
             this.process = serverProcess();
             this.running = true;
             current = this;
-            // As the library does once the server has answered `initialize`: the server takes the active document.
+            // As the library does once the server has answered `initialize`: the server takes the active document, and
+            // with an answer to give, the refresh of the tests.
             for (const feature of this.features) {
-                if (typeof feature.resend === 'function') {
+                const declared = {};
+                if (typeof feature.fillClientCapabilities === 'function') { feature.fillClientCapabilities(declared); }
+                const refreshes = Boolean(workspaceTestsAnswer && declared.experimental && declared.experimental['workspace/tests/refresh']);
+                if (typeof feature.resend === 'function' || refreshes) {
                     feature.initialize({ experimental: { 'window/didChangeActiveDocument': { version: 1 } } });
                 }
+            }
+            if (workspaceTestsAnswer && options.testsListedAfterMs !== undefined) {
+                const generation = this.generation;
+                setTimeout(() => { if (this.running && this.generation === generation) { this.sendTestsRefresh(); } }, options.testsListedAfterMs);
             }
             if (options.prepareAtStart === number) { this.prepare(); }
             record('language', { what: 'started', number });
@@ -184,6 +246,8 @@ module.exports = function standIn({ record, options, repo, root }) {
         async stop() {
             record('language', { what: 'stop' });
             this.running = false;
+            this.generation += 1;
+            this.testsListed = false;
             this.connection.dispose();
             this.pipe.kill();
             if (!options.processOutlivesStop) {
@@ -202,6 +266,14 @@ module.exports = function standIn({ record, options, repo, root }) {
             current.prepare(names);
             return true;
         },
+        /** The server's `workspace/tests/refresh` now; false when no client runs. */
+        refreshTestsNow: () => {
+            if (!current || !current.running) { return false; }
+            current.sendTestsRefresh();
+            return true;
+        },
+        /** Another recorded answer to `workspace/tests` from now on. */
+        setWorkspaceTests: (answer) => { workspaceTestsAnswer = answer; },
         RevealOutputChannelOn: { Never: 4 },
         ErrorAction: { Continue: 1, Shutdown: 2 },
         CloseAction: { DoNotRestart: 1, Restart: 2 },

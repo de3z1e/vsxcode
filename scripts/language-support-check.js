@@ -59,6 +59,17 @@
  * picks that scheme, or the editor's own folder, by its label, confirms only a dialog that names it, and leaves those
  * cases out when such a folder already exists. No build of the check goes into that folder.
  *
+ * The Testing view, on the background-build fixture with scripts/fixtures/testing-view/Discovery.swift added and a
+ * selection stored by a first window, with the stand-in answering `workspace/tests` from the answer that
+ * `npm run test:testing-view` recorded:
+ * - a window whose view is never resolved asks for no tests, also after the stand-in's first refresh;
+ * - resolved at the window's first moment, the view lists SourceKit-LSP's tree once the server has listed the tests,
+ *   never the scan's or an empty one, and a refresh with a changed answer brings exactly one more request;
+ * - a run of one class, whose command the harness answers with recorded console lines, holds the discovery a refresh
+ *   brings until the run's end;
+ * - a restart that cuts a request gives the new server's tree;
+ * - a start that fails gives the scan's.
+ *
  * Usage: npm run test:language-support
  */
 // What this check covers, in full (moved from CLAUDE.md):
@@ -1339,6 +1350,116 @@ function editorBuilds() {
     }
 }
 
+// ── The Testing view ──
+
+const TESTING_VIEW = path.join(__dirname, 'fixtures', 'testing-view');
+/** SourceKit-LSP's answer for the background-build fixture with Discovery.swift, recorded by `npm run test:testing-view`. */
+const RECORDED_TESTS = JSON.parse(fs.readFileSync(path.join(TESTING_VIEW, 'workspace-tests.json'), 'utf8'));
+const TESTS_OUTLINE = [
+    'VSXcodeCheckTests | VSXcodeCheckTests',
+    'VSXcodeCheckTests/SandboxBase | SandboxBase',
+    'VSXcodeCheckTests/BaseWithTest | BaseWithTest',
+    'VSXcodeCheckTests/BaseWithTest/testInheritedFromBase | testInheritedFromBase()',
+    'VSXcodeCheckTests/DerivedCase | DerivedCase',
+    'VSXcodeCheckTests/DerivedCase/testOwn | testOwn()',
+    'VSXcodeCheckTests/DerivedCase/testInExtension | testInExtension()',
+    'VSXcodeCheckTests/OnSandbox | OnSandbox',
+    'VSXcodeCheckTests/OnSandbox/testOnSandbox | testOnSandbox()',
+    'VSXcodeCheckTests/KitTests | KitTests',
+    'VSXcodeCheckTests/KitTests/testShout | testShout()'
+];
+
+function testingView() {
+    console.log('the Testing view');
+    const trees = (...results) => results.flatMap((result) => (result.events || []).filter((event) => event.type === 'tests').map((event) => event.tree));
+    const lastTree = (...results) => trees(...results).pop() || [];
+    const asked = (...results) => results.flatMap((result) => events(result, 'tests asked'));
+    const lines = (pattern, ...results) => results.flatMap((result) => (result.log || []).filter((line) => pattern.test(line)));
+    const STARTED = { kind: 'activate', untilLog: "serves .* from VSXcode's build server", timeoutMs: 120000 };
+    // A workspace opened before, as most are: its selection is stored when the window opens. Without one a discovery
+    // does nothing, as before.
+    const withTests = () => {
+        const made = fixtureWorkspace();
+        made.workspace.write('Tests/Discovery.swift', fs.readFileSync(path.join(TESTING_VIEW, 'Discovery.swift'), 'utf8'));
+        const [setup] = runSteps(made.workspace, [STARTED], { languageClient: {} });
+        noCrash([setup], 'the Testing view\'s workspace, opened once');
+        return made.workspace;
+    };
+    const LISTED = '\\[tests\\] the Testing view lists';
+    const tests = (more = {}) => ({ languageClient: { workspaceTests: RECORDED_TESTS, testsListedAfterMs: 1500, ...more } });
+
+    // Never shown: nothing is asked, also once the server has listed its tests and sent its first refresh.
+    let workspace = withTests();
+    const [unopened, unopenedLater] = runSteps(workspace, [STARTED, { kind: 'wait', ms: 3000 }], tests());
+    noCrash([unopened, unopenedLater], 'the Testing view never shown');
+    report(asked(unopened, unopenedLater).length === 0 && events(unopened, 'tests refresh sent').length + events(unopenedLater, 'tests refresh sent').length === 1
+        && trees(unopened, unopenedLater).length === 0 && lines(/\[tests\]/, unopened, unopenedLater).length === 0,
+    "a window whose Testing view is never shown asks SourceKit-LSP for no tests, also after the server's first refresh",
+    `${asked(unopened, unopenedLater).length} asked, ${trees(unopened, unopenedLater).length} tree(s)`);
+
+    // Shown as the window opens: VS Code resolves the root before the setup has settled the mode.
+    workspace = withTests();
+    const [shown, changed] = runSteps(workspace, [
+        { ...STARTED, resolveTestsAfterMs: 0, untilLog: LISTED },
+        { kind: 'tests', answer: RECORDED_TESTS.filter((item) => !item.id.endsWith('.KitTests')), refresh: true, untilLog: LISTED }
+    ], tests());
+    noCrash([shown, changed], 'the Testing view shown as the window opens');
+    const firstAsk = asked(shown)[0];
+    const firstRefresh = events(shown, 'tests refresh sent')[0];
+    report(same(lastTree(shown), TESTS_OUTLINE) && trees(shown).every((tree) => tree.length > 1)
+        && lines(/from SourceKit-LSP/, shown).length >= 1 && lines(/from a scan/, shown).length === 0,
+    "resolved at the window's first moment, before the mode is settled, the view lists the tests from SourceKit-LSP, never the scan's or an empty tree",
+    lastTree(shown).join(' ; '));
+    report(Boolean(firstAsk && firstRefresh && firstAsk.at >= firstRefresh.at && (shown.events || []).some((event) => event.type === 'tests resolved')),
+        'it asks once the server has listed the tests (its first refresh), and the resolve settles',
+        firstAsk && firstRefresh ? `asked ${firstAsk.at - firstRefresh.at} ms after the refresh` : 'no ask or no refresh');
+    report(asked(changed).length === 1 && same(lastTree(changed), TESTS_OUTLINE.filter((line) => !line.includes('KitTests'))),
+        'a refresh with a changed answer changes the tree, with exactly one more request', `${asked(changed).length} asked; ${lastTree(changed).length} item(s)`);
+
+    // A run holds discovery: the refresh sent during it is answered after the run's end.
+    workspace = withTests();
+    const runLines = [
+        "Test Suite 'Selected tests' started at 2026-11-26 12:00:00.000.",
+        "Test Case '-[VSXcodeCheckTests.KitTests testShout]' started.",
+        "Test Case '-[VSXcodeCheckTests.KitTests testShout]' passed (0.001 seconds).",
+        "Test Suite 'Selected tests' passed at 2026-11-26 12:00:02.000."
+    ];
+    const [beforeRun, ran] = runSteps(workspace, [
+        { ...STARTED, resolveTestsAfterMs: 0, untilLog: LISTED },
+        { kind: 'tests', run: ['VSXcodeCheckTests/KitTests'], refreshAfterMs: 500, untilLog: LISTED }
+    ], tests({ testRunOutput: { lines: runLines, ms: 2000 } }));
+    noCrash([beforeRun, ran], 'a test run with a refresh during it');
+    const states = (ran.events || []).filter((event) => event.type === 'test-run');
+    const end = states.find((event) => event.what === 'end');
+    const passed = states.find((event) => event.what === 'passed' && event.id === 'VSXcodeCheckTests/KitTests/testShout');
+    const refreshedAt = (ran.events || []).find((event) => event.type === 'tests refresh');
+    const runAsks = asked(ran);
+    const testRuns = shells(ran).filter((line) => / test /.test(line));
+    report(Boolean(passed && end) && testRuns.length === 1 && / -only-testing:"VSXcodeCheckTests\/KitTests"/.test(testRuns[0]),
+        'the run passes its method on its item under the target level', `${states.map((event) => `${event.what}${event.id ? ` ${event.id}` : ''}`).join(', ')}`);
+    report(Boolean(end && refreshedAt && refreshedAt.at < end.at) && runAsks.length === 1 && runAsks[0].at > end.at,
+        'the refresh sent during the run is asked about only after its end', end && runAsks[0] ? `asked ${runAsks[0].at - end.at} ms after the end` : `${runAsks.length} asked`);
+
+    // A restart while a request waits for its answer: the new server's tree, never the scan's.
+    workspace = withTests();
+    const [slow, restarted] = runSteps(workspace, [
+        { ...STARTED, resolveTestsAfterMs: 0 },
+        { kind: 'command', id: 'vsxcode.restartLanguageServer', untilLog: LISTED, timeoutMs: 120000 }
+    ], tests({ testsListedAfterMs: 300, testsAnswerDelayMs: 4000 }));
+    noCrash([slow, restarted], 'a restart while the tests are asked for');
+    report(same(lastTree(slow, restarted), TESTS_OUTLINE) && lines(/from a scan/, slow, restarted).length === 0 && asked(slow, restarted).length >= 2
+        && events(restarted, 'starting').length === 1,
+    'a restart cuts the request; the new server is asked, and the tree is its own, never the scan\'s',
+    `${asked(slow, restarted).length} asked; ${lastTree(slow, restarted).length} item(s)`);
+
+    // A start that fails: the scan answers, which finds nothing here (it looks in a folder named after the target).
+    workspace = withTests();
+    const [failed] = runSteps(workspace, [{ kind: 'activate', resolveTestsAfterMs: 0, untilLog: LISTED, timeoutMs: 120000 }], tests({ failStart: 1 }));
+    noCrash([failed], 'the Testing view after a failed start');
+    report(same(lastTree(failed), ['VSXcodeCheckTests | VSXcodeCheckTests']) && lines(/from a scan of the targets' folders/, failed).length === 1 && asked(failed).length === 0,
+        "a start that fails gives the scan's tree", `${lastTree(failed).join(' ; ')} | ${lines(/\[tests\]/, failed).join(' | ')}`);
+}
+
 // ── A scheme that cannot be built for testing ──
 
 function schemeNotBuiltForTesting() {
@@ -2562,6 +2683,7 @@ function main() {
         editorBuildsForMacAndDevice();
         storedSimulatorGone();
         fileSeveralTargetsHold();
+        testingView();
         schemeInFront();
         packageTests();
         packageMode();

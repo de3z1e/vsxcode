@@ -144,7 +144,8 @@ export async function startBuildServer(model: BuildServerModel, options: BuildSe
                 id: { uri: targetUri(target.name) },
                 displayName: target.name,
                 baseDirectory: pathToFileURL(current.projectDir).href,
-                tags: [...(target.dependency ? ['dependency'] : []), ...(target.notBuildable ? ['not-buildable'] : [])],
+                // `test` is what SourceKit-LSP's `workspace/tests` reads: without it the server lists no tests at all (measured).
+                tags: [...(target.dependency ? ['dependency'] : []), ...(target.notBuildable ? ['not-buildable'] : []), ...(target.isTest ? ['test'] : [])],
                 capabilities: { canCompile: true, canTest: false, canRun: false, canDebug: false },
                 languageIds: ['swift'],
                 dependencies: target.dependencies.map((name) => ({ uri: targetUri(name) }))

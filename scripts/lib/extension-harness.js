@@ -47,6 +47,16 @@
  * `onState: { key, fire }` on a step delivers the watcher event `fire` at the moment the extension stores that key of
  * the workspace state during the step, once: an event that arrives between a stored value and what follows it.
  *
+ * The Testing view: `vscode.tests.createTestController` gives a controller whose tree is recorded as a `tests` event
+ * (each item's id and label, depth first) every time its root is replaced, and whose runs record a `test-run` event per
+ * state they set, with its time. A `tests` step can set the stand-in's answer to `workspace/tests` (`answer`), have the
+ * stand-in send `workspace/tests/refresh` (`refresh`), press the view's refresh button (`button`), resolve the root as
+ * VS Code does when the view shows it (`resolve`), and run the Run profile on items by id (`run`), with a refresh sent
+ * `refreshAfterMs` into the run. `resolveTestsAfterMs` on an `activate` step resolves the root that long after
+ * `activate()` was called. With `languageClient.testRunOutput: { lines, ms }`, the shell command of a test run (one that
+ * runs `xcodebuild` with `test` or `test-without-building`) prints those lines over that time instead of running: no
+ * xcodebuild, no simulator, no window.
+ *
  * Settings: `getConfiguration(…).get` gives the value the fixture's `.vscode/settings.json` holds, else the fallback;
  * an `update` is recorded with its value, or as a removal, with its target (`workspace`, `user` or `folder`), with
  * whether the workspace root held a `Package.swift` at that moment (`manifest`) and whether that file carried
@@ -385,6 +395,81 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
         },
         ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 }
     };
+    // The Testing view's controller: its tree is recorded whenever its root is replaced, and its runs' states as they come.
+    let testController;
+    const outlineOf = (collection, into = []) => {
+        for (const [, item] of collection) {
+            into.push(`${item.id} | ${item.label}`);
+            outlineOf(item.children, into);
+        }
+        return into;
+    };
+    const testCollection = (owner) => {
+        const map = new Map();
+        const collection = {
+            get size() { return map.size; },
+            replace(items) {
+                map.clear();
+                for (const item of items) { map.set(item.id, item); item.parent = owner; }
+                if (!owner) { record('tests', { tree: outlineOf(collection), at: Date.now() }); }
+            },
+            add(item) { map.set(item.id, item); item.parent = owner; },
+            delete(id) { map.delete(id); },
+            get(id) { return map.get(id); },
+            forEach(callback) { for (const item of [...map.values()]) { callback(item, collection); } },
+            [Symbol.iterator]() { return [...map.entries()][Symbol.iterator](); }
+        };
+        return collection;
+    };
+    api.tests = {
+        createTestController: (id, label) => {
+            const profiles = new Map();
+            testController = {
+                id,
+                label,
+                items: testCollection(undefined),
+                createTestItem: (itemId, itemLabel, uri) => {
+                    const item = { id: itemId, label: itemLabel, uri, range: undefined };
+                    item.children = testCollection(item);
+                    return item;
+                },
+                createRunProfile: (profileLabel, kind, handler) => {
+                    const profile = { label: profileLabel, kind, handler };
+                    profiles.set(profileLabel, profile);
+                    return profile;
+                },
+                createTestRun: () => {
+                    const state = (what) => (item) => record('test-run', { what, id: item && item.id, at: Date.now() });
+                    return {
+                        enqueued: state('enqueued'), started: state('started'), passed: state('passed'), failed: state('failed'),
+                        skipped: state('skipped'), errored: state('errored'), appendOutput: () => undefined, addCoverage: () => undefined,
+                        end: () => record('test-run', { what: 'end', at: Date.now() })
+                    };
+                },
+                profiles,
+                dispose: () => undefined
+            };
+            return testController;
+        }
+    };
+    api.TestRunProfileKind = { Run: 1, Debug: 2, Coverage: 3 };
+    /** Resolves the Testing view's root as VS Code does when the view shows it, recording when that was asked and when it settled. */
+    const resolveTests = async () => {
+        record('tests resolve', { at: Date.now() });
+        await testController.resolveHandler(undefined);
+        record('tests resolved', { at: Date.now() });
+    };
+    const testItem = (id) => {
+        const find = (collection) => {
+            for (const [, item] of collection) {
+                if (item.id === id) { return item; }
+                const found = find(item.children);
+                if (found) { return found; }
+            }
+            return undefined;
+        };
+        return find(testController.items);
+    };
     /** Brings a file of the workspace to the front; set where the window's API is made. */
     let bringToFront = () => undefined;
     const debugListeners = [];
@@ -450,11 +535,18 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
     // What the extension runs through the shell: its background builds, by their command lines.
     const childProcess = require('child_process');
     const spawnProcess = childProcess.spawn;
+    const answeredTestRun = languageClient && languageClient.testRunOutput;
     childProcess.spawn = function (command, args, ...rest) {
         if (command === '/bin/zsh' && Array.isArray(args) && args[0] === '-c') {
             // With the Xcode it is to run under, when its environment names one.
             const environment = rest[0] && typeof rest[0] === 'object' ? rest[0].env : undefined;
             record('shell', { commandLine: String(args[1]), developerDir: environment ? environment.DEVELOPER_DIR : undefined });
+            if (answeredTestRun && /\bxcodebuild\b/.test(args[1]) && /\s(test|test-without-building)(\s|$)/.test(args[1])) {
+                // A test run answered by recorded console lines over the given time: nothing boots, builds or opens a window.
+                const pause = (answeredTestRun.ms / 1000 / Math.max(1, answeredTestRun.lines.length)).toFixed(3);
+                const script = answeredTestRun.lines.map((line) => `printf '%s\\n' '${line.replace(/'/g, "'\\''")}'; sleep ${pause}`).join('; ');
+                return spawnProcess.call(this, '/bin/sh', ['-c', script], ...rest);
+            }
         }
         return spawnProcess.call(this, command, args, ...rest);
     };
@@ -552,6 +644,8 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                     extension.activate(context);
                     // An event that arrives while what activation started is still under way.
                     if (step.during) { setTimeout(() => fire(step.during), step.during.afterMs); }
+                    // The Testing view showing as the window opens: VS Code resolves its root that early.
+                    if (step.resolveTestsAfterMs !== undefined) { setTimeout(() => { void resolveTests(); }, step.resolveTestsAfterMs); }
                 } else if (step.kind === 'command') {
                     await commands.get(step.id)();
                 } else if (step.kind === 'fire') {
@@ -611,6 +705,18 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                 } else if (step.kind === 'wait') {
                     // For what the extension does by a timer of its own.
                     await new Promise((resolve) => setTimeout(resolve, step.ms));
+                } else if (step.kind === 'tests') {
+                    const refreshTests = () => record('tests refresh', { sent: Boolean(languageStandIn && languageStandIn.refreshTestsNow()), at: Date.now() });
+                    if (step.answer !== undefined && languageStandIn) { languageStandIn.setWorkspaceTests(step.answer); }
+                    if (step.refresh) { refreshTests(); }
+                    if (step.button) { await testController.refreshHandler(); }
+                    if (step.resolve) { await resolveTests(); }
+                    if (step.run) {
+                        const profile = testController.profiles.get('Run');
+                        if (step.refreshAfterMs !== undefined) { setTimeout(refreshTests, step.refreshAfterMs); }
+                        await profile.handler({ include: step.run.map(testItem), exclude: undefined },
+                            { isCancellationRequested: false, onCancellationRequested: () => disposable });
+                    }
                 }
                 if (step.untilLog) {
                     // The step is done once the line is there: what it started may take longer than the quiet that ends a step.

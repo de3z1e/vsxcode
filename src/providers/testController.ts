@@ -12,6 +12,8 @@ import { derivedDataBasePath, derivedDataShellPathForScheme, getDestinationType,
 import { listSimulatorAppProcesses, waitForNewSimulatorAppProcess } from '../utils/simulator';
 import { currentXcodeToolchain, revealSimulator, revealSimulatorCommand } from '../utils/xcodeToolchain';
 import type { UserActivity } from '../utils/userActivity';
+import { consoleTestId, DiscoveryQueue, scanTestFiles, testTreeFromSourceKit } from '../utils/testTree';
+import type { LanguageTests, TestNode } from '../utils/testTree';
 
 const execFile = promisify(cp.execFile);
 const DERIVED_DATA_BASE = derivedDataBasePath();
@@ -19,6 +21,16 @@ const DERIVED_DATA_BASE = derivedDataBasePath();
 interface TestTargetInfo {
     name: string;
     absolutePath: string;
+}
+
+/** Where the in-memory mode's tests come from: SourceKit-LSP, through VSXcode's own client. */
+export interface LanguageTestsSource {
+    /** Resolves once the window's language mode is decided. */
+    settled: Promise<void>;
+    /** Whether SourceKit-LSP is the source now (the in-memory mode). */
+    active(): boolean;
+    /** Its answer; `'stopped'` when a restart cut the request; undefined when no server answers. */
+    tests(): Promise<LanguageTests | 'stopped' | undefined>;
 }
 
 interface FailureDetail {
@@ -49,10 +61,19 @@ interface XccovReport {
 
 export class XCTestController implements vscode.Disposable {
     private controller: vscode.TestController;
+    /** The test targets and their folders: the scan reads them, and coverage leaves their files out. */
     private testTargets: TestTargetInfo[] = [];
     private coverageReport: XccovReport | undefined;
     private coverageResultPath: string | undefined;
     private activeSpawns = 0;
+    private source: LanguageTestsSource | undefined;
+    private readonly queue = new DiscoveryQueue(() => this.discover(), () => this.source?.active() ?? false);
+    /** Whether the tree has come from SourceKit-LSP in this window: an answer that fails then leaves it as it is. */
+    private fromSourceKit = false;
+    /** Every item of the tree by id, which is xcodebuild's identifier. */
+    private index = new Map<string, vscode.TestItem>();
+    /** The test targets of each module, for the module an XCTest console line names; the scan takes the module for the target. */
+    private targetsOfModule = new Map<string, string[]>();
 
     /** True while a test build/run child process is alive. */
     get isBusy(): boolean {
@@ -62,51 +83,60 @@ export class XCTestController implements vscode.Disposable {
     constructor(
         private workspaceState: vscode.Memento,
         private rootPath: string,
-        private userActivity?: UserActivity
+        private userActivity?: UserActivity,
+        private log: (message: string) => void = () => undefined
     ) {
         this.controller = vscode.tests.createTestController('vsxcode-xctest', 'Xcode Tests');
 
         this.controller.createRunProfile(
             'Run',
             vscode.TestRunProfileKind.Run,
-            (request, token) => this.asUserActivity(() => this.runHandler(request, token)),
+            (request, token) => this.asRun(() => this.runHandler(request, token)),
             true
         );
 
         this.controller.createRunProfile(
             'Debug',
             vscode.TestRunProfileKind.Debug,
-            (request, token) => this.asUserActivity(() => this.debugHandler(request, token)),
+            (request, token) => this.asRun(() => this.debugHandler(request, token)),
             true
         );
 
         const coverageProfile = this.controller.createRunProfile(
             'Run with Coverage',
             vscode.TestRunProfileKind.Coverage,
-            (request, token) => this.asUserActivity(() => this.runHandler(request, token, { coverage: true })),
+            (request, token) => this.asRun(() => this.runHandler(request, token, { coverage: true })),
             true
         );
         coverageProfile.loadDetailedCoverage = (_run, fileCoverage, _token) => {
             return this.getDetailedCoverage(fileCoverage);
         };
 
+        // VS Code asks for the root when the Testing view shows it (and for its chat tool), never for an editor's decorations.
         this.controller.resolveHandler = async (item) => {
             if (!item) {
-                await this.discoverTests();
+                await this.queue.ask(true);
             }
         };
 
         this.controller.refreshHandler = async () => {
-            this.controller.items.replace([]);
-            await this.discoverTests();
+            await this.queue.ask(true);
         };
 
     }
 
+    /** The in-memory mode's source, set once at activation; without one the scan answers. */
+    setLanguageTests(source: LanguageTestsSource): void {
+        this.source = source;
+    }
+
+    /**
+     * Discovers again on a change: a project file, the language mode, SourceKit-LSP's list of tests. While SourceKit-LSP
+     * answers, nothing happens until the tree has been asked for in this window.
+     */
     refresh(): void {
-        this.testTargets = [];
-        this.controller.items.replace([]);
-        this.discoverTests();
+        const settled = this.source?.settled ?? Promise.resolve();
+        void settled.then(() => this.queue.ask(false));
     }
 
     dispose(): void {
@@ -115,85 +145,78 @@ export class XCTestController implements vscode.Disposable {
 
     // ── Test discovery ───────────────────────────────────────────
 
-    private async discoverTests(): Promise<void> {
+    /**
+     * One discovery: SourceKit-LSP's answer in the in-memory mode, else the scan of the test targets' folders. Nothing
+     * without a selection; an answer that lands after a test run began is left for the discovery after it.
+     */
+    private async discover(): Promise<void> {
         const config = this.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
         if (!config) { return; }
-
+        // Read on both paths: coverage leaves these folders' files out.
         this.testTargets = this.loadTestTargets(config);
 
-        for (const target of this.testTargets) {
-            this.scanDirectory(target.name, target.absolutePath);
+        let answer = this.source ? await this.source.tests() : undefined;
+        if (answer === 'stopped') {
+            // A restart cut the request: the source answers from the server that comes next.
+            answer = this.source ? await this.source.tests() : undefined;
         }
-    }
-
-    private scanDirectory(targetName: string, dirPath: string): void {
-        let entries: fs.Dirent[];
-        try {
-            entries = fs.readdirSync(dirPath, { withFileTypes: true });
-        } catch {
+        let nodes: TestNode[];
+        let from: string;
+        let leftOut = 0;
+        const targetsOfModule = new Map<string, string[]>();
+        if (answer !== undefined && answer !== 'stopped') {
+            const tree = testTreeFromSourceKit(answer.items, answer.targets);
+            nodes = tree.nodes;
+            leftOut = tree.leftOut;
+            from = 'from SourceKit-LSP';
+            for (const target of answer.targets) {
+                targetsOfModule.set(target.moduleName, [...(targetsOfModule.get(target.moduleName) ?? []), target.name]);
+            }
+        } else if (this.fromSourceKit && this.source?.active()) {
+            // The server is gone for a moment (the library restarts one that crashed); its next refresh brings the tree.
+            return;
+        } else {
+            nodes = this.testTargets.map((target) => scanTestFiles(target.name, target.absolutePath));
+            from = "from a scan of the targets' folders";
+        }
+        if (!this.queue.mayApply()) {
             return;
         }
-
-        for (const entry of entries) {
-            const fullPath = path.join(dirPath, entry.name);
-            if (entry.isDirectory()) {
-                this.scanDirectory(targetName, fullPath);
-            } else if (entry.name.endsWith('.swift')) {
-                this.parseTestFile(targetName, fullPath);
-            }
-        }
+        this.fromSourceKit = from === 'from SourceKit-LSP';
+        this.targetsOfModule = targetsOfModule;
+        this.apply(nodes);
+        const classes = nodes.reduce((count, target) => count + target.children.length, 0);
+        const tests = nodes.reduce((count, target) => count + target.children.reduce((inClass, node) => inClass + node.children.length, 0), 0);
+        this.log(`[tests] the Testing view lists ${tests} test(s) in ${classes} class(es) of ${nodes.length} target(s), ${from}`
+            + (leftOut > 0 ? `; ${leftOut} item(s) of no test target's module left out` : ''));
     }
 
-    private parseTestFile(targetName: string, filePath: string): void {
-        let content: string;
-        try {
-            content = fs.readFileSync(filePath, 'utf8');
-        } catch {
-            return;
-        }
-
-        const uri = vscode.Uri.file(filePath);
-        const classRegex = /(?:(?:public|internal|open)\s+)?(?:final\s+)?class\s+(\w+)\s*:\s*XCTestCase/g;
-        let classMatch: RegExpExecArray | null;
-        const classPositions: { className: string; startIndex: number }[] = [];
-
-        while ((classMatch = classRegex.exec(content)) !== null) {
-            classPositions.push({ className: classMatch[1], startIndex: classMatch.index });
-        }
-
-        for (let i = 0; i < classPositions.length; i++) {
-            const { className, startIndex } = classPositions[i];
-            const classLine = content.substring(0, startIndex).split('\n').length - 1;
-
-            const classItem = this.controller.createTestItem(
-                `${targetName}/${className}`, className, uri
-            );
-            classItem.range = new vscode.Range(classLine, 0, classLine, 0);
-            this.controller.items.add(classItem);
-
-            const endIndex = i + 1 < classPositions.length
-                ? classPositions[i + 1].startIndex
-                : content.length;
-            const classBody = content.slice(startIndex, endIndex);
-            const methodRegex = /func\s+(test\w+)\s*\(\s*\)/g;
-            let methodMatch: RegExpExecArray | null;
-
-            while ((methodMatch = methodRegex.exec(classBody)) !== null) {
-                const methodOffset = startIndex + methodMatch.index;
-                const methodLine = content.substring(0, methodOffset).split('\n').length - 1;
-
-                const methodItem = this.controller.createTestItem(
-                    `${targetName}/${className}/${methodMatch[1]}`,
-                    `${methodMatch[1]}()`,
-                    uri
-                );
-                methodItem.range = new vscode.Range(methodLine, 0, methodLine, 0);
-                classItem.children.add(methodItem);
+    private apply(nodes: readonly TestNode[]): void {
+        const index = new Map<string, vscode.TestItem>();
+        const itemOf = (node: TestNode): vscode.TestItem => {
+            const item = this.controller.createTestItem(node.id, node.label, node.file ? vscode.Uri.file(node.file) : undefined);
+            if (node.range) {
+                item.range = new vscode.Range(node.range.startLine, node.range.startCharacter, node.range.endLine, node.range.endCharacter);
             }
-        }
+            item.children.replace(node.children.map(itemOf));
+            index.set(node.id, item);
+            return item;
+        };
+        this.controller.items.replace(nodes.map(itemOf));
+        this.index = index;
     }
 
     // ── Test execution ───────────────────────────────────────────
+
+    /** A run of the user's, from its start to its end: no discovery replaces the tree it holds meanwhile. */
+    private async asRun(run: () => Promise<void>): Promise<void> {
+        this.queue.runStarted();
+        try {
+            await this.asUserActivity(run);
+        } finally {
+            this.queue.runEnded();
+        }
+    }
 
     /** The whole run counts as one build of the user's: between its build and its test run no process of its own is alive. */
     private async asUserActivity(run: () => Promise<void>): Promise<void> {
@@ -598,28 +621,23 @@ export class XCTestController implements vscode.Disposable {
     // ── Helpers ──────────────────────────────────────────────────
 
     private findTestItem(qualifiedClassName: string, methodName: string): vscode.TestItem | undefined {
-        // xcodebuild outputs "ModuleName.ClassName" — extract both parts
-        const parts = qualifiedClassName.split('.');
-        const className = parts.length > 1 ? parts[parts.length - 1] : qualifiedClassName;
-        const moduleName = parts.length > 1 ? parts[0] : undefined;
-
-        for (const [, classItem] of this.controller.items) {
-            if (classItem.label !== className) { continue; }
-            // Disambiguate by module name (matches target name in the item ID)
-            if (moduleName && !classItem.id.startsWith(`${moduleName}/`)) { continue; }
-            for (const [, methodItem] of classItem.children) {
-                if (methodItem.id.endsWith(`/${methodName}`)) {
-                    return methodItem;
-                }
-            }
+        // xcodebuild names the class with its module, "ModuleName.ClassName"; the module's test targets hold the item.
+        const targets: string[] = [];
+        for (const [, target] of this.controller.items) {
+            targets.push(target.id);
         }
-        return undefined;
+        const id = consoleTestId(qualifiedClassName, methodName,
+            (module) => this.targetsOfModule.get(module) ?? [module], targets, (candidate) => this.index.has(candidate));
+        return id === undefined ? undefined : this.index.get(id);
     }
 
+    /** What Run All runs: every class the view lists, one `-only-testing` each. */
     private getAllTopLevelItems(): vscode.TestItem[] {
         const items: vscode.TestItem[] = [];
-        for (const [, item] of this.controller.items) {
-            items.push(item);
+        for (const [, target] of this.controller.items) {
+            for (const [, testClass] of target.children) {
+                items.push(testClass);
+            }
         }
         return items;
     }

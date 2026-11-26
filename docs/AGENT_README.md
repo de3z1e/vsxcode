@@ -145,7 +145,7 @@ When the user wants a Release build, or another configuration's, point them at t
 
 ### Test integration
 
-- The extension contributes a `vscode.TestController` that discovers XCTest targets from the project file.
+- The extension contributes a `vscode.TestController` whose tree is test target → class → method. With Xcode 27 or later SourceKit-LSP lists every XCTest test of the project's test targets (classes on a project's own base class and methods in extensions included); with an earlier Xcode it scans a folder named after each test target. Each item's id is xcodebuild's identifier (`Target/Class/method`).
 - Tests appear in the **Testing** sidebar (`testing` view). The user can run, debug, and view code coverage from there.
 - Coverage uses `xccov` and surfaces inline in the editor.
 - For test-related tasks, **prefer the Testing sidebar** over manually invoking `xcodebuild test`.

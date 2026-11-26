@@ -192,6 +192,9 @@ let languageMode: LanguageMode = 'package';
 let packageWritesStopped = false;
 /** The in-memory support, running or starting, stopped on close; yields nothing after a failed start, undefined while none was begun. */
 let languageSupport: Promise<LanguageSupport | undefined> | undefined;
+/** Resolves once activation's setup has decided the language mode, or has ended without managing the workspace. */
+let settleLanguageMode: () => void = () => undefined;
+const languageModeSettled = new Promise<void>((resolve) => { settleLanguageMode = resolve; });
 /** Begins the start when none was begun and a selection is stored; a no-op until activation, finding nothing selected, arms it. */
 let beginLanguageSupportLater: () => void = () => undefined;
 /** The builds and test runs the user has under way; the in-memory language support listens to it. */
@@ -1508,7 +1511,19 @@ export function activate(context: vscode.ExtensionContext): void {
     );
 
     // Register test controller (Testing sidebar integration)
-    const testController = new XCTestController(context.workspaceState, projectRoot, userActivity);
+    const testController = new XCTestController(context.workspaceState, projectRoot, userActivity, log);
+    // Waits for the mode's decision, so a Testing view restored as the window opens doesn't get the scan in in-memory mode.
+    testController.setLanguageTests({
+        settled: languageModeSettled,
+        active: () => languageMode === 'in-memory',
+        tests: async () => {
+            await languageModeSettled;
+            if (languageMode !== 'in-memory') {
+                return undefined;
+            }
+            return (await languageSupport)?.workspaceTests();
+        }
+    });
 
     // ── Project file sync ─────────────────────────────────────
     // Automatic writes wait until the workspace is managed: not SwiftPM-generated, or chosen to be managed fully. This
@@ -2101,6 +2116,8 @@ export function activate(context: vscode.ExtensionContext): void {
         }
         // A stored selection lets the start run beside the setup; without one it waits for the setup's pick.
         const early = languageToolchain && selected() ? beginLanguageSupport(languageToolchain) : undefined;
+        // The mode is decided, and a start with a stored selection has begun: the Testing view's source may answer.
+        settleLanguageMode();
         await manageWorkspace();
         if (languageToolchain) {
             // A Generate command run meanwhile has ended the mode, and with it whatever had begun.
@@ -2124,7 +2141,7 @@ export function activate(context: vscode.ExtensionContext): void {
         }
         // A Generate command can switch the workspace to keep while build tasks are configured, so the run checks again.
         await generatePackageSwift(projectRoot, 'Debug', true, currentDestinationType(context.workspaceState), log, { onlyIf: () => workspaceManaged }).catch(() => {});
-    })();
+    })().finally(() => settleLanguageMode());
 
     function beginLanguageSupport(toolchain: LanguageToolchain): Promise<LanguageSupport> {
         const start = startInMemoryLanguageSupport(toolchain);
@@ -2206,6 +2223,8 @@ export function activate(context: vscode.ExtensionContext): void {
         diskWatcher = undefined;
         void removeSwiftExclusions(`in-memory mode ends: ${why}`);
         log(`[language] in-memory mode ends: ${why}`);
+        // The tree becomes the scan's.
+        testController.refresh();
         await (await running)?.stop().catch((error) => log(`[language] stopping failed: ${(error as { message?: string }).message || String(error)}`));
         return true;
     }
@@ -2279,7 +2298,8 @@ export function activate(context: vscode.ExtensionContext): void {
                 };
             },
             selectionChecked: checked && (() => checked),
-            log
+            log,
+            testsChanged: () => testController.refresh()
         });
     }
 

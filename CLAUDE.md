@@ -37,7 +37,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   target's files, the offer to remove a generated package, that an open adds no file to the project while Sync
   Project Files does, and the build configuration choice (picked among the project's own, stored with the product
   name it builds, kept by the wizard, replaced when the project drops it, a rename of its bundle id told apart from a
-  pick). Requires a full Xcode, since activation runs
+  pick), and the Testing view's scan in package mode. Requires a full Xcode, since activation runs
   `xcodebuild -list` and lists simulators (one scenario needs an available iOS simulator), and Xcode 27.2 or later for
   the JSON cases. The full description is in `scripts/swiftpm-project-check.js`.
 - `npm run test:sidebar` — Check that the sidebar's Swift Language Version row and the commands acting on the
@@ -103,7 +103,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `npm run test:editor` — Check what the extension does in a real VS Code window: an isolated VS Code with the Swift
   extension and LLDB DAP, on a temp copy of the check's own project (`scripts/fixtures/background-build/`), one window
   for the whole run whose scenarios are reloads, driven by the helper in `scripts/editor-check/helper`. By default the
-  in-memory mode's windows (among them a build configuration pick that moves the `#if DEBUG` diagnostics); `npm run
+  in-memory mode's windows (among them a build configuration pick that moves the `#if DEBUG` diagnostics, and the
+  Testing view's refresh listing the fixture's tests from SourceKit-LSP); `npm run
   test:editor -- --package` runs one window in package mode instead. Both press
   VSXcode's Build, which builds for real into `~/Library/Developer/VSCode/DerivedData/VSXcodeCheckMain`: the check
   refuses to run while a folder named `VSXcodeCheck…` is there, and removes the ones its run made. The window takes
@@ -113,12 +114,21 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `npm run test:language-support` — Check that the in-memory mode keeps the build server current: activation in plain
   Node (the harness of `test:swiftpm-project`) with a stand-in for the client library, on temp copies of fixtures,
   with real `xcodebuild` runs for the editor's builds (also in Release, for a simulator, a device and the Mac), Xcode's
-  own arguments, the modules VSXcode makes, the scheme for the file in front, the entries beside the Swift extension, and the commands that turn that extension's server
-  off and on beside a root `Package.swift`. Its removal of unused editor folders and its
+  own arguments, the modules VSXcode makes, the scheme for the file in front, the entries beside the Swift extension, the commands that turn that extension's server
+  off and on beside a root `Package.swift`, and the Testing view (when it asks SourceKit-LSP for the tests, through the
+  stand-in, and that a test run holds discovery, with the run's command answered by recorded lines). Its removal of unused editor folders and its
   Clean DerivedData cases run under the real home: it says at its end how many folders it removed there, and leaves
   the Clean DerivedData cases out when a folder of the fixture's scheme already exists under
   `~/Library/Developer/VSCode/DerivedData`. Requires a full Xcode with Swift 6.4 or later. The full description is in
   `scripts/language-support-check.js`.
+- `npm run test:testing-view` — Check the Testing view's tree (`src/utils/testTree.ts`): from SourceKit-LSP's
+  recorded answer (`scripts/fixtures/testing-view/workspace-tests.json`), shared test files, the scan of package mode
+  and when discoveries run, with no Xcode; then Xcode's SourceKit-LSP against VSXcode's build server on a copy of the
+  background-build fixture (the `test` tag, the server's first refresh, the answer against the recording, a refresh
+  after a test file joins), and the tree's ids run by `xcodebuild` on an iOS 27+ simulator (skipped without one).
+  `npm run test:testing-view -- --update` records the answer again — review that diff. Requires a full Xcode with
+  Swift 6.4 or later for the live parts; **re-run after every Xcode upgrade**. The full description is in
+  `scripts/testing-view-check.js`.
 
 No test framework or linter is configured; the checks are plain Node scripts.
 
@@ -177,6 +187,7 @@ Each subsystem's design note (its rules, measurements, known limits and the chec
 - The scheme that builds the file in front: `front-scheme.md`
 - A module Xcode's build did not deliver: `stand-in-modules.md`
 - Xcode's own arguments: `xcode-arguments.md`
+- The Testing view: `testing-view.md`
 
 - **Build settings inheritance**: Debug/Release configs merge with project-level defaults via `mergeWithInherited`, respecting `$(inherited)`. Settings are read from the project index, so a configuration's other keys (a `baseConfigurationReference` on an `.xcconfig`-backed one, say) don't matter, but the `.xcconfig` file's own contents are never read. `raw` holds plist lists as lists; the generator presents a list to a scalar row as `(a, b)`, which no row value matches
 - **Resource classification**: Files classified as `.process` (compilable: xcassets, storyboard, xib, strings, xcdatamodeld) or `.copy` (everything else)
@@ -184,7 +195,7 @@ Each subsystem's design note (its rules, measurements, known limits and the chec
 - **Auto-sync (project file → Package.swift)**: FileSystemWatchers on `*.pbxproj` and `*.xcproj` trigger silent Package.swift regeneration in package mode (not over a kept manifest, below), and a refresh of the build graph in in-memory mode
 - **Task chaining**: build-install completion triggers run-and-debug; debug session end kills debugserver
 - **swift-format**: Auto-detects binary, discovers workspace/project config files, format-on-save via DocumentFormattingEditProvider, webview UI for rule configuration in sidebar
-- **XCTest integration**: Discovers test targets from the project file, runs via xcodebuild, parses results (xcresulttool), xccov code coverage
+- **XCTest integration**: the Testing view lists every XCTest class and method SourceKit-LSP finds in the test targets (in-memory mode; package mode scans the targets' folders), under target nodes whose ids `-only-testing:` takes; runs via xcodebuild, parses XCTest's console lines, xccov code coverage
 - **Diff view**: Shows current vs generated Package.swift before overwriting
 - **Agent guide link**: the Xcode Build view's **Copy Prompt for AI Agent** title button (✨) copies a one-line prompt any AI agent can act on. It links `docs/AGENT_README.md` as raw GitHub content at the tag `v<version>` of the installed extension, with the version and repository read from `context.extension.packageJSON` when clicked. It also names the selected project and scheme, which live in workspace state where an agent can't see them. It writes nothing to the workspace. The link works only for versions published with `npm run release`, which creates the tag
 
