@@ -1752,9 +1752,26 @@ async function checkEditorBuild() {
         report(!/allowProvisioningUpdates|-sdk |PRODUCT_BUNDLE_IDENTIFIER|touch /.test(line), 'with no provisioning flag, no SDK, no bundle id override and nothing touched');
     }
     report(/ -destination 'generic\/platform=iOS' /.test(editorBuildCommandLine(device, folder, 'build-for-testing')), 'a device is any iOS device: no phone is named');
-    report([simulator, device, mac].every((config) => ['build-for-testing', 'build'].every((action) =>
-        editorBuildCommandLine({ ...config, buildConfiguration: 'Release' }, folder, action) === editorBuildCommandLine(config, folder, action))),
-        "the build configuration the user's Build is set to leaves the editor's command as it is: the editor builds Debug");
+    // The editor follows the selected configuration; another one than Debug gets four settings after the sanitizers.
+    const SETTINGS = ['ONLY_ACTIVE_ARCH=YES', 'ENABLE_TESTABILITY=YES', 'SWIFT_OPTIMIZATION_LEVEL=-Onone', 'SWIFT_COMPILATION_MODE=singlefile'];
+    for (const [label, config] of [['a simulator', simulator], ['a device', device], ['My Mac', mac]]) {
+        for (const action of ['build-for-testing', 'build']) {
+            const debugWords = words(editorBuildCommandLine(config, folder, action));
+            const releaseWords = words(editorBuildCommandLine({ ...config, buildConfiguration: 'App Store' }, folder, action));
+            const at = debugWords.indexOf('ENABLE_UNDEFINED_BEHAVIOR_SANITIZER=NO') + 1;
+            const expected = [...debugWords.slice(0, at), ...SETTINGS, ...debugWords.slice(at)].map((word) => (word === 'Debug' ? 'App Store' : word));
+            report(JSON.stringify(releaseWords) === JSON.stringify(expected) && JSON.stringify(words(editorBuildCommandLine({ ...config, buildConfiguration: 'Debug' }, folder, action))) === JSON.stringify(debugWords),
+                `for ${label}, ${action}: the selected configuration is the editor's, with the four settings for one other than Debug; Debug's words are as before`,
+                releaseWords.slice(5, 7).concat(releaseWords.slice(at, at + 4)).join(' '));
+        }
+    }
+    const releaseListing = editorListingCommandLine(simulator.projectFile, 'Other $x "q"', folder, 'build', 'App Store');
+    report(JSON.stringify(words(releaseListing.replace(/ 2>\/dev\/null$/, ''))) === JSON.stringify(['xcodebuild', '-project', simulator.projectFile, '-scheme', 'Other $x "q"', '-configuration', 'App Store', '-derivedDataPath', folder, '-showBuildSettings', '-json', 'build']),
+        "the listing of a scheme's targets names the selected configuration too", releaseListing.replace(folder, '<folder>'));
+    report(editorBuildStampPath(workspace, 'My/App', 'simulator', 'App Store') === path.join(indexPathForWorkspace(workspace), 'Built', 'My%2FApp.App%20Store-iphonesimulator')
+        && editorBuildStampPath(workspace, 'MyApp', 'simulator', 'Release') !== editorBuildStampPath(workspace, 'MyApp', 'simulator')
+        && editorBuildStampPath(workspace, 'MyApp', 'mac', 'Debug') === editorBuildStampPath(workspace, 'MyApp', 'mac'),
+        'the stamp is kept per configuration too, its folder encoded as the scheme is; Debug keeps its name', editorBuildStampPath(workspace, 'My/App', 'simulator', 'App Store').split(path.sep).pop());
     const plain = words(editorBuildCommandLine(simulator, folder, 'build'));
     const skipping = words(editorBuildCommandLine(simulator, folder, 'build', true));
     report(plain[plain.length - 1] === 'build' && !plain.includes('-skipPackageUpdates') && !plain.includes('-enableCodeCoverage')

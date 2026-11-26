@@ -305,6 +305,19 @@ async function runSteps(root, check, startedAt) {
                     ]);
                     break;
                 }
+                case 'pick': {
+                    // A command whose quick pick resolves only once an item is accepted: started, then driven. The pick
+                    // opens on the current item; `moves` are quick input commands (`first`, `next`, …) before the accept.
+                    const picked = vscode.commands.executeCommand(step.command);
+                    await sleep(step.waitMs || 12000);
+                    for (const move of step.moves || []) { await vscode.commands.executeCommand(`quickInput.${move}`); }
+                    await vscode.commands.executeCommand('quickInput.accept');
+                    result.settled = await Promise.race([
+                        picked.then(() => 'resolved', (error) => `failed: ${error}`),
+                        sleep(30000).then(() => 'still pending')
+                    ]);
+                    break;
+                }
                 case 'append':
                     fs.appendFileSync(fileOf(step.file), step.text);
                     break;

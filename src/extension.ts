@@ -2256,7 +2256,8 @@ export function activate(context: vscode.ExtensionContext): void {
                     projectFilePath: definitionFileOf(path.join(projectRoot, config.projectFile)).path,
                     destination: getDestinationType(config),
                     schemeName: config.schemeName,
-                    targetName: config.targetName
+                    targetName: config.targetName,
+                    configuration: buildConfigurationOf(config)
                 };
             },
             developerDir,
@@ -2264,7 +2265,7 @@ export function activate(context: vscode.ExtensionContext): void {
             extensionVersion: (context.extension.packageJSON as { version: string }).version,
             userActivity,
             // Read when a build is about to start, as the selection is. Another scheme, for the file in front, keeps the
-            // selection's project and simulator and takes its own kind of destination.
+            // selection's project, simulator and configuration and takes its own kind of destination.
             editorBuild: (other) => {
                 const config = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
                 if (!config) { return undefined; }
@@ -2274,7 +2275,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 const derivedData = editorDerivedDataPath(workspaceFolder.uri.fsPath);
                 return {
                     commandLineFor: (action, skipPackageUpdates) => editorBuildCommandLine(used, derivedData, action, skipPackageUpdates),
-                    listingFor: (scheme, action) => editorListingCommandLine(config.projectFile, scheme, derivedData, action)
+                    listingFor: (scheme, action) => editorListingCommandLine(config.projectFile, scheme, derivedData, action, buildConfigurationOf(config))
                 };
             },
             selectionChecked: checked && (() => checked),

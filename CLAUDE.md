@@ -41,7 +41,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   `xcodebuild -list` and lists simulators (one scenario needs an available iOS simulator), and Xcode 27.2 or later for
   the JSON cases. The full description is in `scripts/swiftpm-project-check.js`.
 - `npm run test:sidebar` — Check that the sidebar's Swift Language Version row and the commands acting on the
-  selection stay right while project-file reloads overlap. Requires a full Xcode. The full description is in
+  selection stay right while project-file reloads overlap, and that the rows follow the selected build configuration. Requires a full Xcode. The full description is in
   `scripts/sidebar-check.js`.
 - `npm run test:toolchain` — Check the toolchain helpers under every Xcode found among `/Applications/Xcode.app` and
   `/Applications/Xcode_26.app` (override with a colon-separated `VSXCODE_XCODE_APPS`): version detection, the
@@ -103,7 +103,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `npm run test:editor` — Check what the extension does in a real VS Code window: an isolated VS Code with the Swift
   extension and LLDB DAP, on a temp copy of the check's own project (`scripts/fixtures/background-build/`), one window
   for the whole run whose scenarios are reloads, driven by the helper in `scripts/editor-check/helper`. By default the
-  in-memory mode's windows; `npm run test:editor -- --package` runs one window in package mode instead. Both press
+  in-memory mode's windows (among them a build configuration pick that moves the `#if DEBUG` diagnostics); `npm run
+  test:editor -- --package` runs one window in package mode instead. Both press
   VSXcode's Build, which builds for real into `~/Library/Developer/VSCode/DerivedData/VSXcodeCheckMain`: the check
   refuses to run while a folder named `VSXcodeCheck…` is there, and removes the ones its run made. The window takes
   the focus once, when it opens; leave it alone and keep the Mac awake: a run that was suspended says so at its end.
@@ -111,8 +112,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   later. **Re-run after every Xcode or VS Code upgrade.** The full description is in `scripts/editor-check/run.js`.
 - `npm run test:language-support` — Check that the in-memory mode keeps the build server current: activation in plain
   Node (the harness of `test:swiftpm-project`) with a stand-in for the client library, on temp copies of fixtures,
-  with real `xcodebuild` runs for the editor's builds, Xcode's own arguments, the modules VSXcode makes, the scheme
-  for the file in front, the entries beside the Swift extension, and the commands that turn that extension's server
+  with real `xcodebuild` runs for the editor's builds (also in Release, for a simulator, a device and the Mac), Xcode's
+  own arguments, the modules VSXcode makes, the scheme for the file in front, the entries beside the Swift extension, and the commands that turn that extension's server
   off and on beside a root `Package.swift`. Its removal of unused editor folders and its
   Clean DerivedData cases run under the real home: it says at its end how many folders it removed there, and leaves
   the Clean DerivedData cases out when a folder of the fixture's scheme already exists under

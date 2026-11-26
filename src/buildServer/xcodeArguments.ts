@@ -294,6 +294,8 @@ export interface ApplyOptions {
     productsRoot: string;
     /** The destination's products folder: package targets are taken from it first, then from the Mac's. */
     destinationFolder: string;
+    /** The configuration's Mac products folder (`Debug`, `Release`, …), where Xcode builds macros and their libraries. */
+    hostFolder: string;
     /** The Mac's own architecture: what runs on the host is compiled for both, and one is enough. */
     hostArchitecture: string;
     /** The workspace's own module cache, in place of Xcode's. */
@@ -301,9 +303,6 @@ export interface ApplyOptions {
     /** The workspace folder as the editor names it. */
     workspaceFolder: string;
 }
-
-/** The Mac's products folder, where Xcode builds what runs on the host: a macro's target and the libraries it uses. */
-const HOST_FOLDER = 'Debug';
 
 /** The products folder VSXcode's own translation builds a target for (`Debug-iphonesimulator`, `Debug`, …). */
 export function productsFolderOf(target: BuildGraphTarget, productsRoot: string): string | undefined {
@@ -346,7 +345,7 @@ export function packageTargets(record: ArgumentsRecord, options: ApplyOptions): 
         // Named as given.
     }
     const chosen = new Map<string, { entry: RecordedTarget; folder: string }>();
-    for (const folder of [options.destinationFolder, HOST_FOLDER]) {
+    for (const folder of [options.destinationFolder, options.hostFolder]) {
         const inFolder = new Map<string, { architecture: string; entry: RecordedTarget }>();
         for (const [key, entry] of Object.entries(record.folders[folder] ?? {})) {
             const [project, target, architecture] = key.split('\t');

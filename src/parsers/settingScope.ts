@@ -27,8 +27,9 @@ function inheritsOnly(value: string | string[] | undefined): boolean {
 
 /**
  * A target's build settings as Xcode evaluates them: `$(NAME)` and `${NAME}` followed through the names Xcode sets
- * itself (`known`: `$(SDKROOT)` is the SDK's folder even where the project spells `auto`), then the target's settings,
- * then the project's, with the operator `c99extidentifier`. A setting that names itself asks for the level above,
+ * itself (`known`: `$(SDKROOT)` is the SDK's folder even where the project spells `auto`), then the settings given on
+ * xcodebuild's command line (`commandLine`, which come before every level of the project file, as xcodebuild's do),
+ * then the target's settings, then the project's, with the operator `c99extidentifier`. A setting that names itself asks for the level above,
  * which isn't modelled: it reads as defined nowhere. `inherited` is left in place, in the `$(…)` spelling, for the
  * list merge that follows; a value that is nothing else counts as not set at its level, so a scalar written that way
  * takes the project's value.
@@ -37,11 +38,16 @@ export class SettingScope {
     constructor(
         private readonly target: BuildSettings | null,
         private readonly project: BuildSettings | null,
-        private readonly known: ReadonlyMap<string, string>
+        private readonly known: ReadonlyMap<string, string>,
+        private readonly commandLine: Readonly<Record<string, string>> = {}
     ) {}
 
-    /** A setting as the project file spells it: the target's when the target defines it, else the project's. */
+    /** A setting as it is given: on the command line, else the target's when the target defines it, else the project's. */
     raw(key: string): string | string[] | undefined {
+        const given = own(this.commandLine, key);
+        if (given !== undefined) {
+            return given;
+        }
         for (const level of [this.target, this.project]) {
             const value = own(level?.raw, key);
             if (value !== undefined && !inheritsOnly(value)) {

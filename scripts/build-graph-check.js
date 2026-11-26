@@ -316,11 +316,14 @@ function listedSources(fileList, derivedData) {
 
 // ── Builds ───────────────────────────────────────────────────────────────────────────
 
-/** Build a laid-out fixture for testing with signing off, into a DerivedData of its own; the log is kept beside it. */
-function buildForTesting(work, fixture, scheme, destination, derivedData) {
+/**
+ * Build a laid-out fixture for testing with signing off, into a DerivedData of its own; the log is kept beside it. The
+ * configuration and the settings given on the command line are those of the build compared with.
+ */
+function buildForTesting(work, fixture, scheme, destination, derivedData, configuration = 'Debug', settings = []) {
     const commandLine = [
-        'xcodebuild', `-project "${fixture.bundle}"`, `-scheme "${scheme}"`, '-configuration Debug', destination,
-        `-derivedDataPath "${derivedData}"`, 'CODE_SIGNING_ALLOWED=NO', 'build-for-testing 2>&1'
+        'xcodebuild', `-project "${fixture.bundle}"`, `-scheme "${scheme}"`, `-configuration '${configuration}'`, destination,
+        `-derivedDataPath "${derivedData}"`, 'CODE_SIGNING_ALLOWED=NO', ...settings, 'build-for-testing 2>&1'
     ].join(' ');
     const result = spawnSync('/bin/zsh', ['-c', commandLine], { cwd: work, encoding: 'utf8', maxBuffer: 512 * 1024 * 1024 });
     fs.writeFileSync(`${derivedData}.log`, result.stdout || '');
@@ -387,19 +390,19 @@ async function checkModels(built, graph, graphWith, { work, fixture, derivedData
  * One build against the graph: every target of the project Xcode compiled must agree with the graph, and the graph's
  * arguments must type-check.
  */
-async function checkBuild(label, environment, { work, fixture, scheme, destination, graphDestination }) {
+async function checkBuild(label, environment, { work, fixture, scheme, destination, graphDestination, configuration = 'Debug', settings = [], commandLineSettings }) {
     console.log(`${label}`);
     const { buildGraph } = compiled('buildServer/buildGraph.js');
     const derivedData = path.join(environment.root, `DerivedData-${label.replace(/[^A-Za-z0-9.]+/g, '-')}`);
-    const built = buildForTesting(work, fixture, scheme, destination, derivedData);
+    const built = buildForTesting(work, fixture, scheme, destination, derivedData, configuration, settings);
     report(built.status === 0, 'Xcode builds it', `exit ${built.status}`);
     if (built.status !== 0) {
         console.log(built.log.split('\n').filter((line) => /error:/.test(line)).slice(0, 6).map((line) => `        ${line}`).join('\n'));
         return;
     }
 
-    const graphWith = (generatedSources) => buildGraph({
-        contents: fixture.text, projectDir: work, configurationName: 'Debug', destination: graphDestination,
+    const graphWith = (generatedSources, level = commandLineSettings) => buildGraph({
+        contents: fixture.text, projectDir: work, configurationName: configuration, commandLineSettings: level, destination: graphDestination,
         developerDir: environment.developerDir, productsRoot: path.join(derivedData, 'Build', 'Products'),
         moduleCachePath: path.join(environment.root, 'ModuleCache'), toolchainSwiftVersion: environment.swiftVersion,
         hostArchitecture: environment.architecture, generatedSources
@@ -454,6 +457,14 @@ async function checkBuild(label, environment, { work, fixture, scheme, destinati
         report(problems.length === 0,
             `${target.name}: module ${moduleName}, ${target.sources.length} source(s), ${semanticFlags(target.compilerArguments).size} flags, ${triple} as Xcode has them`,
             problems.join(' ;; '));
+        if (commandLineSettings) {
+            // The control: without the command-line level the graph lacks what the build was given on its command line.
+            const without = graphWith(undefined, {});
+            const plain = Array.isArray(without) ? without.find((entry) => entry.name === target.name) : undefined;
+            report(semanticFlags(xcode.words).has('-enable-testing') && !/(^| )-D ?DEBUG( |$)/.test(xcode.words.join(' '))
+                && plain !== undefined && !semanticFlags(plain.compilerArguments).has('-enable-testing'),
+                `${target.name}: Xcode's line has the editor's testability and no DEBUG, which the graph has only with the command-line level`);
+        }
 
         const typeCheck = (entry) => spawnSync('xcrun', ['swiftc', '-typecheck', ...entry.compilerArguments], { cwd: work, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
         const check = typeCheck(withClasses.find((entry) => entry.name === target.name));
@@ -1019,6 +1030,11 @@ async function main() {
             { work: swiftUIWork, fixture: swiftUI, scheme: 'SwiftUISample', destination: simulator, graphDestination: 'simulator' });
         await checkBuild('SwiftUI fixture, My Mac', environment,
             { work: swiftUIWork, fixture: swiftUI, scheme: 'SwiftUISample', destination: `-destination 'platform=macOS'`, graphDestination: 'mac' });
+        // Release as the editor builds it: its settings on the command line, and the level VSXcode translates them by.
+        const { editorConfigurationSettings, editorTranslatedSettings } = compiled('generators/buildTasks.js');
+        await checkBuild('SwiftUI fixture, simulator, Release as the editor builds it', environment,
+            { work: swiftUIWork, fixture: swiftUI, scheme: 'SwiftUISample', destination: simulator, graphDestination: 'simulator',
+                configuration: 'Release', settings: editorConfigurationSettings('Release'), commandLineSettings: editorTranslatedSettings('Release') });
 
         for (const languageMode of ['6.0', '5.0']) {
             const flagParity = flagParityFixture(languageMode);

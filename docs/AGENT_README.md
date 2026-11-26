@@ -117,7 +117,7 @@ User-facing commands (palette and programmatic):
 | `vsxcode.sidebar.changeProject` | Select a different `.xcodeproj` |
 | `vsxcode.sidebar.changeTarget` | Select a different target within current project |
 | `vsxcode.sidebar.changeScheme` | Select a different scheme |
-| `vsxcode.sidebar.changeBuildConfiguration` | Pick the build configuration Build and Build & Run build: Debug, Release, or one the project defines. Tests always build Debug |
+| `vsxcode.sidebar.changeBuildConfiguration` | Pick the build configuration Build and Build & Run build: Debug, Release, or one the project defines. The editor's language support follows it (in-memory mode); tests always build Debug |
 | `vsxcode.sidebar.changeBundleId` | Edit `PRODUCT_BUNDLE_IDENTIFIER` in the project file |
 | `vsxcode.sidebar.toggleDevBundleId` | Toggle the `-dev` bundle id suffix used for builds (optional boolean arg sets it explicitly; `enableDevBundleId`/`disableDevBundleId` are the sidebar's inline-button wrappers) |
 | `vsxcode.sidebar.uninstallStaleAppsOnSimulator` | Uninstall orphan apps left on the selected simulator after a bundle id rename |

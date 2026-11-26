@@ -46,9 +46,9 @@ src/
 │   ├── versionGroups.ts         — XCVersionGroups (.xcdatamodeld bundles) from the project index: children,
 │   │                              currentVersion, entry offsets; the section marker text the writers keep
 │   ├── settingScope.ts          — a target's build settings as Xcode evaluates them: `$(NAME)` and `${NAME}`
-│   │                              followed through the names Xcode sets itself, the target's settings, then the
-│   │                              project's, with `c99extidentifier`; used by the build graph and the product
-│   │                              name (no vscode import)
+│   │                              followed through the names Xcode sets itself, the settings given on xcodebuild's
+│   │                              command line, the target's settings, then the project's, with `c99extidentifier`;
+│   │                              used by the build graph and the product name (no vscode import)
 │   ├── xcprojIndex.ts           — lowers a JSON project file into the PBX objects Xcode's own conversion to pbxproj
 │   │                              gives: isa names, fields and orders VSXcode reads, stable synthetic ids, each
 │   │                              object's JSON pointer; or the reason Xcode would refuse the file; isXcprojText,
@@ -124,7 +124,9 @@ src/
 │                                  synchronized folders and their exceptions, evaluated setting values, test
 │                                  and header search paths), and per target the Core Data model bundles Xcode
 │                                  compiles, what momc is told, and the synchronized folders its files come from;
-│                                  OPAQUE_FOLDER_EXTENSIONS; used by languageClient.ts (no vscode import)
+│                                  for a configuration, with the settings a build is given on its command line
+│                                  (commandLineSettings); OPAQUE_FOLDER_EXTENSIONS; used by languageClient.ts (no
+│                                  vscode import)
 │   ├── server.ts                — the Build Server Protocol endpoint SourceKit-LSP asks for each file's target
 │   │                              and arguments, answered from a model (project folder + build graph) its owner
 │   │                              supplies: startBuildServer gives the folder for XDG_DATA_HOME (connection

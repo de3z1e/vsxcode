@@ -23,6 +23,7 @@ import type { BackgroundBuild, BuildOutcome, BuildOutput } from '../buildServer/
 import { createStandIns, triedTargets, withStandIns } from '../buildServer/standInModules';
 import type { StandInTarget } from '../buildServer/standInModules';
 import type { EditorBuildAction } from '../generators/buildTasks';
+import { editorTranslatedSettings } from '../generators/buildTasks';
 import { applyRecord, createArgumentsStore, createDriverReader, emptyRecord, packageTargets, productsFolderOf, translationFingerprint } from '../buildServer/xcodeArguments';
 import type { ArgumentsRecord, ModelTarget } from '../buildServer/xcodeArguments';
 import { startBuildServer } from '../buildServer/server';
@@ -72,6 +73,8 @@ export interface LanguageSelection {
     schemeName: string;
     /** The selected target. */
     targetName: string;
+    /** The selected build configuration, which the graph, the editor's builds and their folders follow. */
+    configuration: string;
 }
 
 export interface LanguageSupportOptions {
@@ -485,9 +488,10 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
 
     /**
      * The scheme built for the file in front where it is not the selected one, with the target it builds (for a package's
-     * scheme, the file it was taken for, also in `file`, and its package) and the selected destination it was taken under.
+     * scheme, the file it was taken for, also in `file`, and its package) and the selected destination and configuration
+     * it was taken under.
      */
-    let front: { scheme: string; destination: DestinationType; target: string; under: DestinationType; file?: string; folder?: string } | undefined;
+    let front: { scheme: string; destination: DestinationType; target: string; under: DestinationType; underConfiguration: string; file?: string; folder?: string } | undefined;
     /** The file in front and since when; a look is taken when it has been there for the dwell. */
     let inFront: { file: string; since: number } | undefined;
     let dwellTimer: ReturnType<typeof setTimeout> | undefined;
@@ -504,13 +508,13 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     /** The prepare requests of SourceKit-LSP, counted here: with another scheme in front some are answered without the coordinator. */
     let requestCount = 0;
     /** The commands the coordinator was handed, with what they are for. */
-    const handedOut = new Map<string, { scheme: string; destination: DestinationType; target?: string; file?: string }>();
+    const handedOut = new Map<string, { scheme: string; destination: DestinationType; configuration: string; target?: string; file?: string }>();
     /** The project's local packages listed as folders, as of the last model: a file of one that nothing serves may get one of its schemes. */
     let localPackages: string[] = [];
     /** The package targets served from the Mac's folder under another destination, as of the last model: their files are unserved for it. */
     let hostServed = new Set<string>();
-    /** The destination the last model was computed for: another forgets what was dropped for a package's files. */
-    let destinationFor: DestinationType | undefined;
+    /** The destination and configuration the last model was computed for: another forgets what was dropped for a package's files. */
+    let destinationFor: string | undefined;
     /** What the last completed build of a package's scheme said, by its command line. */
     const verdicts = new Map<string, PackageBuildVerdict>();
     /** A look after the changes the watcher reports while a package's scheme is in front: no request comes for a file no target lists. */
@@ -539,7 +543,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         mayList: () => {
             const selection = options.selection();
             return !stopped && selection !== undefined && !preparing.building && !options.userActivity.active
-                && fs.existsSync(editorBuildStampPath(root, selection.schemeName, selection.destination));
+                && fs.existsSync(editorBuildStampPath(root, selection.schemeName, selection.destination, selection.configuration));
         },
         schemeFiles: () => {
             const selection = options.selection();
@@ -572,8 +576,10 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     /** The editor's command line for a scheme and destination, as a build would get it. */
     const commandLineOf = (scheme: string, destination: DestinationType): string | undefined =>
         options.editorBuild({ schemeName: scheme, destination })?.commandLineFor('build-for-testing', false);
-    const destinationOf = (productsFolder: string | undefined, selected: DestinationType): DestinationType =>
-        productsFolder === 'Debug' ? 'mac' : productsFolder === 'Debug-iphoneos' ? 'device' : productsFolder === 'Debug-iphonesimulator' ? 'simulator' : selected;
+    const destinationOf = (productsFolder: string | undefined, selected: DestinationType, configuration: string): DestinationType =>
+        productsFolder === productDirForDestination('mac', configuration) ? 'mac'
+            : productsFolder === productDirForDestination('device', configuration) ? 'device'
+                : productsFolder === productDirForDestination('simulator', configuration) ? 'simulator' : selected;
     /**
      * Looks at the file in front: a source of a target the selected scheme does not build, once it has been in front
      * for the dwell, gets a scheme that builds it; one of the selected scheme's targets gets the selected scheme back
@@ -588,11 +594,12 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             return;
         }
         const selection = options.selection();
-        const stamped = selection !== undefined && fs.existsSync(editorBuildStampPath(root, selection.schemeName, selection.destination));
-        if (front && (!selection || !stamped || front.under !== selection.destination)) {
+        const stamped = selection !== undefined && fs.existsSync(editorBuildStampPath(root, selection.schemeName, selection.destination, selection.configuration));
+        if (front && (!selection || !stamped || front.under !== selection.destination || front.underConfiguration !== selection.configuration)) {
             // Before anything else, whatever file is in front: the selected scheme is built for the destination first.
             log(`[schemes] ${front.scheme} is no longer built for the file in front: ${selection && front.under !== selection.destination
-                ? 'another destination is selected' : 'the selected scheme is not built for the destination yet'}`);
+                ? 'another destination is selected' : selection && front.underConfiguration !== selection.configuration
+                    ? 'another configuration is selected' : 'the selected scheme is not built for the destination yet'}`);
             front = undefined;
             preparing.settle();
         }
@@ -645,7 +652,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                     });
                     return;
                 }
-                next = { scheme, destination: selection.destination, target: file, under: selection.destination, file, folder: inPackage.folder };
+                next = { scheme, destination: selection.destination, target: file, under: selection.destination, underConfiguration: selection.configuration, file, folder: inPackage.folder };
             } else {
                 next = undefined;
             }
@@ -670,7 +677,10 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                         return;
                     }
                     next = decision.kind === 'selected' ? undefined
-                        : { scheme: decision.scheme, destination: destinationOf(graphFolders.get(target), selection.destination), target, under: selection.destination };
+                        : {
+                            scheme: decision.scheme, destination: destinationOf(graphFolders.get(target), selection.destination, selection.configuration),
+                            target, under: selection.destination, underConfiguration: selection.configuration
+                        };
                 }
             }
         }
@@ -719,7 +729,9 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             const graph = buildGraph({
                 contents,
                 projectDir: root,
-                configurationName: 'Debug',
+                configurationName: selection.configuration,
+                // What the editor's build is given on its command line, where VSXcode's translation reads it.
+                commandLineSettings: editorTranslatedSettings(selection.configuration),
                 destination: selection.destination,
                 developerDir: options.developerDir,
                 productsRoot: editorProductsRoot(root),
@@ -747,7 +759,8 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         const applying = {
             projectName: projectNameOf(selection.projectFilePath),
             productsRoot: editorProductsRoot(root),
-            destinationFolder: productDirForDestination(selection.destination),
+            destinationFolder: productDirForDestination(selection.destination, selection.configuration),
+            hostFolder: productDirForDestination('mac', selection.configuration),
             hostArchitecture,
             moduleCachePath,
             workspaceFolder: root
@@ -782,12 +795,14 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             }
             listedFor = selectionKey;
         }
-        if (destinationFor !== selection.destination) {
+        const servedFor = `${selection.destination}\n${selection.configuration}`;
+        if (destinationFor !== servedFor) {
             if (destinationFor !== undefined) {
-                // What a package's candidates did for another destination says nothing of this one; the front goes at the next look.
+                // What a package's candidates did for another destination or configuration says nothing of this one; the
+                // front goes at the next look.
                 packageSchemes.forget();
             }
-            destinationFor = selection.destination;
+            destinationFor = servedFor;
         }
         builtTargets = applied.built;
         graphDependencies = new Map(graph.map((target) => [target.name, target.dependencies]));
@@ -832,12 +847,13 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             return undefined;
         }
         const commandLine = command.commandLineFor('build-for-testing', false);
-        handedOut.set(commandLine, { scheme, destination, target: other?.target, file: other?.file });
+        const configuration = selection.configuration;
+        handedOut.set(commandLine, { scheme, destination, configuration, target: other?.target, file: other?.file });
         return {
             commandLine,
             commandLineFor: (action, skipPackageUpdates) => command.commandLineFor(action, skipPackageUpdates),
             scheme,
-            stamp: editorBuildStampPath(root, scheme, destination),
+            stamp: editorBuildStampPath(root, scheme, destination, configuration),
             registeredApps: destination === 'mac' ? registeredAppsRecordPath(derivedData) : undefined,
             describe: other ? `for the scheme ${scheme}, which builds the file in front` : undefined
         };
@@ -864,7 +880,8 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         const targetsAtStart = standInTargets;
         // What the build is for: the selected scheme, or the one for the file in front, with its own destination.
         const forBuild = handedOut.get(command.commandLine);
-        const buildFolder = productDirForDestination(forBuild?.destination ?? selection?.destination ?? 'simulator');
+        const buildFolder = productDirForDestination(forBuild?.destination ?? selection?.destination ?? 'simulator',
+            forBuild?.configuration ?? selection?.configuration);
         // A module of VSXcode's is never made beside a build: one being made is stopped. The selection's number tells
         // at the end whether another scheme was selected meanwhile.
         const epoch = standIns.buildStarting();

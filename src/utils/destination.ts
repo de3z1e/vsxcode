@@ -35,12 +35,14 @@ export function editorProductsRoot(workspacePath: string): string {
 }
 
 /**
- * The file that says an editor build for a scheme and a kind of destination has compiled something or succeeded:
- * beside the build folder, so it holds for the next window and goes with the folder. Files in a products folder say
- * less: the Mac's also receives what an iOS build makes for the host, and a stopped build leaves files too.
+ * The file that says an editor build for a scheme, a kind of destination and a configuration has compiled something
+ * or succeeded: beside the build folder, so it holds for the next window and goes with the folder. Files in a products
+ * folder say less: the Mac's also receives what an iOS build makes for the host, and a stopped build leaves files too.
+ * Both parts of the name are encoded, so a `/` in a scheme's or a configuration's name stays in the file's name.
  */
-export function editorBuildStampPath(workspacePath: string, schemeName: string, destination: DestinationType): string {
-    return path.join(indexPathForWorkspace(workspacePath), 'Built', `${encodeURIComponent(schemeName)}.${productDirForDestination(destination)}`);
+export function editorBuildStampPath(workspacePath: string, schemeName: string, destination: DestinationType, configuration: string = DEFAULT_BUILD_CONFIGURATION): string {
+    return path.join(indexPathForWorkspace(workspacePath), 'Built',
+        `${encodeURIComponent(schemeName)}.${encodeURIComponent(productDirForDestination(destination, configuration))}`);
 }
 
 /** Where a Mac build records the apps it registered with the system, one path a line. */
@@ -68,10 +70,10 @@ export function derivedDataShellPathForScheme(schemeName: string): string {
     return `$HOME/${DERIVED_DATA_SEGMENTS.join('/')}/${schemeName}`;
 }
 
-/** The configuration a selection stored before the choice existed builds, and the one tests and the editor build. */
+/** The configuration a selection stored before the choice existed builds, and the one tests build. */
 export const DEFAULT_BUILD_CONFIGURATION = 'Debug';
 
-/** The configuration Build and Build & Run build for a selection: the stored one, else Debug. */
+/** The configuration Build, Build & Run and the editor build for a selection: the stored one, else Debug. */
 export function buildConfigurationOf(config: BuildTaskConfig): string {
     return config.buildConfiguration ?? DEFAULT_BUILD_CONFIGURATION;
 }
@@ -107,7 +109,7 @@ export function getDestinationType(config: BuildTaskConfig): DestinationType {
 
 /**
  * The product subdirectory under `Build/Products`, as Xcode names it: `<configuration><platform suffix>`, no suffix
- * for macOS. The default is the editor's builds' configuration.
+ * for macOS.
  */
 export function productDirForDestination(dest: DestinationType, configuration: string = DEFAULT_BUILD_CONFIGURATION): string {
     switch (dest) {

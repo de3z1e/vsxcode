@@ -23,8 +23,10 @@ export interface BuildGraphInput {
     contents: string;
     /** The folder holding the `.xcodeproj` bundle. */
     projectDir: string;
-    /** The configuration whose settings apply; the editor's builds and the test commands build `Debug`, whatever Build and Build & Run build. */
+    /** The configuration whose settings apply: the selected one for the editor; a package-mode generation passes its own. */
     configurationName: string;
+    /** Settings the build is given on xcodebuild's command line, above every level of the project file, for every target. */
+    commandLineSettings?: Readonly<Record<string, string>>;
     destination: DestinationType;
     /** The selected Xcode's developer folder (`xcode-select -p`); SDK and toolchain paths derive from it. */
     developerDir: string;
@@ -558,7 +560,7 @@ export function buildGraph(input: BuildGraphInput): BuildGraphTarget[] | Project
             ['PROJECT_DIR', input.projectDir],
             ['SDKROOT', sdkPath],
             ['BUILT_PRODUCTS_DIR', products]
-        ]));
+        ]), input.commandLineSettings);
 
         // The target's value wins even when it evaluates to nothing: then, as with no value at all, Xcode takes the SDK's.
         const deployment = scope.value(platform.deploymentSetting);

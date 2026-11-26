@@ -69,7 +69,13 @@
 // SourceKit-LSP does, and records the targets, their sources, tags, dependencies and arguments, and every change
 // notice. On temp copies of the SyncApp fixture in the JSON format: activation gives the fixture's target for a
 // simulator; a project-file event that arrives while the start is under way is served once the start resolves; picking
-// My Mac brings one refresh, one notice and a macOS triple, and with no prepare request nothing is built; a Swift file
+// My Mac brings one refresh, one notice and a macOS triple, and with no prepare request nothing is built; picking the
+// build configuration Release, then Debug again, gives the model the configuration's conditions (DEBUG under Debug
+// alone), the editor's testability and Release's products folder under Release, a build of the configuration picked
+// with the four settings for Release and a stamp of each, and Debug picked back is answered at once by its stamp, a
+// build owed beside it being Debug's; for a device and for My Mac in Release the editor's build is Release's with those
+// settings, ends with exit 0 beside Debug's products, leaves Release's stamp and serves the target without DEBUG, and
+// the Mac's record names the Release app it registered; a Swift file
 // created in a synchronized folder joins the target with one notice, also in a hidden folder and in `node_modules`, one
 // created outside every synchronized folder starts no refresh, and neither does a Swift file changed in a synchronized
 // folder; a Swift version change reaches the arguments; a project-file event with nothing changed refreshes and sends
@@ -367,6 +373,46 @@ function selection() {
         `${refreshed(pick).length} refresh(es), ${events(pick, 'notice').length} notice(s)`);
     report(![...(open.log || []), ...(pick.log || [])].some((line) => /background build/.test(line)), 'and with no prepare request nothing is built');
     report(written([open, pick], []).length === 0, 'and nothing is written in the workspace', written([open, pick], []).join(', '));
+}
+
+/** The four settings the editor's build adds for a configuration other than Debug. */
+const EDITOR_RELEASE_SETTINGS = 'ONLY_ACTIVE_ARCH=YES ENABLE_TESTABILITY=YES SWIFT_OPTIMIZATION_LEVEL=-Onone SWIFT_COMPILATION_MODE=singlefile';
+
+function configurationPick() {
+    console.log('a build configuration pick');
+    const ENDED = 'background build ended';
+    // DEBUG for Debug alone, as Xcode's templates set it; the fixture's Debug has no testability of its own.
+    const workspace = makeWorkspace(replaceOnce(SYNC_APP, '    "SDKROOT": "iphoneos",\n', '    "SDKROOT": "iphoneos",\n    "SWIFT_ACTIVE_COMPILATION_CONDITIONS[config=Debug]": "DEBUG",\n'));
+    const [open, release, debug] = run(workspace, [
+        { kind: 'activate', untilLog: ENDED, timeoutMs: 300000 },
+        { kind: 'command', id: 'vsxcode.sidebar.changeBuildConfiguration', inputs: ['Release'], untilLog: ENDED, timeoutMs: 300000 },
+        { kind: 'command', id: 'vsxcode.sidebar.changeBuildConfiguration', inputs: ['Debug'] }
+    ], { prepareAtStart: 1, prepareOnNotice: true, fullArguments: true });
+    noCrash([open, release, debug], 'configuration pick');
+    const [debugView, releaseView, backView] = [lastView(open), lastView(release), lastView(debug)];
+    const has = (view, argument) => Boolean(view && (view.arguments || []).includes(argument));
+    report(Boolean(debugView && releaseView && backView) && debugView.conditions.includes('DEBUG') && !releaseView.conditions.includes('DEBUG') && backView.conditions.includes('DEBUG'),
+        "the model follows the configuration: DEBUG under Debug, none under Release, DEBUG again once Debug is picked back",
+        [debugView, releaseView, backView].map((view) => (view ? view.conditions.join('+') || 'none' : '?')).join(' then '));
+    report(!has(debugView, '-enable-testing') && has(releaseView, '-enable-testing')
+        && (releaseView.arguments || []).some((argument) => argument.endsWith(`${path.sep}Release-iphonesimulator`)),
+        "under Release the target has the testability the editor's build is given, and Release's products folder", `${has(releaseView, '-enable-testing')}`);
+    const [forDebug, forRelease] = [shells(open), shells(release)];
+    report(forDebug.length === 1 && forDebug[0].includes(`-configuration 'Debug'`) && !forDebug[0].includes('ONLY_ACTIVE_ARCH')
+        && forRelease.length === 1 && forRelease[0].includes(`-configuration 'Release'`) && forRelease[0].includes(EDITOR_RELEASE_SETTINGS),
+        "the editor builds the configuration picked, with the four settings for Release", `${forDebug.length} then ${forRelease.length} build(s)`);
+    report(fs.existsSync(editorBuildStampPath(workspace.root, 'SyncApp', 'simulator')) && fs.existsSync(editorBuildStampPath(workspace.root, 'SyncApp', 'simulator', 'Release')),
+        'each configuration leaves a stamp of its own');
+    // The pick changes the translation, which counts as a change, as a destination switch does: Debug's stamp answers
+    // at once, and one owed build beside the reply finds Debug's output as it was.
+    const answered = events(debug, 'prepare answered');
+    report(answered.length >= 1 && answered.every((event) => event.ms < 2000) && shells(debug).length <= 1
+        && shells(debug).every((line) => line.includes(`-configuration 'Debug'`) && !line.includes('ONLY_ACTIVE_ARCH')),
+        "with Debug picked back, its stamp answers the request at once; a build owed beside it is Debug's",
+        `${shells(debug).length} build(s), answered in ${answered.map((event) => event.ms).join(', ')} ms`);
+    const bySelection = (result) => refreshed(result).filter((line) => /\[selection\]/.test(line)).length;
+    report([release, debug].every((result) => bySelection(result) === 1 && events(result, 'notice').length >= 1),
+        "each pick brings one refresh of its own, and a notice", [release, debug].map((result) => `${bySelection(result)}/${events(result, 'notice').length}`).join(', '));
 }
 
 function filesOnDisk() {
@@ -1698,6 +1744,42 @@ function editorBuildsForMacAndDevice() {
         "it ends with exit 0 in the same folder, beside the Mac's products, and the request is answered then");
     const view = events(device, 'view').map((event) => event.targets).pop() || [];
     report(view.length > 0 && view.every((entry) => /-apple-ios[\d.]+$/.test(entry.triple || '')), "the target is served for the device's triple", view.map((entry) => entry.triple).join(', '));
+
+    // Release, for the device and then the Mac: the editor follows the selected configuration on every destination.
+    const forRelease = (change) => {
+        const now = JSON.parse(fs.readFileSync(workspace.statePath, 'utf8'));
+        now.buildTaskConfig = { ...now.buildTaskConfig, ...change, buildConfiguration: 'Release' };
+        fs.writeFileSync(workspace.statePath, JSON.stringify(now));
+    };
+    forRelease({});
+    results = run(workspace, [{ kind: 'activate', untilLog: ENDED, timeoutMs: 300000 }], { prepareAtStart: 1 });
+    noCrash(results, 'a device, Release');
+    const [deviceRelease] = results;
+    const deviceReleaseBuild = shells(deviceRelease);
+    report(deviceReleaseBuild.length === 1 && deviceReleaseBuild[0].includes(`-configuration 'Release'`) && deviceReleaseBuild[0].includes(EDITOR_RELEASE_SETTINGS)
+        && deviceReleaseBuild[0].includes(`-destination 'generic/platform=iOS'`),
+        "for a device in Release the editor builds Release, with the four settings, for any iOS device", (deviceReleaseBuild[0] || '').split(folder).join('<folder>').slice(0, 240));
+    const deviceReleaseView = events(deviceRelease, 'view').map((event) => event.targets).pop() || [];
+    report((deviceRelease.log || []).some((line) => /background build ended: exit 0 after/.test(line))
+        && fs.existsSync(path.join(folder, 'Build', 'Products', 'Release-iphoneos')) && fs.existsSync(path.join(folder, 'Build', 'Products', 'Debug-iphoneos'))
+        && fs.existsSync(editorBuildStampPath(root, SCHEME, 'device', 'Release'))
+        && deviceReleaseView.length > 0 && deviceReleaseView.every((entry) => /-apple-ios[\d.]+$/.test(entry.triple || '') && !entry.conditions.includes('DEBUG')),
+        "it ends with exit 0 in Release-iphoneos beside Debug's, leaves Release's stamp, and the target is served for the device without DEBUG",
+        deviceReleaseView.map((entry) => `${entry.triple} ${entry.conditions.join('+') || 'none'}`).join(', '));
+    forRelease({ destinationType: 'mac', isPhysicalDevice: false, simulatorDevice: 'My Mac', simulatorUdid: '', deviceIdentifier: '' });
+    results = run(workspace, [{ kind: 'activate', untilLog: ENDED, timeoutMs: 300000 }, { kind: 'wait', ms: 4000 }], { prepareAtStart: 1 });
+    noCrash(results, 'My Mac, Release');
+    const [macRelease] = results;
+    const macReleaseBuild = shells(macRelease);
+    const releaseApp = path.join(folder, 'Build', 'Products', 'Release', `${SCHEME}.app`);
+    const releaseRegistered = fs.existsSync(record) ? fs.readFileSync(record, 'utf8').split('\n').filter(Boolean) : [];
+    report(macReleaseBuild.length === 1 && macReleaseBuild[0].includes(`-configuration 'Release'`) && macReleaseBuild[0].includes(EDITOR_RELEASE_SETTINGS)
+        && macReleaseBuild[0].includes(`-destination 'platform=macOS'`)
+        && (macRelease.log || []).some((line) => /background build ended: exit 0 after/.test(line))
+        && fs.existsSync(releaseApp) && !fs.existsSync(path.join(releaseApp, 'Contents', '_CodeSignature')) && fs.existsSync(app)
+        && fs.existsSync(editorBuildStampPath(root, SCHEME, 'mac', 'Release')) && releaseRegistered.includes(releaseApp),
+        "for My Mac in Release it builds Release unsigned beside Debug's app, leaves Release's stamp, and its record names the Release app it registered",
+        `${macReleaseBuild.length} build(s); record: ${releaseRegistered.map((entry) => entry.split(folder).join('<folder>')).join(', ')}`);
     report(fs.existsSync(userFolder) === userFolderBefore, "and nothing went into the scheme's folder among the user's own build folders");
 }
 
@@ -2465,6 +2547,7 @@ function main() {
         activation();
         whileStarting();
         selection();
+        configurationPick();
         filesOnDisk();
         projectFile();
         coreData();

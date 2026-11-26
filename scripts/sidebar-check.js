@@ -26,7 +26,9 @@
 // newer last, no overlap). The Swift Language Version row must end on the value the file holds and never go blank, a
 // written value must show at once without a load, a command during a reload must wait for that load rather than start
 // one, one acting on the selection must wait for the newest running load, also one that overtakes the awaited one, and
-// no load may run more than one first-launch check; with no Xcode identity, a first-launch pass must not be shared.
+// no load may run more than one first-launch check; with no Xcode identity, a first-launch pass must not be shared. And
+// the rows follow the selected build configuration: a project whose Release has its own Swift version, concurrency
+// level and platforms shows Release's with Release selected, My Mac's support included, and Debug's with Debug.
 // Requires a full Xcode.
 'use strict';
 
@@ -277,6 +279,51 @@ async function runCase(testCase) {
     }
 }
 
+/**
+ * The rows follow the selected build configuration: a project whose Release has a Swift version, a concurrency level
+ * and a platform of its own (at the project's level, which the rows fall back to) shows Release's with Release
+ * selected, and Debug's with Debug, My Mac included, which Select Device offers by this data.
+ */
+async function perConfiguration() {
+    const problems = [];
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-sidebar-')));
+    workspaceRoot = root;
+    listDelays = [];
+    try {
+        const from = '    "SWIFT_VERSION": "6.0",\n';
+        if (FIXTURE.split(from).length !== 2) { throw new Error("the fixture's project level does not set SWIFT_VERSION once"); }
+        const bundle = path.join(root, 'SyncApp.xcodeproj');
+        fs.mkdirSync(bundle);
+        fs.writeFileSync(path.join(bundle, 'project.xcproj'), FIXTURE.replace(from, () => [
+            '    "SUPPORTED_PLATFORMS[config=Release]": "iphoneos iphonesimulator macosx",',
+            '    "SWIFT_STRICT_CONCURRENCY[config=Release]": "minimal",',
+            '    "SWIFT_VERSION[config=Debug]": "6.0",',
+            '    "SWIFT_VERSION[config=Release]": "5.0",', ''
+        ].join('\n')));
+        fs.mkdirSync(path.join(root, 'SyncApp'));
+        fs.writeFileSync(path.join(root, 'SyncApp', 'ContentView.swift'), 'struct ContentView {}\n');
+        for (const [configuration, expected] of [
+            ['Release', { swift: 'Swift 5', concurrency: 'Minimal', mac: true }],
+            ['Debug', { swift: 'Swift 6', concurrency: undefined, mac: false }]
+        ]) {
+            const config = { projectFile: 'SyncApp.xcodeproj', targetName: 'SyncApp', schemeName: 'SyncApp', simulatorDevice: 'none', buildConfiguration: configuration };
+            const workspaceState = { get: (key) => (key === 'buildTaskConfig' ? config : undefined), update: async () => {}, keys: () => [] };
+            const provider = new SidebarProvider(workspaceState, () => undefined);
+            const [section] = await provider.getChildren();
+            const items = await provider.getChildren(section);
+            const row = (type) => (items.find((item) => item.itemType === type) || {}).description;
+            const mac = ((provider.getProjectData() || {}).macSupportByTarget || {}).SyncApp;
+            const shown = { swift: row('config-swiftVersion'), concurrency: row('config-strictConcurrency'), mac, configuration: row('config-buildConfiguration') };
+            if (JSON.stringify(shown) !== JSON.stringify({ ...expected, configuration })) {
+                problems.push(`with ${configuration} selected the rows showed ${JSON.stringify(shown)}, not ${JSON.stringify({ ...expected, configuration })}`);
+            }
+        }
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+    return problems;
+}
+
 // ── Main ─────────────────────────────────────────────────────────────────────────────
 
 (async () => {
@@ -297,6 +344,14 @@ async function runCase(testCase) {
         for (const problem of outcome.problems) { console.log(`        ${problem}`); }
         console.log(`        rows shown: ${JSON.stringify(outcome.shown)}`);
         for (const message of outcome.logs.slice(-8)) { console.log(`        log: ${message}`); }
+    }
+    const configurationProblems = await perConfiguration().catch((error) => [`threw: ${(error && error.stack) || error}`]);
+    if (configurationProblems.length === 0) {
+        console.log("  PASS  the rows show the selected configuration's Swift version, concurrency level and platforms");
+    } else {
+        failures++;
+        console.log("  FAIL  the rows show the selected configuration's Swift version, concurrency level and platforms");
+        for (const problem of configurationProblems) { console.log(`        ${problem}`); }
     }
     // With no Xcode identity (xcode-select failing) a first-launch pass isn't shared: nothing ties it to one Xcode.
     const { isXcodeFirstLaunchComplete } = require(path.join(OUT, 'utils', 'version.js'));

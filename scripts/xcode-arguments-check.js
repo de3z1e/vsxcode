@@ -322,7 +322,7 @@ async function checkRecord(firstText, secondText) {
 
     console.log('using it');
     const options = {
-        projectName: 'Graph', productsRoot: path.join(derivedData, 'Build', 'Products'), destinationFolder: 'Debug-iphonesimulator',
+        projectName: 'Graph', productsRoot: path.join(derivedData, 'Build', 'Products'), destinationFolder: 'Debug-iphonesimulator', hostFolder: 'Debug',
         hostArchitecture: 'arm64', moduleCachePath: '/own/cache', workspaceFolder: workspace
     };
     const record = store.record(derivedData);
@@ -448,6 +448,24 @@ async function checkRecord(firstText, secondText) {
     report(withHost[0].productsFolder === 'Debug-iphonesimulator' && syntax.productsFolder === 'Debug',
         'each package target says which products folder its lines were taken from', `${withHost[0].productsFolder}, ${syntax.productsFolder}`);
 
+    // Release: the lines of a Release build are filed under its own folders, and the Mac's for it is Release.
+    const releaseHost = (architecture, name) => {
+        const block = host(architecture, name);
+        return { ...block, commandLine: block.commandLine.map((argument) => argument.replace(/\/Build\/Products\/Debug$/, '/Build/Products/Release')) };
+    };
+    for (const architecture of ['x86_64', 'arm64']) { fs.writeFileSync(path.join(derivedData, `SwiftSyntaxRelease-${architecture}.SwiftFileList`), `${syntaxFile}\n`); }
+    await store.file([releaseHost('arm64', 'SwiftSyntaxRelease')], fingerprints, 'Graph');
+    const releaseRecord = store.record(derivedData);
+    report(Object.keys(releaseRecord.folders.Release || {}).some((key) => key.startsWith('swift-syntax\tSwiftSyntaxRelease\t')),
+        "a Release build's line is filed under the Release folder it names", Object.keys(releaseRecord.folders).sort().join(', '));
+    const underRelease = packageTargets(releaseRecord, { ...options, destinationFolder: 'Release-iphonesimulator', hostFolder: 'Release' });
+    const underDebug = packageTargets(releaseRecord, options);
+    report(underRelease.some((target) => target.name === 'swift-syntax/SwiftSyntaxRelease' && target.productsFolder === 'Release')
+        && !underRelease.some((target) => target.name === 'swift-syntax/SwiftSyntax')
+        && !underDebug.some((target) => target.name === 'swift-syntax/SwiftSyntaxRelease'),
+        "under Release a package target is taken from Release's Mac folder, and none of Debug's; under Debug none of Release's",
+        `Release: ${underRelease.map((target) => target.name).join(', ')}; Debug: ${underDebug.map((target) => target.name).join(', ')}`);
+
     // Two DerivedData folders.
     const otherDerivedData = path.join(root, 'other-scheme');
     fs.mkdirSync(otherDerivedData);
@@ -567,7 +585,7 @@ async function checkLive(environment) {
     const fingerprints = new Map(graph.map((target) => [target.name, translationFingerprint(target)]));
     await store.file(first.reader.blocks, fingerprints, 'Graph');
     const options = {
-        projectName: 'Graph', productsRoot: path.join(fixture.derivedData, 'Build', 'Products'), destinationFolder: 'Debug-iphonesimulator',
+        projectName: 'Graph', productsRoot: path.join(fixture.derivedData, 'Build', 'Products'), destinationFolder: 'Debug-iphonesimulator', hostFolder: 'Debug',
         hostArchitecture: os.arch() === 'x64' ? 'x86_64' : 'arm64', moduleCachePath: path.join(fixture.root, 'module-cache'), workspaceFolder: fixture.work
     };
     const record = store.record(fixture.derivedData);
@@ -613,7 +631,7 @@ async function checkMacro(environment) {
     const store = createArgumentsStore(fixture.root, 'macro-0123456789ab', () => undefined);
     await store.file(built.reader.blocks, new Map(graph.map((target) => [target.name, translationFingerprint(target)])), 'MacroApp');
     const options = {
-        projectName: 'MacroApp', productsRoot: path.join(fixture.derivedData, 'Build', 'Products'), destinationFolder: 'Debug-iphonesimulator',
+        projectName: 'MacroApp', productsRoot: path.join(fixture.derivedData, 'Build', 'Products'), destinationFolder: 'Debug-iphonesimulator', hostFolder: 'Debug',
         hostArchitecture: os.arch() === 'x64' ? 'x86_64' : 'arm64', moduleCachePath: path.join(fixture.root, 'module-cache'), workspaceFolder: fixture.work
     };
     const record = store.record(fixture.derivedData);

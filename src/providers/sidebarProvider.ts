@@ -261,8 +261,9 @@ export class SidebarProvider implements vscode.TreeDataProvider<SidebarItem> {
         const item = this.createConfigItem('config-buildConfiguration', 'Build Configuration', configuration,
             'vsxcode.sidebar.changeBuildConfiguration', 'tools');
         const folder = productDirForDestination(getDestinationType(config), configuration);
-        item.tooltip = `Build and Build & Run build ${configuration} and install the app from its ${folder} folder.`
-            + `\n\nTests build Debug, as Xcode's Test action does, and the editor's language support reads Debug.`
+        item.tooltip = `Build and Build & Run build ${configuration} and install the app from its ${folder} folder, and the`
+            + ` editor's language support reads ${configuration} too (in package mode, Debug).`
+            + `\n\nTests build Debug, as Xcode's Test action does.`
             + `\n\nClick to pick another configuration the project defines.`;
         return item;
     }
@@ -391,7 +392,7 @@ export class SidebarProvider implements vscode.TreeDataProvider<SidebarItem> {
         const bundleIdByTarget: Record<string, string> = {};
         const productNameByTarget: Record<string, string> = {};
         const macSupportByTarget: Record<string, boolean> = {};
-        // What a build produces, its product name and bundle id, is the selected configuration's.
+        // Every row shows the selected configuration's values, as the builds and the editor read them.
         const configuration = config ? buildConfigurationOf(config) : DEFAULT_BUILD_CONFIGURATION;
         // The selected target's id in every configuration: an install under any of them is no leftover.
         let everyConfigurationBundleId: string[] = [];
@@ -413,17 +414,12 @@ export class SidebarProvider implements vscode.TreeDataProvider<SidebarItem> {
                 }
                 // Project-level settings act as the inheritance fallback for the
                 // per-target lookups below (platforms, swift version, bundle id).
-                const projectSettings = getProjectBuildSettings(pbxContents, 'Debug');
-                // The bundle id row shows what a build produces; the Swift, concurrency and platform rows read Debug.
-                const builtProjectSettings = configuration === DEFAULT_BUILD_CONFIGURATION
-                    ? projectSettings : getProjectBuildSettings(pbxContents, configuration);
+                const projectSettings = getProjectBuildSettings(pbxContents, configuration);
                 for (const t of targets) {
                     productNameByTarget[t.name] = resolveProductName(pbxContents, t, projectFile, configuration);
                     const settings = t.buildConfigurationListId
-                        ? getBuildSettingsForTarget(pbxContents, t.buildConfigurationListId, 'Debug')
+                        ? getBuildSettingsForTarget(pbxContents, t.buildConfigurationListId, configuration)
                         : null;
-                    const builtSettings = configuration === DEFAULT_BUILD_CONFIGURATION || !t.buildConfigurationListId
-                        ? settings : getBuildSettingsForTarget(pbxContents, t.buildConfigurationListId, configuration);
                     macSupportByTarget[t.name] = platformsSupported(settings, projectSettings).mac;
                     if (settings?.swiftVersion) {
                         swiftVersionByTarget[t.name] = settings.swiftVersion;
@@ -431,8 +427,8 @@ export class SidebarProvider implements vscode.TreeDataProvider<SidebarItem> {
                     if (settings?.strictConcurrency) {
                         strictConcurrencyByTarget[t.name] = settings.strictConcurrency;
                     }
-                    if (builtSettings?.bundleIdentifier) {
-                        bundleIdByTarget[t.name] = builtSettings.bundleIdentifier;
+                    if (settings?.bundleIdentifier) {
+                        bundleIdByTarget[t.name] = settings.bundleIdentifier;
                     }
                 }
                 if (Object.keys(swiftVersionByTarget).length === 0 && projectSettings?.swiftVersion) {
@@ -445,10 +441,10 @@ export class SidebarProvider implements vscode.TreeDataProvider<SidebarItem> {
                         strictConcurrencyByTarget[t.name] = projectSettings.strictConcurrency;
                     }
                 }
-                if (builtProjectSettings?.bundleIdentifier) {
+                if (projectSettings?.bundleIdentifier) {
                     for (const t of targets) {
                         if (!bundleIdByTarget[t.name]) {
-                            bundleIdByTarget[t.name] = builtProjectSettings.bundleIdentifier;
+                            bundleIdByTarget[t.name] = projectSettings.bundleIdentifier;
                         }
                     }
                 }

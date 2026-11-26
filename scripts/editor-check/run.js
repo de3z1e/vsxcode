@@ -231,8 +231,12 @@
 // folder. Then three windows without the Swift extension. In in-memory mode a project file gets its diagnostics and one
 // hover result, the local package's file exactly one hover result and its folder no `.build`, a generated interface is
 // Swift, a Build made to fail leaves the failing file's error in the Problems view, the Restart Language Server command
-// brings another server process that serves the probe file again with no edit, and nothing is generated. A project-file
-// change and a device pick refresh the build graph and write nothing, and VSXcode's log holds no `[sourcekit-lsp]` line
+// brings another server process that serves the probe file again with no edit, and nothing is generated. A build
+// configuration picked through its command, Release and then Debug again, moves the diagnostics as the configuration
+// compiles them: a main-target file's unused local in its `#if DEBUG` branch, served by Xcode's own arguments once the
+// editor's Release build has ended, gives way to the one in its `#else` branch, and so does a probe-target file's error,
+// served by the translation; Release's products lie beside Debug's, and Debug picked back brings its branch back. A
+// project-file change and a device pick refresh the build graph and write nothing, and VSXcode's log holds no `[sourcekit-lsp]` line
 // (without the Swift extension VS Code would refuse a settings write anyway, so that line, which VSXcode logs once it
 // is past the point where the in-memory mode stops a pick, is what shows that it stopped there); it comes after the
 // window before it so that a pick of another kind of destination can't change what that one builds. The pick is My Mac,
@@ -271,6 +275,9 @@ const SCHEME = 'VSXcodeCheckMain';
 const PROBE_SETTING = '"PRODUCT_BUNDLE_IDENTIFIER": "com.example.check.probe",';
 /** The file that imports the second target and the package, and the second target's file. */
 const USES = 'Main/UsesKit.swift';
+// The build configuration's files: a main-target file served with Xcode's own arguments, a probe-target one with the translation.
+const CONFIGURATION_FILE = 'Main/Configuration.swift';
+const CONFIGURATION_PROBE = 'One/BuildConfiguration.swift';
 const KIT = 'Kit/Kit.swift';
 /** A test file: it imports a module that nothing but the tests use. */
 const TESTS_FILE = 'Tests/KitTests.swift';
@@ -338,6 +345,10 @@ const EXTRA_FILES = {
     'One/Legacy.h': '#import <Foundation/Foundation.h>\n\n@interface Legacy : NSObject\n- (NSString *)shout:(NSString *)text;\n@end\n',
     'One/Legacy.m': '#import "Legacy.h"\n\n@implementation Legacy\n- (NSString *)shout:(NSString *)text {\n    return [text uppercaseString];\n}\n@end\n',
     'One/Model.swift': 'import Observation\n\n@Observable\nfinal class Model {\n    var count = 0\n}\n',
+    // A warning in each branch, as Platform.swift has: an unused local in a function. Which one shows says whether DEBUG holds.
+    'Main/Configuration.swift': 'struct BuildConfigurationInUse {\n    func name() -> String {\n        #if DEBUG\n        let inDebug = 1\n        return "Debug"\n        #else\n        let inRelease = 1\n        return "Release"\n        #endif\n    }\n}\n',
+    // An error in each branch of the probe target, which no scheme builds: its translation decides.
+    'One/BuildConfiguration.swift': 'struct BuildConfigurationProbe {\n    func run() {\n        #if DEBUG\n        let inDebug: Int = "debug branch"\n        #else\n        let inRelease: Int = "release branch"\n        #endif\n    }\n}\n',
     // One error in each branch: which one shows says whether the target's compilation conditions hold FLIPPED.
     'One/Flip.swift': 'struct Flip {\n    func run() {\n        #if FLIPPED\n        let flipped: Int = "flipped branch"\n        #else\n        let plain: Int = "plain branch"\n        #endif\n    }\n}\n',
     // A Core Data model whose entity gets its class generated, and a file whose one error needs that class's property.
@@ -1542,6 +1553,54 @@ async function checkInMemory(setup) {
     const aloneFiles = alone.result('files').files || [];
     report(aloneFiles.length > 0 && written(aloneFiles).length === 0, 'and nothing is generated in the workspace folder', written(aloneFiles).join(', '));
     await reportClosed(servedProcess(alone.log), foldersBefore);
+
+    // ── The build configuration: Release picked, then Debug again; the editor follows it as it follows the destination ──
+    foldersBefore = buildServerFolders();
+    const inUse = path.join(setup.workspace, CONFIGURATION_FILE);
+    const inProbe = path.join(setup.workspace, CONFIGURATION_PROBE);
+    // The first window gave the probe target conditions of its own, FLIPPED, which hide the project's DEBUG: this window
+    // has it take the project's in again, and puts the first window's back at its end.
+    const OWN_CONDITIONS = '"SWIFT_ACTIVE_COMPILATION_CONDITIONS": "FLIPPED",';
+    const WITH_PROJECTS = '"SWIFT_ACTIVE_COMPILATION_CONDITIONS": "FLIPPED $(inherited)",';
+    const configured = await openWindow(setup, 'Release picked, then Debug again', {
+        steps: [
+            { do: 'replace', file: PROJECT, find: OWN_CONDITIONS, with: WITH_PROJECTS },
+            { do: 'open', file: CONFIGURATION_PROBE },
+            { do: 'diagnostics', name: 'debugError', file: CONFIGURATION_PROBE, lines: [lineOf(inProbe, 'inDebug:')], timeoutMs: 120000 },
+            { do: 'open', file: CONFIGURATION_FILE },
+            { do: 'diagnostics', name: 'debugWarning', file: CONFIGURATION_FILE, lines: [lineOf(inUse, 'inDebug =')], timeoutMs: 120000 },
+            { do: 'buildsSettled', name: 'settledBeforePick' },
+            { do: 'logCount', name: 'beforePick', patterns: { built: `${ENDED}: exit 0` } },
+            // The picker opens on the current configuration, Debug, the project's first; Release is the next.
+            { do: 'pick', name: 'release', command: 'vsxcode.sidebar.changeBuildConfiguration', moves: ['next'], waitMs: 12000 },
+            { do: 'waitForLog', name: 'releaseBuilt', pattern: `${ENDED}: exit 0`, above: { name: 'beforePick', key: 'built' }, timeoutMs: 300000 },
+            { do: 'diagnostics', name: 'releaseWarning', file: CONFIGURATION_FILE, lines: [lineOf(inUse, 'inRelease =')], timeoutMs: 120000 },
+            { do: 'open', file: CONFIGURATION_PROBE },
+            { do: 'diagnostics', name: 'releaseError', file: CONFIGURATION_PROBE, lines: [lineOf(inProbe, 'inRelease:')], timeoutMs: 60000 },
+            { do: 'open', file: CONFIGURATION_FILE },
+            { do: 'pick', name: 'debug', command: 'vsxcode.sidebar.changeBuildConfiguration', moves: ['first'], waitMs: 12000 },
+            { do: 'diagnostics', name: 'debugAgain', file: CONFIGURATION_FILE, lines: [lineOf(inUse, 'inDebug =')], timeoutMs: 120000 },
+            { do: 'replace', file: PROJECT, find: WITH_PROJECTS, with: OWN_CONDITIONS },
+            { do: 'wait', ms: 3000 },
+            { do: 'buildsSettled', name: 'settledAtEnd' },
+            { do: 'files', name: 'files' }
+        ]
+    });
+    const shownIn = (name) => (configured.result(name).found || []).map((entry) => `line ${entry.line + 1} ${entry.message}`).join(' | ').slice(0, 120) || 'no diagnostics';
+    report(configured.result('release').settled === 'resolved' && configured.result('debug').settled === 'resolved',
+        'Release and then Debug are picked through the Build Configuration command', `${configured.result('release').settled}, ${configured.result('debug').settled}`);
+    report(configured.result('debugError').matched === true && configured.result('debugWarning').matched === true,
+        "under Debug the probe target's file errs in its DEBUG branch and the main target's warns in it", `${shownIn('debugError')}; ${shownIn('debugWarning')}`);
+    report(configured.result('releaseBuilt').found === true && configured.result('releaseWarning').matched === true && configured.result('releaseError').matched === true,
+        "under Release the editor's Release build ends with exit 0, and both files show the other branch alone: the main target's by Xcode's own arguments, the probe target's by the translation",
+        `${shownIn('releaseWarning')}; ${shownIn('releaseError')}`);
+    const products = path.join(setup.editorDerivedData, 'Build', 'Products');
+    report(fs.existsSync(path.join(products, 'Release-iphonesimulator', 'VSXcodeCheckMain.framework')) && fs.existsSync(path.join(products, 'Debug-iphonesimulator', 'VSXcodeCheckMain.framework')),
+        "Release's products lie beside Debug's in the editor's folder");
+    report(configured.result('debugAgain').matched === true, 'with Debug picked back, the DEBUG branch is back', shownIn('debugAgain'));
+    const configuredFiles = configured.result('files').files || [];
+    report(configuredFiles.length > 0 && written(configuredFiles).length === 0, 'and none of it writes a file in the workspace folder', written(configuredFiles).join(', '));
+    await reportClosed(servedProcess(configured.log), foldersBefore);
 
     // ── What would regenerate Package.swift or write the settings block in package mode: a project-file change, a device pick ──
     // The pick is My Mac, for which nothing is built: the editor's build runs for it, unsigned, and the request waits.

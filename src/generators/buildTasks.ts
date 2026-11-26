@@ -62,14 +62,16 @@ export type EditorBuildAction = 'build-for-testing' | 'build';
  * holding back the modules of the others. `skipPackageUpdates` takes the packages from the cache, for a second try
  * where they could not be fetched. Coverage and the sanitizers are off whatever the scheme says, so that two schemes
  * built into the one folder compile a target both build alike (a scheme that gathers coverage or runs a sanitizer
- * compiles it otherwise); the Build action refuses the coverage switch, which is for testing alone.
+ * compiles it otherwise); the Build action refuses the coverage switch, which is for testing alone. The configuration
+ * is the selection's, as for the user's Build; another one than Debug gets `editorConfigurationSettings` besides.
  */
 export function editorBuildCommandLine(config: BuildTaskConfig, derivedData: string, action: EditorBuildAction, skipPackageUpdates: boolean = false): string {
+    const configuration = buildConfigurationOf(config);
     return [
         'set -eo pipefail; xcodebuild',
         `-project ${shellQuoted(config.projectFile)}`,
         `-scheme ${shellQuoted(config.schemeName)}`,
-        '-configuration Debug',
+        `-configuration ${shellQuoted(configuration)}`,
         `-destination ${shellQuoted(editorBuildDestination(config))}`,
         `-derivedDataPath ${shellQuoted(derivedData)}`,
         'CODE_SIGNING_ALLOWED=NO',
@@ -77,6 +79,7 @@ export function editorBuildCommandLine(config: BuildTaskConfig, derivedData: str
         '-IDEBuildingContinueBuildingAfterErrors=YES',
         ...(action === 'build-for-testing' ? ['-enableCodeCoverage NO'] : []),
         ...UNIFORM_SETTINGS,
+        ...editorConfigurationSettings(configuration),
         ...(skipPackageUpdates ? ['-skipPackageUpdates'] : []),
         `${action} 2>&1`
     ].join(' ');
@@ -86,16 +89,32 @@ export function editorBuildCommandLine(config: BuildTaskConfig, derivedData: str
 const UNIFORM_SETTINGS = ['ENABLE_ADDRESS_SANITIZER=NO', 'ENABLE_THREAD_SANITIZER=NO', 'ENABLE_UNDEFINED_BEHAVIOR_SANITIZER=NO'];
 
 /**
+ * What the editor's build adds for a configuration other than Debug, whose conditions it keeps so `#if DEBUG` reads as
+ * that configuration compiles it: one architecture, unoptimized and file by file, as Xcode's index build does (quick,
+ * and one driver line per target for the arguments reader), and testability for `@testable import`.
+ */
+export function editorConfigurationSettings(configuration: string): string[] {
+    return configuration === DEFAULT_BUILD_CONFIGURATION ? [] : [
+        'ONLY_ACTIVE_ARCH=YES', 'ENABLE_TESTABILITY=YES', 'SWIFT_OPTIMIZATION_LEVEL=-Onone', 'SWIFT_COMPILATION_MODE=singlefile'
+    ];
+}
+
+/** Of those settings, the ones VSXcode's translation of the project file reads, for the build graph's command-line level. */
+export function editorTranslatedSettings(configuration: string): Record<string, string> {
+    return configuration === DEFAULT_BUILD_CONFIGURATION ? {} : { ENABLE_TESTABILITY: 'YES' };
+}
+
+/**
  * xcodebuild's own list of the targets a scheme lists for an action, as JSON on its standard output: in the editor's
  * folder, where the packages are resolved, and with its standard error sent away, since the runner hands on both
  * streams together and xcodebuild warns there. Nothing is built.
  */
-export function editorListingCommandLine(projectFile: string, scheme: string, derivedData: string, action: EditorBuildAction): string {
+export function editorListingCommandLine(projectFile: string, scheme: string, derivedData: string, action: EditorBuildAction, configuration: string = DEFAULT_BUILD_CONFIGURATION): string {
     return [
         'xcodebuild',
         `-project ${shellQuoted(projectFile)}`,
         `-scheme ${shellQuoted(scheme)}`,
-        '-configuration Debug',
+        `-configuration ${shellQuoted(configuration)}`,
         `-derivedDataPath ${shellQuoted(derivedData)}`,
         '-showBuildSettings -json',
         `${action} 2>/dev/null`
