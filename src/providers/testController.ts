@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as cp from 'child_process';
 import { promisify } from 'util';
 import type { BuildTaskConfig } from '../types/interfaces';
@@ -10,10 +11,12 @@ import { resolveProjectFile } from '../utils/projectFile';
 import { devBundleIdOverrideArgs } from '../utils/bundleId';
 import { derivedDataBasePath, derivedDataShellPathForScheme, getDestinationType, xcodebuildDestinationFlags } from '../utils/destination';
 import { listSimulatorAppProcesses, waitForNewSimulatorAppProcess } from '../utils/simulator';
-import { currentXcodeToolchain, revealSimulator, revealSimulatorCommand } from '../utils/xcodeToolchain';
+import { currentXcodeToolchain, resultStreamMeasured, revealSimulator, revealSimulatorCommand } from '../utils/xcodeToolchain';
 import type { UserActivity } from '../utils/userActivity';
-import { consoleTestId, DiscoveryQueue, scanTestFiles, testTreeFromSourceKit } from '../utils/testTree';
+import { consoleTestId, countTree, DiscoveryQueue, scanTestFiles, testTreeFromSourceKit } from '../utils/testTree';
 import type { LanguageTests, TestNode } from '../utils/testTree';
+import { ResultStreamReader, RunResults } from '../utils/testResultStream';
+import type { RunDecision, RunMessage } from '../utils/testResultStream';
 
 const execFile = promisify(cp.execFile);
 const DERIVED_DATA_BASE = derivedDataBasePath();
@@ -38,6 +41,17 @@ interface FailureDetail {
     filePath: string;
     line: number;
 }
+
+/** A run's result stream: the file xcodebuild writes it to, the flags that ask for it, and its removal afterwards. */
+interface ResultStreamFile {
+    file: string;
+    flags: string;
+    dispose(): void;
+}
+
+/** How often a run reads on in its result stream. */
+const STREAM_READ_MS = 250;
+let resultBundles = 0;
 
 interface XccovFunction {
     name: string;
@@ -165,7 +179,7 @@ export class XCTestController implements vscode.Disposable {
         let leftOut = 0;
         const targetsOfModule = new Map<string, string[]>();
         if (answer !== undefined && answer !== 'stopped') {
-            const tree = testTreeFromSourceKit(answer.items, answer.targets);
+            const tree = testTreeFromSourceKit(answer.items, answer.targets, { swiftTesting: this.readsResultStream() });
             nodes = tree.nodes;
             leftOut = tree.leftOut;
             from = 'from SourceKit-LSP';
@@ -185,10 +199,97 @@ export class XCTestController implements vscode.Disposable {
         this.fromSourceKit = from === 'from SourceKit-LSP';
         this.targetsOfModule = targetsOfModule;
         this.apply(nodes);
-        const classes = nodes.reduce((count, target) => count + target.children.length, 0);
-        const tests = nodes.reduce((count, target) => count + target.children.reduce((inClass, node) => inClass + node.children.length, 0), 0);
-        this.log(`[tests] the Testing view lists ${tests} test(s) in ${classes} class(es) of ${nodes.length} target(s), ${from}`
+        const counts = countTree(nodes);
+        this.log(`[tests] the Testing view lists ${counts.tests} test(s) in ${counts.classes} class(es) of ${counts.targets} target(s), ${from}`
             + (leftOut > 0 ? `; ${leftOut} item(s) of no test target's module left out` : ''));
+    }
+
+    /** Whether the selected Xcode's result stream is read, and with it Swift Testing listed: Xcode 27.2 or later (measured). */
+    private readsResultStream(): boolean {
+        return resultStreamMeasured(currentXcodeToolchain());
+    }
+
+    /**
+     * A run's result stream, on a simulator or the Mac only (measured). xcodebuild refuses a stream file that doesn't exist
+     * and a stream without a bundle, so the file is made first and a bundle named unless the run names one (coverage).
+     */
+    private resultStreamFor(config: BuildTaskConfig, run: vscode.TestRun, bundleNamed: boolean): ResultStreamFile | undefined {
+        if (!this.readsResultStream()) {
+            return undefined;
+        }
+        if (getDestinationType(config) === 'device') {
+            run.appendOutput('VSXcode reads no result stream for a run on a physical device: Swift Testing results are not shown.\r\n');
+            this.log('[tests] a run on a physical device reads no result stream: Swift Testing results are not shown');
+            return undefined;
+        }
+        let folder: string;
+        try {
+            folder = fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-test-run-'));
+            fs.writeFileSync(path.join(folder, 'results.stream'), '');
+        } catch (error) {
+            this.log(`[tests] no result stream for this run: ${(error as Error).message}`);
+            return undefined;
+        }
+        const file = path.join(folder, 'results.stream');
+        const now = new Date();
+        const two = (value: number): string => String(value).padStart(2, '0');
+        resultBundles += 1;
+        const stamp = `${now.getFullYear()}.${two(now.getMonth() + 1)}.${two(now.getDate())}_${two(now.getHours())}-${two(now.getMinutes())}-${two(now.getSeconds())}-${String(now.getMilliseconds()).padStart(3, '0')}-${resultBundles}`;
+        const bundle = `${derivedDataShellPathForScheme(config.schemeName)}/Logs/Test/Test-${config.schemeName}-${stamp}.xcresult`;
+        return {
+            file,
+            flags: `${bundleNamed ? '' : `-resultBundlePath "${bundle}" `}-resultStreamPath "${file}"`,
+            dispose: () => fs.rmSync(folder, { recursive: true, force: true })
+        };
+    }
+
+    /** Applies a run's decisions: the items it creates, the states it sets, the messages it adds, the output it writes. */
+    private applyDecisions(run: vscode.TestRun, decisions: readonly RunDecision[]): void {
+        const messageOf = (message: RunMessage): vscode.TestMessage => {
+            const testMessage = new vscode.TestMessage(message.text);
+            if (message.file !== undefined && message.line !== undefined) {
+                testMessage.location = new vscode.Location(vscode.Uri.file(message.file), new vscode.Position(message.line, 0));
+            }
+            return testMessage;
+        };
+        for (const decision of decisions) {
+            if (decision.kind === 'create') {
+                const item = this.controller.createTestItem(decision.id, decision.label);
+                const parent = decision.parent === undefined ? undefined : this.index.get(decision.parent);
+                (parent ? parent.children : this.controller.items).add(item);
+                this.index.set(decision.id, item);
+                continue;
+            }
+            if (decision.kind === 'output') {
+                run.appendOutput(`${decision.text.replace(/\r?\n/g, '\r\n')}\r\n`);
+                continue;
+            }
+            const item = this.index.get(decision.id);
+            if (!item) {
+                continue;
+            }
+            if (decision.kind === 'started') {
+                run.started(item);
+            } else if (decision.kind === 'passed') {
+                run.passed(item, decision.durationMs);
+            } else if (decision.kind === 'skipped') {
+                run.skipped(item);
+            } else {
+                run.failed(item, decision.messages.map(messageOf), decision.durationMs);
+            }
+        }
+    }
+
+    /** Marks the run's leaves no source reported skipped, as before, and says how the run ended. */
+    private settle(run: vscode.TestRun, results: RunResults, leafItems: readonly vscode.TestItem[]): void {
+        const counts = results.counts();
+        for (const item of leafItems) {
+            if (!results.reported(item.id)) {
+                run.skipped(item);
+                counts.skipped += 1;
+            }
+        }
+        this.log(`[tests] the run ended: ${counts.passed} passed, ${counts.failed} failed, ${counts.skipped} skipped`);
     }
 
     private apply(nodes: readonly TestNode[]): void {
@@ -255,15 +356,11 @@ export class XCTestController implements vscode.Disposable {
             : [];
 
         const leafItems = this.collectLeafItems(itemsToRun);
-        const commandLine = this.buildCommand(config, includeFilters, excludeFilters, options);
-        const reportedItems = await this.executeAndParse(run, commandLine, token);
+        const stream = this.resultStreamFor(config, run, Boolean(options?.coverage));
+        const commandLine = this.buildCommand(config, includeFilters, excludeFilters, options, stream);
+        const results = await this.executeAndParse(run, commandLine, token, stream);
 
-        // Mark enqueued items that never received results as skipped
-        for (const item of leafItems) {
-            if (!reportedItems.has(item.id)) {
-                run.skipped(item);
-            }
-        }
+        this.settle(run, results, leafItems);
 
         if (options?.coverage) {
             await this.loadCoverageResults(run);
@@ -347,7 +444,6 @@ export class XCTestController implements vscode.Disposable {
         }
 
         // 3. Start test-without-building AND attach debugger simultaneously
-        const testCmd = `${buildCmd} test-without-building ${filterArgs} 2>&1`;
         const folder = vscode.workspace.workspaceFolders?.[0];
 
         // Attach by pid, scoped to the target device: a simulator app is an ordinary
@@ -407,20 +503,19 @@ export class XCTestController implements vscode.Disposable {
             vscode.debug.startDebugging(folder, debugConfig);
         }
 
-        // Run test-without-building (this launches the app, the attach catches it)
+        // Run test-without-building (this launches the app, the attach catches it). The stream's file is made only now,
+        // so nothing awaited before the run can leave it behind.
         const leafItems = this.collectLeafItems(itemsToRun);
-        const reportedItems = await this.executeAndParse(run, testCmd, token);
+        const stream = this.resultStreamFor(config, run, false);
+        const testCmd = `${buildCmd}${stream ? ` ${stream.flags}` : ''} test-without-building ${filterArgs} 2>&1`;
+        const results = await this.executeAndParse(run, testCmd, token, stream);
 
         // Let an in-flight attach settle so the stop below sees a registered session.
         attachAbort.abort();
         if (attachDone) { await attachDone; }
         sessionCapture.dispose();
 
-        for (const item of leafItems) {
-            if (!reportedItems.has(item.id)) {
-                run.skipped(item);
-            }
-        }
+        this.settle(run, results, leafItems);
 
         // Stop exactly the session this run started, if any. mac runs (and runs
         // whose attach never happened) capture nothing and stop nothing.
@@ -460,7 +555,8 @@ export class XCTestController implements vscode.Disposable {
         config: BuildTaskConfig,
         include: string[],
         exclude: string[],
-        options?: { coverage?: boolean }
+        options?: { coverage?: boolean },
+        stream?: ResultStreamFile
     ): string {
         const base = this.buildXcodebuildBase(config);
         const filters = this.buildFilterArgs(include, exclude);
@@ -470,7 +566,7 @@ export class XCTestController implements vscode.Disposable {
             this.coverageResultPath = resultPath;
             coverageArgs = ` -enableCodeCoverage YES -resultBundlePath "${resultPath}"`;
         }
-        let command = `${base}${coverageArgs} test ${filters} 2>&1`;
+        let command = `${base}${coverageArgs}${stream ? ` ${stream.flags}` : ''} test ${filters} 2>&1`;
         if (getDestinationType(config) === 'simulator') {
             const udid = config.simulatorUdid || config.simulatorDevice;
             command = `xcrun simctl boot "${udid}" 2>/dev/null || true; ${revealSimulatorCommand(udid, currentXcodeToolchain())}; ${command}`;
@@ -484,10 +580,36 @@ export class XCTestController implements vscode.Disposable {
     private executeAndParse(
         run: vscode.TestRun,
         commandLine: string,
-        token: vscode.CancellationToken
-    ): Promise<Set<string>> {
+        token: vscode.CancellationToken,
+        stream?: ResultStreamFile
+    ): Promise<RunResults> {
         this.activeSpawns++;
-        return new Promise<Set<string>>((resolve) => {
+        const results = new RunResults(this.index.keys());
+        // The stream is read on from where the last read ended while the run goes, and once more when it has ended.
+        const reader = new ResultStreamReader();
+        let offset = 0;
+        const readStream = (): void => {
+            if (!stream) { return; }
+            let handle: number | undefined;
+            try {
+                handle = fs.openSync(stream.file, 'r');
+                const chunk = Buffer.alloc(64 * 1024);
+                for (;;) {
+                    const read = fs.readSync(handle, chunk, 0, chunk.length, offset);
+                    if (read <= 0) { break; }
+                    offset += read;
+                    for (const event of reader.push(chunk.subarray(0, read))) {
+                        this.applyDecisions(run, results.stream(event));
+                    }
+                }
+            } catch {
+                // Not there, or gone: the next read tries again.
+            } finally {
+                if (handle !== undefined) { fs.closeSync(handle); }
+            }
+        };
+        const streamTimer = stream ? setInterval(readStream, STREAM_READ_MS) : undefined;
+        return new Promise<RunResults>((resolve) => {
             const proc = cp.spawn('/bin/zsh', ['-c', commandLine], {
                 cwd: this.rootPath,
                 env: process.env,
@@ -498,7 +620,6 @@ export class XCTestController implements vscode.Disposable {
             });
 
             const failureDetails = new Map<string, FailureDetail[]>();
-            const reportedItems = new Set<string>();
             let currentTestItem: vscode.TestItem | undefined;
             let buffer = '';
 
@@ -507,7 +628,7 @@ export class XCTestController implements vscode.Disposable {
                 const lines = buffer.split('\n');
                 buffer = lines.pop() || '';
                 for (const line of lines) {
-                    currentTestItem = this.parseLine(run, line, failureDetails, reportedItems, currentTestItem);
+                    currentTestItem = this.parseLine(run, line, failureDetails, results, currentTestItem);
                 }
             };
 
@@ -521,9 +642,13 @@ export class XCTestController implements vscode.Disposable {
                 this.activeSpawns--;
                 cancelListener.dispose();
                 if (buffer.length > 0) {
-                    this.parseLine(run, buffer, failureDetails, reportedItems, currentTestItem);
+                    this.parseLine(run, buffer, failureDetails, results, currentTestItem);
                 }
-                resolve(reportedItems);
+                if (streamTimer) { clearInterval(streamTimer); }
+                readStream();
+                this.applyDecisions(run, results.end());
+                stream?.dispose();
+                resolve(results);
             };
 
             proc.on('close', done);
@@ -537,7 +662,7 @@ export class XCTestController implements vscode.Disposable {
         run: vscode.TestRun,
         line: string,
         failureDetails: Map<string, FailureDetail[]>,
-        reportedItems: Set<string>,
+        results: RunResults,
         currentTestItem: vscode.TestItem | undefined
     ): vscode.TestItem | undefined {
         // xcodebuild uses Objective-C runtime names: -[ModuleName.ClassName methodName]
@@ -549,9 +674,8 @@ export class XCTestController implements vscode.Disposable {
         if (startMatch) {
             const item = this.findTestItem(startMatch[1], startMatch[2]);
             if (item) {
-                run.started(item);
+                this.applyDecisions(run, results.consoleStarted(item.id));
                 run.appendOutput(output, undefined, item);
-                reportedItems.add(item.id);
                 return item;
             }
             run.appendOutput(output);
@@ -564,7 +688,20 @@ export class XCTestController implements vscode.Disposable {
             const item = this.findTestItem(passMatch[1], passMatch[2]);
             if (item) {
                 run.appendOutput(output, undefined, item);
-                run.passed(item, parseFloat(passMatch[3]) * 1000);
+                this.applyDecisions(run, results.consoleSettled(item.id, 'passed', parseFloat(passMatch[3]) * 1000, []));
+            } else {
+                run.appendOutput(output);
+            }
+            return undefined;
+        }
+
+        // Test Case '-[Module.Class method]' skipped (X.XXX seconds), for an XCTSkip.
+        const skipMatch = /Test Case '-\[([\w.]+)\s+(\w+)\]' skipped \((\d+\.\d+) seconds\)/.exec(line);
+        if (skipMatch) {
+            const item = this.findTestItem(skipMatch[1], skipMatch[2]);
+            if (item) {
+                run.appendOutput(output, undefined, item);
+                this.applyDecisions(run, results.consoleSettled(item.id, 'skipped', parseFloat(skipMatch[3]) * 1000, []));
             } else {
                 run.appendOutput(output);
             }
@@ -580,19 +717,11 @@ export class XCTestController implements vscode.Disposable {
                 const key = `${failMatch[1]}/${failMatch[2]}`;
                 const details = failureDetails.get(key);
                 const duration = parseFloat(failMatch[3]) * 1000;
-                if (details && details.length > 0) {
-                    const messages = details.map(d => {
-                        const msg = new vscode.TestMessage(d.message);
-                        msg.location = new vscode.Location(
-                            vscode.Uri.file(d.filePath),
-                            new vscode.Position(d.line - 1, 0)
-                        );
-                        return msg;
-                    });
-                    run.failed(item, messages, duration);
-                } else {
-                    run.failed(item, new vscode.TestMessage('Test failed'), duration);
-                }
+                // The console's lines are 1-based; a message's line is 0-based, as VS Code counts.
+                const messages: RunMessage[] = details && details.length > 0
+                    ? details.map((d) => ({ text: d.message, file: d.filePath, line: d.line - 1 }))
+                    : [{ text: 'Test failed' }];
+                this.applyDecisions(run, results.consoleSettled(item.id, 'failed', duration, messages));
             } else {
                 run.appendOutput(output);
             }

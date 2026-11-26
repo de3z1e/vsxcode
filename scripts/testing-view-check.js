@@ -19,6 +19,17 @@
  *     with `test-without-building` and a class id and a method id of the tree. The console's lines map back onto
  *     exactly those tests.
  *
+ * Swift Testing and runs' results (src/utils/testResultStream.ts):
+ * (a') No Xcode. With Swift Testing on, the trees of both recorded answers: workspace-tests.json's suite and free
+ *      function, and workspace-tests-results.json's suite with a nested one. With it off, the XCTest tree alone. The gate
+ *      on the Xcode version.
+ * (d)  No Xcode. The reader fed results.stream one byte at a time gives what it gives fed at once. `RunResults` over that
+ *      stream and results.console.txt gives each test its state, message and line, whichever source comes first, with
+ *      the tests the tree lacks created.
+ * (e)  With the simulator: part (b) adds Results.swift (and records workspace-tests-results.json), and the target is run
+ *      with the flags the controller passes. `RunResults` over that live stream and console gives the same states;
+ *      `--update` records results.stream and results.console.txt from that run.
+ *
  * Re-run after every Xcode upgrade: SourceKit-LSP's answer and xcodebuild's identifiers are Xcode's.
  */
 
@@ -34,13 +45,18 @@ const OUT = path.join(REPO, 'out');
 const FIXTURE = path.join(__dirname, 'fixtures', 'testing-view');
 const BACKGROUND = path.join(__dirname, 'fixtures', 'background-build');
 const RECORDED = path.join(FIXTURE, 'workspace-tests.json');
+const RECORDED_RESULTS_TREE = path.join(FIXTURE, 'workspace-tests-results.json');
+const RESULTS_STREAM = path.join(FIXTURE, 'results.stream');
+const RESULTS_CONSOLE = path.join(FIXTURE, 'results.console.txt');
 const UPDATE = process.argv.includes('--update');
 /** How the recorded answer names the workspace, which a run replaces with its own folder. */
 const WORKSPACE_URL = 'file:///WORKSPACE';
 const TEST_TARGET = 'VSXcodeCheckTests';
 const PROJECT_FILE = 'VSXcodeCheck.xcodeproj/project.xcproj';
 
-const { testTreeFromSourceKit, scanTestFiles, consoleTestId, DiscoveryQueue } = require(path.join(OUT, 'utils', 'testTree.js'));
+const { testTreeFromSourceKit, scanTestFiles, consoleTestId, DiscoveryQueue, countTree } = require(path.join(OUT, 'utils', 'testTree.js'));
+const { ResultStreamReader, RunResults } = require(path.join(OUT, 'utils', 'testResultStream.js'));
+const { resultStreamMeasured } = require(path.join(OUT, 'utils', 'xcodeToolchain.js'));
 const { buildGraph } = require(path.join(OUT, 'buildServer', 'buildGraph.js'));
 const { startBuildServer } = require(path.join(OUT, 'buildServer', 'server.js'));
 const { compareVersions, pickSimulator } = require('./lib/xcodebuild.js');
@@ -65,10 +81,146 @@ function outline(nodes, into = []) {
     return into;
 }
 
-/** The recorded answer with its workspace URL replaced by a folder's. */
-function answerFor(root) {
-    const text = fs.readFileSync(RECORDED, 'utf8').split(WORKSPACE_URL).join(pathToFileURL(root).href);
+/** A recorded answer with its workspace URL replaced by a folder's. */
+function answerFor(root, file = RECORDED) {
+    const text = fs.readFileSync(file, 'utf8').split(WORKSPACE_URL).join(pathToFileURL(root).href);
     return JSON.parse(text);
+}
+
+/** Workspace-relative strings: every spelling of the folder (`/private/var/…`, `/var/…`, as a URL too) becomes `/WORKSPACE`. */
+function relativized(text, workspace) {
+    const spellings = [...new Set([workspace, workspace.replace(/^\/private\//, '/')])].sort((a, b) => b.length - a.length);
+    let out = text;
+    for (const spelling of spellings) {
+        out = out.split(pathToFileURL(spelling).href).join(WORKSPACE_URL).split(spelling).join('/WORKSPACE');
+    }
+    return out;
+}
+
+/** A run's stream with its test events alone, one per line, workspace-relative: what results.stream holds. */
+function recordedStream(raw, workspace) {
+    const kept = [];
+    let depth = 0;
+    let start = -1;
+    let inString = false;
+    let escaped = false;
+    for (let index = 0; index < raw.length; index++) {
+        const character = raw[index];
+        if (inString) {
+            if (escaped) { escaped = false; } else if (character === '\\') { escaped = true; } else if (character === '"') { inString = false; }
+            continue;
+        }
+        if (character === '"') { inString = true; } else if (character === '{') { if (depth === 0) { start = index; } depth += 1; } else if (character === '}') {
+            depth -= 1;
+            if (depth === 0) {
+                const object = JSON.parse(raw.slice(start, index + 1));
+                const name = object.name && object.name._value;
+                const severity = JSON.stringify(object).includes('"testFailure"');
+                if (name === 'testStarted' || name === 'testFinished' || (name === 'issueEmitted' && severity)) {
+                    kept.push(relativized(JSON.stringify(object), workspace));
+                }
+            }
+        }
+    }
+    return `${kept.join('\n')}\n`;
+}
+
+/** A run's XCTest console lines, workspace-relative: what results.console.txt holds. */
+function recordedConsole(output, workspace) {
+    const lines = output.split('\n').filter((line) => /Test Case '-\[/.test(line) || /^.+:\d+: error: -\[[\w.]+\s+\w+\]\s*:/.test(line));
+    return `${lines.map((line) => relativized(line, workspace)).join('\n')}\n`;
+}
+
+/**
+ * A run's states as the controller decides them, from its console lines and its stream, the console's first: the
+ * console's lines parsed as the controller parses them, mapped through `consoleTestId`, and the stream's events.
+ */
+function runStates(ids, consoleText, streamBytes, order = 'console first') {
+    const results = new RunResults(ids);
+    const states = new Map();
+    const known = new Set(ids);
+    const apply = (decisions) => {
+        for (const decision of decisions) {
+            if (decision.kind === 'create') { known.add(decision.id); states.set(decision.id, { created: true, parent: decision.parent, label: decision.label }); continue; }
+            if (decision.kind === 'output') { continue; }
+            const entry = states.get(decision.id) || {};
+            if (decision.kind === 'started') { entry.started = true; } else {
+                entry.state = decision.kind;
+                if (decision.kind === 'failed') { entry.messages = [...(entry.messages || []), ...decision.messages]; }
+            }
+            states.set(decision.id, entry);
+        }
+    };
+    const consoleSide = () => {
+        const details = new Map();
+        for (const line of consoleText.split('\n')) {
+            const assertion = /^(.+):(\d+): error: -\[([\w.]+)\s+(\w+)\]\s*:\s*(.+)$/.exec(line);
+            if (assertion) {
+                const key = `${assertion[3]}/${assertion[4]}`;
+                details.set(key, [...(details.get(key) || []), { text: assertion[5].trim(), file: assertion[1], line: Number(assertion[2]) - 1 }]);
+                continue;
+            }
+            const match = /Test Case '-\[([\w.]+)\s+(\w+)\]' (started|passed|failed|skipped)/.exec(line);
+            if (!match) { continue; }
+            const id = consoleTestId(match[1], match[2], (module) => (module === TEST_TARGET ? [TEST_TARGET] : []), [TEST_TARGET], (candidate) => known.has(candidate));
+            if (!id) { continue; }
+            if (match[3] === 'started') { apply(results.consoleStarted(id)); continue; }
+            const messages = match[3] === 'failed' ? (details.get(`${match[1]}/${match[2]}`) || [{ text: 'Test failed' }]) : [];
+            apply(results.consoleSettled(id, match[3], undefined, messages));
+        }
+    };
+    const streamSide = () => {
+        const reader = new ResultStreamReader();
+        for (const event of reader.push(streamBytes)) { apply(results.stream(event)); }
+    };
+    if (order === 'console first') { consoleSide(); streamSide(); } else { streamSide(); consoleSide(); }
+    apply(results.end());
+    return states;
+}
+
+/** What a run of Results.swift, Discovery.swift and KitTests.swift gives each test, and the 0-based line of each failure's message. */
+function expectedStates(resultsText) {
+    const lineOf = (needle) => resultsText.split('\n').findIndex((line) => line.includes(needle));
+    const T = TEST_TARGET;
+    return {
+        [`${T}/FailingCase/testFails`]: { state: 'failed', line: lineOf('func testFails()') },
+        [`${T}/FailingCase/testPasses`]: { state: 'passed' },
+        [`${T}/FailingCase/testSkipped`]: { state: 'skipped' },
+        [`${T}/FailingSuite/failing()`]: { state: 'failed', line: lineOf('func failing()') },
+        [`${T}/FailingSuite/passing()`]: { state: 'passed' },
+        [`${T}/FailingSuite/cases(value:)`]: { state: 'failed', line: lineOf('func cases(value: Int)') },
+        [`${T}/FailingSuite/disabledOne()`]: { state: 'skipped' },
+        [`${T}/FailingSuite/knownIssue()`]: { state: 'passed' },
+        [`${T}/FailingSuite/Nested/deep()`]: { state: 'passed' },
+        [`${T}/FailingSuite/Nested/innerFails()`]: { state: 'failed', line: lineOf('func innerFails()') },
+        [`${T}/freeFails()`]: { state: 'failed', line: lineOf('func freeFails()') },
+        [`${T}/BaseWithTest/testInheritedFromBase`]: { state: 'passed' },
+        [`${T}/DerivedCase/testOwn`]: { state: 'passed' },
+        [`${T}/DerivedCase/testInExtension`]: { state: 'passed' },
+        [`${T}/DerivedCase/testInheritedFromBase`]: { state: 'passed', created: true },
+        [`${T}/OnSandbox/testOnSandbox`]: { state: 'passed' },
+        [`${T}/DiscoverySuite/plain()`]: { state: 'passed' },
+        [`${T}/DiscoverySuite/parameterized(value:)`]: { state: 'passed' },
+        [`${T}/freeFunction()`]: { state: 'passed' },
+        [`${T}/KitTests/testShout`]: { state: 'passed' }
+    };
+}
+
+/** Where a run's states differ from those expected: a state, a failure's one message at its line in its file, a created item. */
+function statesDiffer(states, expected, fileName) {
+    const problems = [];
+    for (const [id, want] of Object.entries(expected)) {
+        const got = states.get(id) || {};
+        if (got.state !== want.state) { problems.push(`${id}: ${got.state || 'none'}, not ${want.state}`); continue; }
+        if (want.created && !got.created) { problems.push(`${id}: not created`); }
+        if (want.state === 'failed') {
+            const located = (got.messages || []).filter((message) => message.file !== undefined);
+            if (located.length !== 1 || path.basename(located[0].file) !== fileName || located[0].line !== want.line) {
+                problems.push(`${id}: messages ${JSON.stringify((got.messages || []).map((message) => `${message.file ? path.basename(message.file) : '-'}:${message.line}`))}, not one at ${fileName}:${want.line}`);
+            }
+        }
+    }
+    return problems;
 }
 
 /** The tree Discovery.swift and the fixture's KitTests.swift give under one test target, as the view should list it. */
@@ -149,6 +301,95 @@ function checkTree() {
         && consoleTestId('KitTests', 'testShout', () => [], ['AppTestsMac', 'AppTests'], (id) => shared.has(id)) === 'AppTests/KitTests/testShout'
         && consoleTestId('Other.KitTests', 'testShout', () => [], ['AppTests'], (id) => shared.has(id)) === undefined,
     'its module\'s target first, the first by name among several, none for an unknown module');
+
+    // Swift Testing, behind the gate.
+    const withSuites = testTreeFromSourceKit(items, [target(TEST_TARGET, TEST_TARGET, [discovery, kitTests])], { swiftTesting: true });
+    const suiteLines = outline(withSuites.nodes);
+    const expectedSuites = [
+        ...expectedOutline(TEST_TARGET).slice(0, 9),
+        `${TEST_TARGET}/DiscoverySuite | DiscoverySuite`,
+        `${TEST_TARGET}/DiscoverySuite/plain() | plain()`,
+        `${TEST_TARGET}/DiscoverySuite/parameterized(value:) | Named display`,
+        `${TEST_TARGET}/freeFunction() | freeFunction()`,
+        ...expectedOutline(TEST_TARGET).slice(9)
+    ];
+    const kindOf = (id) => {
+        const find = (nodes) => { for (const node of nodes) { if (node.id === id) { return node.kind; } const inner = find(node.children); if (inner) { return inner; } } return undefined; };
+        return find(withSuites.nodes);
+    };
+    report(same(suiteLines, expectedSuites) && kindOf(`${TEST_TARGET}/DiscoverySuite`) === 'suite' && kindOf(`${TEST_TARGET}/freeFunction()`) === 'test'
+        && kindOf(`${TEST_TARGET}/DerivedCase`) === 'class' && same(countTree(withSuites.nodes), { tests: 8, classes: 6, targets: 1 }),
+    'with Swift Testing: its suite with its tests (a display name as the label), a free test function under the target, each node with its kind',
+    `${suiteLines.join(' ; ')} | ${JSON.stringify(countTree(withSuites.nodes))}`);
+    report(same(outline(testTreeFromSourceKit(items, [target(TEST_TARGET, TEST_TARGET, [discovery, kitTests])], { swiftTesting: false }).nodes), expectedOutline(TEST_TARGET)),
+        'with it off, the XCTest tree alone');
+    if (fs.existsSync(RECORDED_RESULTS_TREE)) {
+        const results = path.join(root, 'Tests', 'Results.swift');
+        const nested = testTreeFromSourceKit(answerFor(root, RECORDED_RESULTS_TREE), [target(TEST_TARGET, TEST_TARGET, [discovery, kitTests, results])], { swiftTesting: true });
+        const lines = outline(nested.nodes);
+        const at = (id) => lines.findIndex((line) => line.startsWith(`${id} | `));
+        const T = TEST_TARGET;
+        report(lines.includes(`${T}/FailingSuite | Display Suite`) && lines.includes(`${T}/FailingSuite/Nested | Nested`)
+            && at(`${T}/FailingSuite/Nested/deep()`) > at(`${T}/FailingSuite/Nested`) && at(`${T}/FailingSuite/Nested/innerFails()`) > at(`${T}/FailingSuite/Nested`)
+            && ['testFails', 'testPasses', 'testSkipped'].every((method) => lines.includes(`${T}/FailingCase/${method} | ${method}()`))
+            && lines.includes(`${T}/freeFails() | freeFails()`),
+        "a nested suite three levels under the target, from Results.swift's recorded answer, and FailingCase's methods",
+        lines.filter((line) => line.includes('Failing') || line.includes('free')).join(' ; '));
+    } else {
+        report(false, 'the recording with Results.swift is there', `${path.relative(REPO, RECORDED_RESULTS_TREE)} is missing: run with --update`);
+    }
+    const version = (major, minor) => ({ version: { major, minor } });
+    report(resultStreamMeasured(version(27, 2)) && resultStreamMeasured(version(28, 0)) && !resultStreamMeasured(version(27, 1))
+        && !resultStreamMeasured(version(26, 6)) && !resultStreamMeasured({ version: null }),
+    'the result stream and Swift Testing are on for Xcode 27.2 and later, off for 27.1, 26 and an unknown version');
+}
+
+function checkResults() {
+    console.log('a run\'s results, from the console and the stream');
+    if (!fs.existsSync(RESULTS_STREAM) || !fs.existsSync(RESULTS_CONSOLE)) {
+        report(false, 'the recorded run is there', 'results.stream or results.console.txt is missing: run with --update');
+        return;
+    }
+    const root = '/check/One';
+    const bytes = Buffer.from(fs.readFileSync(RESULTS_STREAM, 'utf8').split(WORKSPACE_URL).join(pathToFileURL(root).href), 'utf8');
+    const consoleText = fs.readFileSync(RESULTS_CONSOLE, 'utf8').split('/WORKSPACE').join(root);
+    const whole = new ResultStreamReader().push(bytes);
+    const bytewise = new ResultStreamReader();
+    const fed = [];
+    for (let index = 0; index < bytes.length; index++) { fed.push(...bytewise.push(bytes.subarray(index, index + 1))); }
+    report(whole.length > 0 && same(fed, whole), 'the reader fed one byte at a time gives what it gives fed at once', `${whole.length} event(s)`);
+    report(whole.some((event) => event.kind === 'issue' && event.name === 'FailingSuite/cases(value:)')
+        && whole.some((event) => event.kind === 'issue' && event.name === 'Nested/innerFails()')
+        && whole.some((event) => event.kind === 'issue' && event.name === 'freeFails()')
+        && whole.some((event) => event.kind === 'finished' && event.path === 'FailingCase/testFails' && event.status === 'Failure'),
+    'issues are named by their normalized names, XCTest paths without their parentheses');
+
+    const listedTree = testTreeFromSourceKit(answerFor(root, RECORDED_RESULTS_TREE), [{ name: TEST_TARGET, moduleName: TEST_TARGET, sources: [] }], { swiftTesting: true });
+    const listed = outline(listedTree.nodes).map((line) => line.split(' | ')[0]);
+    const resultsText = fs.readFileSync(path.join(FIXTURE, 'Results.swift'), 'utf8');
+    const expected = expectedStates(resultsText);
+    const consoleFirst = runStates(listed, consoleText, bytes, 'console first');
+    const problems = statesDiffer(consoleFirst, expected, 'Results.swift');
+    report(problems.length === 0, 'each test gets its state, and each failure one message at its line, the console\'s lines first', problems.join(' | '));
+    const streamFirst = runStates(listed, consoleText, bytes, 'stream first');
+    const fromStream = statesDiffer(streamFirst, expected, 'Results.swift');
+    report(fromStream.length === 0, 'and the same with the stream read first', fromStream.join(' | '));
+    const created = [...consoleFirst.entries()].filter(([, entry]) => entry.created).map(([id, entry]) => `${id} under ${entry.parent}`);
+    report(created.length === 1 && created[0] === `${TEST_TARGET}/DerivedCase/testInheritedFromBase under ${TEST_TARGET}/DerivedCase`,
+        'the one test the tree lacks, a method DerivedCase inherits, is created under its class', created.join(', '));
+    const bare = runStates([TEST_TARGET], consoleText, bytes, 'console first');
+    const madeUnder = [...bare.entries()].filter(([, entry]) => entry.created);
+    report(madeUnder.some(([id, entry]) => id === `${TEST_TARGET}/FailingSuite/Nested` && entry.parent === `${TEST_TARGET}/FailingSuite`)
+        && madeUnder.some(([id, entry]) => id === `${TEST_TARGET}/FailingSuite/Nested/innerFails()` && entry.parent === `${TEST_TARGET}/FailingSuite/Nested`)
+        && madeUnder.some(([id, entry]) => id === `${TEST_TARGET}/FailingCase/testFails` && entry.label === 'testFails()')
+        && statesDiffer(bare, Object.fromEntries(Object.entries(expected).filter(([id]) => !id.startsWith(`${TEST_TARGET}/FailingCase/`))), 'Results.swift').length === 0,
+    'with nothing listed (package mode\'s scan), every test the stream reports is created with its parents and gets its state',
+    `${madeUnder.length} item(s) created`);
+    const consoleTwice = [...consoleFirst.get(`${TEST_TARGET}/FailingCase/testFails`).messages || []];
+    report(consoleTwice.length === 1, 'a test the console settled takes no second message from the stream', `${consoleTwice.length} message(s)`);
+    const suffix = new RunResults([`${TEST_TARGET}/OtherFailingCase/testFails`]);
+    report(suffix.stream({ kind: 'started', identifier: 'FailingCase/testFails()' }).length === 0,
+        'a match breaks at a slash: FailingCase/testFails is not OtherFailingCase/testFails');
 }
 
 function checkScan() {
@@ -389,6 +630,20 @@ async function checkSourceKit(environment, copy) {
             'a model update that adds a test file brings workspace/tests/refresh, and the file\'s tests are listed',
             `refresh ${refreshed ? 'came' : 'did not come'}; ${later.length} top-level item(s)`);
         fs.rmSync(path.join(workspace, 'Tests', 'AddedLater.swift'));
+
+        // Results.swift joins the target: the answer that lists its classes and suites, a nested one among them.
+        const beforeResults = refreshes();
+        write('Tests/Results.swift', fs.readFileSync(path.join(FIXTURE, 'Results.swift'), 'utf8'));
+        server.update({ projectDir: workspace, targets: graph() });
+        const resultsRefreshed = await until(() => refreshes() > beforeResults, 60000, 250);
+        const withResults = await languageServer.request('workspace/tests', {}, 120000);
+        const resultsRelative = canonical(JSON.parse(JSON.stringify(withResults).split(pathToFileURL(workspace).href).join(WORKSPACE_URL)));
+        if (UPDATE) {
+            fs.writeFileSync(RECORDED_RESULTS_TREE, `${JSON.stringify(resultsRelative, null, 2)}\n`);
+            console.log(`        rewrote ${path.relative(REPO, RECORDED_RESULTS_TREE)}: review that diff`);
+        }
+        report(resultsRefreshed && fs.existsSync(RECORDED_RESULTS_TREE) && same(resultsRelative, canonical(JSON.parse(fs.readFileSync(RECORDED_RESULTS_TREE, 'utf8')))),
+            'with Results.swift in the target, the answer is the second recording', `${withResults.length} top-level item(s)`);
     } finally {
         await languageServer.stop().catch(() => undefined);
         await server.dispose();
@@ -427,12 +682,34 @@ function checkIdentifiers(copy, tree) {
     report(ran.status === 0 && same(mapped.sort(), [methodId, `${classId}/testOnSandbox`].sort()) && unmapped.length === 0,
         'a class id and a method id run exactly those tests, and their console lines map back onto them',
         `exit ${ran.status}; mapped ${mapped.join(', ') || 'none'}${unmapped.length ? `; unmapped ${unmapped.join(', ')}` : ''}`);
+
+    // (e) The whole target, with the flags the controller passes: the result bundle and the stream.
+    const streamFile = path.join(copy.root, 'results.stream');
+    fs.writeFileSync(streamFile, '');
+    const whole = spawnSync('xcodebuild', ['test-without-building', '-xctestrun', path.join(products, xctestrun), '-destination', `id=${simulator.udid}`,
+        '-derivedDataPath', derivedData, '-resultBundlePath', path.join(copy.root, 'Logs', 'Test', 'Test-check.xcresult'), '-resultStreamPath', streamFile,
+        `-only-testing:${TEST_TARGET}`], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+    const streamText = recordedStream(fs.readFileSync(streamFile, 'utf8'), copy.workspace);
+    const consoleText = recordedConsole(whole.stdout, copy.workspace);
+    if (UPDATE) {
+        fs.writeFileSync(RESULTS_STREAM, streamText);
+        fs.writeFileSync(RESULTS_CONSOLE, consoleText);
+        console.log(`        rewrote ${path.relative(REPO, RESULTS_STREAM)} and ${path.relative(REPO, RESULTS_CONSOLE)}: review that diff`);
+    }
+    const listedTree = testTreeFromSourceKit(answerFor(copy.workspace, RECORDED_RESULTS_TREE), [{ name: TEST_TARGET, moduleName: TEST_TARGET, sources: [] }], { swiftTesting: true });
+    const listed = outline(listedTree.nodes).map((line) => line.split(' | ')[0]);
+    const live = runStates(listed, whole.stdout, Buffer.from(fs.readFileSync(streamFile, 'utf8'), 'utf8'), 'console first');
+    const problems = statesDiffer(live, expectedStates(fs.readFileSync(path.join(FIXTURE, 'Results.swift'), 'utf8')), 'Results.swift');
+    report(whole.status === 65 && problems.length === 0,
+        "the target run with the result stream: each test's state, and each failure's message at its line in Results.swift",
+        `exit ${whole.status}${problems.length ? `; ${problems.join(' | ')}` : ''}`);
 }
 
 async function main() {
     checkTree();
     checkScan();
     await checkQueue();
+    checkResults();
 
     const environment = toolchainOrSkip();
     if (!environment) {

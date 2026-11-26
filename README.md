@@ -18,7 +18,7 @@ Lightweight Xcode project integration for VS Code — IntelliSense, build tasks,
 
 **Release builds.** A **Build Configuration** row in the sidebar picks the configuration Build and Build & Run build: Debug, Release, or one your project defines. A bug that only shows in an optimized build can now be reproduced and debugged from VS Code, and the editor follows the choice, so `#if DEBUG` code reads as that configuration compiles it. Tests keep building Debug.
 
-**Every test in the Testing view.** With Xcode 27 or later the Testing view lists every XCTest test of your test targets, as SourceKit-LSP finds them: classes on a base class of your own and test methods declared in extensions included, where earlier versions found only classes declared directly on `XCTestCase`. Tests are grouped under their test target, and a target runs as a whole. The list is fetched when you open the view, so a window where you never open it does no extra work.
+**Every test in the Testing view.** With Xcode 27 or later the Testing view lists every XCTest test of your test targets, as SourceKit-LSP finds them: classes on a base class of your own and test methods declared in extensions included, where earlier versions found only classes declared directly on `XCTestCase`. With Xcode 27.2 or later Swift Testing's suites and tests are listed and run too, and every test's result appears as it ends, with a failure's message at its line. Tests are grouped under their test target, and a target runs as a whole. The list is fetched when you open the view, so a window where you never open it does no extra work.
 
 **Smaller changes.** When an Xcode update removes the selected simulator, VSXcode selects one of the same name. The built app is named by its `PRODUCT_NAME`. Simulator builds no longer force the SDK, which broke package macros. **Clean DerivedData** offers the editor's build folder and index as a pick of its own, and the editor's folders of workspaces you haven't opened for 30 days are removed.
 
@@ -133,14 +133,15 @@ A dedicated Code Format panel in the sidebar provides native [swift-format](http
 
 ### Testing
 
-XCTest integration via the VS Code Testing sidebar: tests are listed under their test target and run with `xcodebuild`.
+XCTest and Swift Testing in the VS Code Testing sidebar: tests are listed under their test target and run with `xcodebuild`.
 
-- **Every XCTest test in the project** (Xcode 27 and later): SourceKit-LSP lists each test class and method of the test targets, classes on a base class of your own and methods declared in extensions included, and the list follows saved changes. With an earlier Xcode the Testing view finds classes declared directly on `XCTestCase` in a folder named after the test target.
+- **Every test in the project** (Xcode 27 and later): SourceKit-LSP lists each XCTest class and method of the test targets, classes on a base class of your own and methods declared in extensions included, and the list follows saved changes. With Xcode 27.2 and later it lists Swift Testing's suites and tests too, under their display names. With an earlier Xcode the Testing view finds classes declared directly on `XCTestCase` in a folder named after the test target.
+- **Live results** (Xcode 27.2 and later, on a simulator or My Mac): each test's result appears as it ends, Swift Testing's included, read from `xcodebuild`'s result stream. A failure's message is placed at its line, a known issue passes, a disabled test is skipped, and a parameterized test fails if one of its arguments does. A test the list doesn't show, such as a method a subclass inherits, is added when the run reports it.
 
 - **Run, Debug, and Coverage** profiles in the Testing sidebar, powered by `xcodebuild test`.
 - **Test debugging with breakpoints** — the Debug profile builds for testing, arms an LLDB DAP attach, then runs `test-without-building` so the debugger catches the test host as it launches: by process id on simulators, by name with `--waitfor` on physical devices. Tests on My Mac run without a debugger.
 - **Code coverage** — the Coverage profile enables `xcodebuild -enableCodeCoverage`, then parses the xcresult via `xcrun xccov` to show per-file percentages and per-line green/red gutter annotations.
-- **Test results** in the Testing sidebar with pass/fail status, durations, and assertion failure messages with source locations.
+- **Test results** in the Testing sidebar with pass/fail/skip status, durations, and failure messages with source locations. Runs on a physical device and with an earlier Xcode read XCTest's console output only, so Swift Testing results don't show there.
 
 ### Keyboard Shortcuts
 

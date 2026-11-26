@@ -67,6 +67,12 @@
  *   never the scan's or an empty one, and a refresh with a changed answer brings exactly one more request;
  * - a run of one class, whose command the harness answers with recorded console lines, holds the discovery a refresh
  *   brings until the run's end;
+ * - with scripts/fixtures/testing-view/Results.swift added, a run of the target whose command the harness answers with
+ *   a recorded run's console lines and result stream (results.console.txt, results.stream, written in steps):
+ *   - Swift Testing's results land on their items as the stream goes, a failure's message at its line;
+ *   - the method a subclass inherits is created under it;
+ *   - XCTest's failure is settled once, by the console;
+ *   - the run makes nothing under the real derived data;
  * - a restart that cuts a request gives the new server's tree;
  * - a start that fails gives the scan's.
  *
@@ -1365,6 +1371,11 @@ const TESTS_OUTLINE = [
     'VSXcodeCheckTests/DerivedCase/testInExtension | testInExtension()',
     'VSXcodeCheckTests/OnSandbox | OnSandbox',
     'VSXcodeCheckTests/OnSandbox/testOnSandbox | testOnSandbox()',
+    // Swift Testing's, listed with Xcode 27.2 and later, whose result stream a run reads.
+    'VSXcodeCheckTests/DiscoverySuite | DiscoverySuite',
+    'VSXcodeCheckTests/DiscoverySuite/plain() | plain()',
+    'VSXcodeCheckTests/DiscoverySuite/parameterized(value:) | Named display',
+    'VSXcodeCheckTests/freeFunction() | freeFunction()',
     'VSXcodeCheckTests/KitTests | KitTests',
     'VSXcodeCheckTests/KitTests/testShout | testShout()'
 ];
@@ -1451,6 +1462,67 @@ function testingView() {
         && events(restarted, 'starting').length === 1,
     'a restart cuts the request; the new server is asked, and the tree is its own, never the scan\'s',
     `${asked(slow, restarted).length} asked; ${lastTree(slow, restarted).length} item(s)`);
+
+    // A run of the whole target with Results.swift in it: the answered command prints a recorded run's console lines over
+    // 3 s and writes that run's result stream in six steps over the same time, as xcodebuild writes it.
+    workspace = withTests();
+    workspace.write('Tests/Results.swift', fs.readFileSync(path.join(TESTING_VIEW, 'Results.swift'), 'utf8'));
+    const rootUrl = require('url').pathToFileURL(workspace.root).href;
+    const recordedLines = fs.readFileSync(path.join(TESTING_VIEW, 'results.console.txt'), 'utf8').split('\n').filter(Boolean)
+        .map((line) => line.split('/WORKSPACE').join(workspace.root));
+    const recordedStream = fs.readFileSync(path.join(TESTING_VIEW, 'results.stream'), 'utf8').split('file:///WORKSPACE').join(rootUrl);
+    const schemeFolder = path.join(derivedDataBasePath(), FIXTURE_SCHEME);
+    const schemeFolderBefore = fs.existsSync(schemeFolder);
+    const [, whole] = runSteps(workspace, [
+        { ...STARTED, resolveTestsAfterMs: 0, untilLog: LISTED },
+        { kind: 'tests', run: ['VSXcodeCheckTests'], untilLog: '\\[tests\\] the run ended' }
+    ], tests({
+        workspaceTests: JSON.parse(fs.readFileSync(path.join(TESTING_VIEW, 'workspace-tests-results.json'), 'utf8')),
+        // The console's lines in the first 1.2 s, the stream's steps over 3 s: XCTest's lines come first, as with xcodebuild.
+        testRunOutput: { lines: recordedLines, ms: 3000, linesMs: 1200, stream: recordedStream, streamSteps: 6 }
+    }));
+    noCrash([whole], 'a run of the target read from its result stream');
+    const T = 'VSXcodeCheckTests';
+    const runEvents = (whole.events || []).filter((event) => event.type === 'test-run');
+    const finalState = (id) => runEvents.filter((event) => event.id === id && event.what !== 'enqueued' && event.what !== 'started').map((event) => event.what).pop();
+    const failures = (id) => runEvents.filter((event) => event.id === id && event.what === 'failed');
+    const messagesOf = (id) => failures(id).flatMap((event) => event.messages || []);
+    const resultsText = fs.readFileSync(path.join(TESTING_VIEW, 'Results.swift'), 'utf8');
+    const lineOf = (needle) => resultsText.split('\n').findIndex((line) => line.includes(needle));
+    const wanted = {
+        [`${T}/FailingSuite/failing()`]: 'failed', [`${T}/FailingSuite/passing()`]: 'passed', [`${T}/FailingSuite/cases(value:)`]: 'failed',
+        [`${T}/FailingSuite/disabledOne()`]: 'skipped', [`${T}/FailingSuite/knownIssue()`]: 'passed', [`${T}/FailingSuite/Nested/deep()`]: 'passed',
+        [`${T}/FailingSuite/Nested/innerFails()`]: 'failed', [`${T}/freeFails()`]: 'failed', [`${T}/DiscoverySuite/parameterized(value:)`]: 'passed',
+        [`${T}/FailingCase/testSkipped`]: 'skipped', [`${T}/FailingCase/testFails`]: 'failed'
+    };
+    const wrong = Object.entries(wanted).filter(([id, state]) => finalState(id) !== state).map(([id, state]) => `${id}: ${finalState(id) || 'none'}, not ${state}`);
+    const added = (whole.events || []).filter((event) => event.type === 'test item added');
+    report(wrong.length === 0 && !added.some((event) => event.id.includes('FailingSuite')),
+        "Swift Testing's results land on their listed items: a known issue passes, a disabled test is skipped, a failure in a nested suite fails",
+        wrong.join(' | '));
+    const failingMessage = messagesOf(`${T}/FailingSuite/failing()`).find((message) => message.file !== undefined);
+    report(Boolean(failingMessage && path.basename(failingMessage.file) === 'Results.swift' && failingMessage.line === lineOf('func failing()'))
+        && messagesOf(`${T}/FailingSuite/cases(value:)`).some((message) => message.line === lineOf('func cases(value: Int)')),
+    "a failure's message is placed at its line, and a parameterized test fails for its one failing argument",
+    failingMessage ? `${path.basename(failingMessage.file || '')}:${failingMessage.line}` : 'no message with a place');
+    report(added.length === 1 && added[0].id === `${T}/DerivedCase/testInheritedFromBase` && added[0].parent === `${T}/DerivedCase` && finalState(added[0].id) === 'passed',
+        'the one test the tree lacked, a method DerivedCase inherits, is created under its class and passes', added.map((event) => `${event.id} under ${event.parent}`).join(', '));
+    report(failures(`${T}/FailingCase/testFails`).length === 1 && messagesOf(`${T}/FailingCase/testFails`).length === 1
+        && path.basename(messagesOf(`${T}/FailingCase/testFails`)[0].file || '') === 'Results.swift',
+    "XCTest's failure is settled once, by the console, with its one message; the stream's issue for it is dropped",
+    `${failures(`${T}/FailingCase/testFails`).length} failure(s), ${messagesOf(`${T}/FailingCase/testFails`).length} message(s)`);
+    const steps = (whole.events || []).filter((event) => event.type === 'stream step');
+    const lastStep = steps[steps.length - 1];
+    const exited = (whole.events || []).find((event) => event.type === 'answered exit');
+    const firstFromStream = runEvents.find((event) => event.id === `${T}/FailingSuite/passing()` && event.what === 'passed');
+    report(Boolean(firstFromStream && lastStep && exited && firstFromStream.at < lastStep.at && firstFromStream.at < exited.at),
+        'a result the stream settles lands while the run goes, before its last step and before the process exits',
+        firstFromStream && lastStep && exited ? `${lastStep.at - firstFromStream.at} ms before the last step, ${exited.at - firstFromStream.at} ms before the exit` : `${steps.length} step(s)`);
+    report((whole.log || []).some((line) => /\[tests\] the run ended: \d+ passed, \d+ failed, \d+ skipped/.test(line)),
+        'the log says how the run ended', ((whole.log || []).find((line) => /the run ended/.test(line)) || 'no line').replace(/^.*\[tests\] /, ''));
+    report(schemeFolderBefore || !fs.existsSync(schemeFolder),
+        "the run makes no folder of the fixture's scheme under ~/Library/Developer/VSCode/DerivedData",
+        schemeFolderBefore ? 'the folder was there before the run: not judged' : '');
 
     // A start that fails: the scan answers, which finds nothing here (it looks in a folder named after the target).
     workspace = withTests();

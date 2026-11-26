@@ -55,7 +55,9 @@
  * the project, target and scheme stay, the log says so once, and a stored My Mac or physical device is left alone.
  *
  * The Testing view in package mode, on the storyboard fixture's two test targets: resolved as the window opens, it
- * lists the scan's tree under each target, and the log says the tests come from a scan.
+ * lists the scan's tree under each target, and the log says the tests come from a scan. On a copy of the background-build
+ * fixture, whose tests the scan doesn't find, a run of the target answered with a recorded run's console lines and
+ * result stream creates every test the stream reports under the target, its suites and classes, with their states.
  *
  * Usage: npm run test:swiftpm-project [-- <part of a scenario's name> …]
  */
@@ -160,6 +162,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync, spawnSync } = require('child_process');
+const { pathToFileURL } = require('url');
 const { runSteps, hashFiles, changedFiles, SYNC_WATCHERS } = require('./lib/extension-harness.js');
 const { writeXcrunShim, shimEnvironment } = require('./lib/xcrun-shim.js');
 
@@ -324,6 +327,20 @@ function makeWorkspace(kind) {
         write('StoryboardSample/AppDelegate.swift', 'import UIKit\n\n@main\nclass AppDelegate: UIResponder, UIApplicationDelegate {}\n');
         write('StoryboardSampleTests/HostedTests.swift', 'import XCTest\n\nfinal class HostedTests: XCTestCase {\n    func testHosted() {}\n}\n');
         write('StoryboardSampleUITests/UITests.swift', 'import XCTest\n\nfinal class UITests: XCTestCase {\n    func testUI() {}\n}\n');
+        write('.vscode/.swift-format', '{\n    "version": 1,\n    "lineLength": 120\n}\n');
+    } else if (kind === 'background-build') {
+        // The check projects' fixture, its build's waits pointed at paths that are never there, with the Testing view's
+        // two test files: its tests are in `Tests/`, where package mode's scan never looks for `VSXcodeCheckTests`.
+        const fixture = path.join(FIXTURES, 'background-build');
+        write('VSXcodeCheck.xcodeproj/project.xcproj', fs.readFileSync(path.join(fixture, 'VSXcodeCheck.xcproj.txt'), 'utf8')
+            .split('__WAIT_MARKER__').join(path.join(root, 'no-wait')).split('__WAIT_AFTER_MARKER__').join(path.join(root, 'no-wait-after')));
+        const sources = {
+            ...JSON.parse(fs.readFileSync(path.join(FIXTURES, 'build-server', 'sources.json'), 'utf8')).files,
+            ...JSON.parse(fs.readFileSync(path.join(fixture, 'sources.json'), 'utf8')).files
+        };
+        for (const [relative, text] of Object.entries(sources)) { write(relative, text); }
+        write('Tests/Discovery.swift', fs.readFileSync(path.join(FIXTURES, 'testing-view', 'Discovery.swift'), 'utf8'));
+        write('Tests/Results.swift', fs.readFileSync(path.join(FIXTURES, 'testing-view', 'Results.swift'), 'utf8'));
         write('.vscode/.swift-format', '{\n    "version": 1,\n    "lineLength": 120\n}\n');
     } else if (kind === 'file-sync') {
         // test:file-sync's project, with a Swift file and a Core Data model in its target folders that it doesn't list.
@@ -2208,6 +2225,38 @@ const SCENARIOS = [
             expect.that(listed.length >= 1 && listed.every((line) => /lists 2 test\(s\) in 2 class\(es\) of 2 target\(s\), from a scan of the targets' folders$/.test(line)),
                 `the log: ${listed.join(' | ') || 'no [tests] line'}`);
             return { problems: expect.problems, logs: [first, second] };
+        }
+    },
+    {
+        name: 'the Testing view in package mode: a run of a target the scan finds nothing in creates what the result stream reports',
+        run() {
+            const expect = expectations('Testing view run');
+            const workspace = makeWorkspace('background-build');
+            const fixture = path.join(FIXTURES, 'testing-view');
+            const lines = fs.readFileSync(path.join(fixture, 'results.console.txt'), 'utf8').split('\n').filter(Boolean)
+                .map((line) => line.split('/WORKSPACE').join(workspace.root));
+            const stream = fs.readFileSync(path.join(fixture, 'results.stream'), 'utf8').split('file:///WORKSPACE').join(pathToFileURL(workspace.root).href);
+            const [first] = runPackage(workspace, [{ kind: 'activate' }]);
+            checkNoCrash(first, expect);
+            const [, ran] = runPackage(workspace, [
+                { kind: 'activate', resolveTestsAfterMs: 0, untilLog: '\\[tests\\] the Testing view lists' },
+                { kind: 'tests', run: ['VSXcodeCheckTests'], untilLog: '\\[tests\\] the run ended' }
+            ], { languageClient: { testRunOutput: { lines, ms: 3000, linesMs: 1200, stream, streamSteps: 6 } } });
+            checkNoCrash(ran, expect);
+            const added = of(ran, 'test item added');
+            const T = 'VSXcodeCheckTests';
+            const addedUnder = (id, parent) => added.some((event) => event.id === id && event.parent === parent);
+            const states = of(ran, 'test-run');
+            const finalState = (id) => states.filter((event) => event.id === id && !['enqueued', 'started'].includes(event.what)).map((event) => event.what).pop();
+            expect.that(addedUnder(`${T}/FailingSuite`, T) && addedUnder(`${T}/FailingSuite/Nested`, `${T}/FailingSuite`)
+                && addedUnder(`${T}/FailingSuite/Nested/innerFails()`, `${T}/FailingSuite/Nested`) && addedUnder(`${T}/freeFails()`, T)
+                && addedUnder(`${T}/FailingCase/testFails`, `${T}/FailingCase`),
+            `Swift Testing's and XCTest's tests are created under the target and their suites or classes: ${added.length} item(s)`);
+            expect.that(finalState(`${T}/FailingSuite/Nested/innerFails()`) === 'failed' && finalState(`${T}/freeFails()`) === 'failed'
+                && finalState(`${T}/DiscoverySuite/parameterized(value:)`) === 'passed' && finalState(`${T}/FailingCase/testSkipped`) === 'skipped',
+            `and they get their states: ${['FailingSuite/Nested/innerFails()', 'freeFails()', 'DiscoverySuite/parameterized(value:)', 'FailingCase/testSkipped'].map((id) => `${id} ${finalState(`${T}/${id}`)}`).join(', ')}`);
+            expect.that((ran.log || []).some((line) => /\[tests\] the run ended: \d+ passed, \d+ failed, \d+ skipped/.test(line)), 'the run\'s end is logged');
+            return { problems: expect.problems, logs: [first, ran] };
         }
     },
     {

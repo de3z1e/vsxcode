@@ -37,7 +37,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   target's files, the offer to remove a generated package, that an open adds no file to the project while Sync
   Project Files does, and the build configuration choice (picked among the project's own, stored with the product
   name it builds, kept by the wizard, replaced when the project drops it, a rename of its bundle id told apart from a
-  pick), and the Testing view's scan in package mode. Requires a full Xcode, since activation runs
+  pick), and the Testing view in package mode (the scan, and a run whose recorded result stream creates the tests it
+  reports). Requires a full Xcode, since activation runs
   `xcodebuild -list` and lists simulators (one scenario needs an available iOS simulator), and Xcode 27.2 or later for
   the JSON cases. The full description is in `scripts/swiftpm-project-check.js`.
 - `npm run test:sidebar` — Check that the sidebar's Swift Language Version row and the commands acting on the
@@ -116,19 +117,22 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   with real `xcodebuild` runs for the editor's builds (also in Release, for a simulator, a device and the Mac), Xcode's
   own arguments, the modules VSXcode makes, the scheme for the file in front, the entries beside the Swift extension, the commands that turn that extension's server
   off and on beside a root `Package.swift`, and the Testing view (when it asks SourceKit-LSP for the tests, through the
-  stand-in, and that a test run holds discovery, with the run's command answered by recorded lines). Its removal of unused editor folders and its
+  stand-in, that a test run holds discovery, and a run whose command is answered by a recorded run's console lines and
+  result stream, read as it goes). Its removal of unused editor folders and its
   Clean DerivedData cases run under the real home: it says at its end how many folders it removed there, and leaves
   the Clean DerivedData cases out when a folder of the fixture's scheme already exists under
   `~/Library/Developer/VSCode/DerivedData`. Requires a full Xcode with Swift 6.4 or later. The full description is in
   `scripts/language-support-check.js`.
-- `npm run test:testing-view` — Check the Testing view's tree (`src/utils/testTree.ts`): from SourceKit-LSP's
-  recorded answer (`scripts/fixtures/testing-view/workspace-tests.json`), shared test files, the scan of package mode
-  and when discoveries run, with no Xcode; then Xcode's SourceKit-LSP against VSXcode's build server on a copy of the
-  background-build fixture (the `test` tag, the server's first refresh, the answer against the recording, a refresh
-  after a test file joins), and the tree's ids run by `xcodebuild` on an iOS 27+ simulator (skipped without one).
-  `npm run test:testing-view -- --update` records the answer again — review that diff. Requires a full Xcode with
-  Swift 6.4 or later for the live parts; **re-run after every Xcode upgrade**. The full description is in
-  `scripts/testing-view-check.js`.
+- `npm run test:testing-view` — Check the Testing view's tree (`src/utils/testTree.ts`) and a run's results
+  (`src/utils/testResultStream.ts`). With no Xcode: the trees of SourceKit-LSP's recorded answers
+  (`scripts/fixtures/testing-view/workspace-tests*.json`, Swift Testing and a nested suite among them), shared test
+  files, the scan of package mode, when discoveries run, the gate on the Xcode version, and the result stream's reader
+  and `RunResults` over a recorded run (`results.stream`, `results.console.txt`). Then Xcode's SourceKit-LSP against
+  VSXcode's build server on a copy of the background-build fixture (the `test` tag, the server's first refresh, the
+  answers against the recordings, a refresh after a test file joins), and on an iOS 27+ simulator the tree's ids run by
+  `xcodebuild` and a run of the whole target with the result stream (skipped without one). `npm run test:testing-view
+  -- --update` records the answers and the run again — review that diff. Requires a full Xcode with Swift 6.4 or later
+  for the live parts; **re-run after every Xcode upgrade**. The full description is in `scripts/testing-view-check.js`.
 
 No test framework or linter is configured; the checks are plain Node scripts.
 
@@ -195,7 +199,7 @@ Each subsystem's design note (its rules, measurements, known limits and the chec
 - **Auto-sync (project file → Package.swift)**: FileSystemWatchers on `*.pbxproj` and `*.xcproj` trigger silent Package.swift regeneration in package mode (not over a kept manifest, below), and a refresh of the build graph in in-memory mode
 - **Task chaining**: build-install completion triggers run-and-debug; debug session end kills debugserver
 - **swift-format**: Auto-detects binary, discovers workspace/project config files, format-on-save via DocumentFormattingEditProvider, webview UI for rule configuration in sidebar
-- **XCTest integration**: the Testing view lists every XCTest class and method SourceKit-LSP finds in the test targets (in-memory mode; package mode scans the targets' folders), under target nodes whose ids `-only-testing:` takes; runs via xcodebuild, parses XCTest's console lines, xccov code coverage
+- **XCTest and Swift Testing integration**: the Testing view lists every test SourceKit-LSP finds in the test targets (in-memory mode; Swift Testing with Xcode 27.2+; package mode scans the targets' folders), under target nodes whose ids `-only-testing:` takes; runs via xcodebuild, reads each test's result as it ends from xcodebuild's result stream (simulator and Mac, Xcode 27.2+) beside XCTest's console lines, xccov code coverage
 - **Diff view**: Shows current vs generated Package.swift before overwriting
 - **Agent guide link**: the Xcode Build view's **Copy Prompt for AI Agent** title button (✨) copies a one-line prompt any AI agent can act on. It links `docs/AGENT_README.md` as raw GitHub content at the tag `v<version>` of the installed extension, with the version and repository read from `context.extension.packageJSON` when clicked. It also names the selected project and scheme, which live in workspace state where an agent can't see them. It writes nothing to the workspace. The link works only for versions published with `npm run release`, which creates the tag
 

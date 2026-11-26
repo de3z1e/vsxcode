@@ -2,16 +2,22 @@
 paths:
   - "src/providers/testController.ts"
   - "src/utils/testTree.ts"
+  - "src/utils/testResultStream.ts"
   - "scripts/testing-view-check.js"
   - "scripts/fixtures/testing-view/**"
 ---
 
-- **The Testing view**: `providers/testController.ts` is the `vscode.TestController` ("Xcode Tests"). Its tree is target → class → method in both language modes, and every id is xcodebuild's identifier, which `-only-testing:` takes as it is: `Target`, `Target/Class`, `Target/Class/method`. `utils/testTree.ts` (no `vscode`) builds the tree as plain nodes, maps an XCTest console line to its item, and schedules discoveries; the controller turns the nodes into test items. Pinned by `npm run test:testing-view` (and, through the activation harness, `npm run test:language-support`, `npm run test:swiftpm-project` and `npm run test:editor`).
+- **The Testing view**: `providers/testController.ts` is the `vscode.TestController` ("Xcode Tests").
+  - Its tree is target → class or suite → test in both language modes, and every id is xcodebuild's identifier, which `-only-testing:` takes as it is: `Target`, `Target/Class`, `Target/Class/method`. A Swift Testing test keeps its parentheses and argument labels (`Target/Suite/Nested/test()`, `Target/free()`): without them xcodebuild runs nothing and exits 0 (measured).
+  - `utils/testTree.ts` (no `vscode`) builds the tree as plain nodes, each with its `kind` (target, class, suite, test), maps an XCTest console line to its item, and schedules discoveries.
+  - `utils/testResultStream.ts` (no `vscode`) reads a run's result stream and decides the run's states.
+  - The controller turns nodes into test items and applies the decisions. Pinned by `npm run test:testing-view` (and, through the activation harness, `npm run test:language-support`, `npm run test:swiftpm-project` and `npm run test:editor`).
 - **Where the tests come from**:
   - In in-memory mode SourceKit-LSP lists them (`workspace/tests`, through VSXcode's own client: `LanguageSupport.workspaceTests()`). The build server tags the project's test targets `test`. Without the tag Xcode 27.2's SourceKit-LSP lists no tests at all, and with it, measured, nothing else changes: the same targets are prepared, the same index is written, and the first diagnostics come as fast.
   - Its answer holds every class SourceKit-LSP finds: on a base class of the project's own, with methods declared in extensions merged into their class, and a class without tests kept as a leaf. On a 2,080-test project it lists all of them, where the scan found 16.
   - `testTreeFromSourceKit` takes the module from the item's id (`<module>.<Class>/<method>()`, the longest test-target module name that fits). It places the item under every test target whose sources hold its file, as the graph gives them before a shared file is kept by one holder (`computeModel` keeps them as `heldTestTargets`). An item whose file no target holds goes under the targets of its module. So a file two test targets hold is listed under both, and doesn't move when the keeper does.
   - XCTest's `()` is dropped from method ids; xcodebuild takes both forms (measured).
+  - **Swift Testing**: with Xcode 27.2 or later (`resultStreamMeasured` in `xcodeToolchain.ts`, the Xcode whose stream is measured; false for an unknown version), the tree also holds Swift Testing's suites, nested suites (child items in SourceKit-LSP's answer, walked to every level), tests and free test functions, labelled with their display names. Below 27.2 it holds XCTest alone, so no Xcode lists tests whose results can't arrive.
   - In package mode, and where no server answers (a start that failed), the scan of today answers (`scanTestFiles`). It looks in a folder named after the target, finds classes declared directly on `XCTestCase`, and counts every `func test…()` written between one such class and the next to the first. `test:testing-view` pins that output, misplaced methods included.
 - **When it discovers** (`DiscoveryQueue`):
   - **Explicitly**: VS Code resolves the root (read in VS Code 1.145.2: only for the Testing view's tree and its chat tool, never for an editor's gutter decorations or the run-tests-in-file commands), and the view's refresh button.
@@ -24,11 +30,25 @@ paths:
   - So `workspaceTests()` waits for that first refresh, at most `TESTS_READY_CAP_MS` (30 s), and a server the library starts again lists anew.
   - The source waits for the setup to settle the language mode (`languageModeSettled` in `extension.ts`): a resolve that comes as the window opens doesn't get the scan.
   - `'stopped'` (a restart cut the request) makes the controller ask again, which awaits the new start. An answer of undefined gives the scan unless the tree already came from SourceKit-LSP in this window: after a crash the restarted server refreshes once it has listed the tests.
-- **Runs**: Run All passes one `-only-testing:Target/Class` per class the view lists; a target node runs its whole target. A console line `-[Module.Class method]` finds its item through `consoleTestId`, which takes the module's targets from the source (the scan: module = target name), the first by name whose tree holds the id. Coverage leaves out the files of the scanned test targets' folders, as before (`loadTestTargets` runs on both paths).
+- **Runs' results**: with the gate, a run on a simulator or the Mac (both measured) passes `-resultStreamPath`, which xcodebuild refuses without `-resultBundlePath`. Run, Debug's `test-without-building` and Coverage all pass it.
+  - **The bundle** goes where xcodebuild puts one by itself (`$HOME/Library/Developer/VSCode/DerivedData/<scheme>/Logs/Test/Test-<scheme>-<stamp>.xcresult`; xcodebuild makes the folders), and Coverage keeps its `coverage.xcresult`.
+  - **The stream file** must exist before the run (a missing one: exit 64). It lies in a private folder under the system temp folder, removed after the run, so VSXcode makes nothing under the derived data.
+  - **Reading**: the controller reads on from the last offset every 250 ms and once more at the end; a stream is mostly log events, 150–200 KB for 5 to 8 tests. `ResultStreamReader` splits the concatenated typed-JSON objects from bytes cut anywhere into `started`, `finished` (target and path from the percent-decoded URL, without `?args=`), and `issue` (severity `testFailure` only, its name normalized: `-[S t(l:)]` and `S.t()` both give `S/t()`, a nested suite's `Inner.t()` gives `Inner/t()`; its file, and the 0-based line).
+  - **`RunResults`** folds those events and XCTest's console lines (including the `skipped` line of an `XCTSkip`) into decisions. Each test is started once and settled once, by whichever source comes first.
+    - `started` matches an item whose id ends with `/` and the identifier, as given or without `()` (the event doesn't say which kind).
+    - `finished`: `Success` and `Expected Failure` (a known issue) pass, `Skipped` skips, `Failure` fails. A parameterized test's arguments combine, and a failure is never turned back into a pass.
+    - A test the tree lacks is created with its missing parents, labelled with its path's last segment: a method a subclass inherits, a Swift Testing test in package mode, where the scan lists none.
+    - An issue goes to the test that failed last by the stream whose path ends with its name, and VS Code appends its message (`failed()` again). For a test the console settled it is dropped, since the console's failure line already carries the message. Otherwise it goes to the output, and a stream failure still without a message at the end gets "Test failed".
+  - **The end**: unreported leaves are skipped, and the run logs `[tests] the run ended: N passed, M failed, K skipped`.
+  - **On a physical device** a run reads no stream (not measured, and a signed device run is the user's to allow). The run's output and the log say so, and its Swift Testing tests end skipped.
+- **Runs**: Run All passes one `-only-testing:Target/Class` (or `Target/Suite`, `Target/free()`) per node the view lists under its targets; a target node runs its whole target. A console line `-[Module.Class method]` finds its item through `consoleTestId`, which takes the module's targets from the source (the scan: module = target name), the first by name whose tree holds the id. Coverage leaves out the files of the scanned test targets' folders, as before (`loadTestTargets` runs on both paths).
 - **Known limits**:
-  - A method a subclass inherits is listed under its base class only: SourceKit-LSP lists it there, while xcodebuild runs it under each subclass too. Its console lines under the subclass reach no item.
+  - A method a subclass inherits is listed under its base class only: SourceKit-LSP lists it there, while xcodebuild runs it under each subclass too. A run's stream creates it under the subclass, until the next discovery.
+  - Items created during a run don't survive the next discovery; the next run brings them back.
+  - A parameterized test is one item; the stream names its arguments only by hash.
+  - Where two failed tests share the name an issue gives (two suites with the same innermost name), the one that failed last takes the message. Issues can come batched after several tests.
+  - Xcodes before 27.2 have no stream and no Swift Testing items. A physical device's run has no stream, nor Xcode 26's, which isn't measured.
   - The tree follows saved files, not unsaved edits (no `textDocument/tests`).
-  - Swift Testing tests are left out of the tree, and a run doesn't read their results.
   - A test target outside the selected scheme is listed, and running it fails as before.
   - Without a stored selection a discovery does nothing, as before: a first open lists tests once the server's first refresh comes (in-memory mode) or the view is refreshed.
   - Package mode keeps the scan's misses.

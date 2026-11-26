@@ -55,7 +55,11 @@
  * `refreshAfterMs` into the run. `resolveTestsAfterMs` on an `activate` step resolves the root that long after
  * `activate()` was called. With `languageClient.testRunOutput: { lines, ms }`, the shell command of a test run (one that
  * runs `xcodebuild` with `test` or `test-without-building`) prints those lines over that time instead of running: no
- * xcodebuild, no simulator, no window.
+ * xcodebuild, no simulator, no window; with `linesMs` the lines come in that first part of the time. With `stream` (a
+ * recorded result stream's text) it also writes that text, in
+ * `streamSteps` steps over the same time, to the file the command names after `-resultStreamPath`, as xcodebuild writes
+ * its stream; each step is recorded (`stream step`), and the answered process's exit (`answered exit`). An item added to
+ * the tree during a run is recorded (`test item added`), and a failure's messages with the line each is placed at.
  *
  * Settings: `getConfiguration(…).get` gives the value the fixture's `.vscode/settings.json` holds, else the fallback;
  * an `update` is recorded with its value, or as a removal, with its target (`workspace`, `user` or `folder`), with
@@ -413,7 +417,11 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                 for (const item of items) { map.set(item.id, item); item.parent = owner; }
                 if (!owner) { record('tests', { tree: outlineOf(collection), at: Date.now() }); }
             },
-            add(item) { map.set(item.id, item); item.parent = owner; },
+            add(item) {
+                map.set(item.id, item);
+                item.parent = owner;
+                record('test item added', { id: item.id, label: item.label, parent: owner ? owner.id : undefined, at: Date.now() });
+            },
             delete(id) { map.delete(id); },
             get(id) { return map.get(id); },
             forEach(callback) { for (const item of [...map.values()]) { callback(item, collection); } },
@@ -440,8 +448,14 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                 },
                 createTestRun: () => {
                     const state = (what) => (item) => record('test-run', { what, id: item && item.id, at: Date.now() });
+                    const messagesOf = (messages) => (Array.isArray(messages) ? messages : [messages]).filter(Boolean).map((message) => ({
+                        text: String(message.message),
+                        file: message.location && message.location.uri ? message.location.uri.fsPath : undefined,
+                        line: message.location && message.location.range ? message.location.range.line : undefined
+                    }));
                     return {
-                        enqueued: state('enqueued'), started: state('started'), passed: state('passed'), failed: state('failed'),
+                        enqueued: state('enqueued'), started: state('started'), passed: state('passed'),
+                        failed: (item, messages) => record('test-run', { what: 'failed', id: item && item.id, at: Date.now(), messages: messagesOf(messages) }),
                         skipped: state('skipped'), errored: state('errored'), appendOutput: () => undefined, addCoverage: () => undefined,
                         end: () => record('test-run', { what: 'end', at: Date.now() })
                     };
@@ -453,6 +467,17 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
         }
     };
     api.TestRunProfileKind = { Run: 1, Debug: 2, Coverage: 3 };
+    // A test's message and where it is placed, read back by the run's record; anything else they are asked for is the
+    // catch-all's, as before.
+    const keeping = (name, fields) => class {
+        constructor(...values) {
+            fields.forEach((field, index) => { this[field] = values[index]; });
+            return new Proxy(this, { get: (target, prop) => (prop in target ? target[prop] : universal(`${name}.${String(prop)}`)) });
+        }
+    };
+    api.TestMessage = keeping('TestMessage', ['message']);
+    api.Location = keeping('Location', ['uri', 'range']);
+    api.Position = keeping('Position', ['line', 'character']);
     /** Resolves the Testing view's root as VS Code does when the view shows it, recording when that was asked and when it settled. */
     const resolveTests = async () => {
         record('tests resolve', { at: Date.now() });
@@ -543,9 +568,30 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
             record('shell', { commandLine: String(args[1]), developerDir: environment ? environment.DEVELOPER_DIR : undefined });
             if (answeredTestRun && /\bxcodebuild\b/.test(args[1]) && /\s(test|test-without-building)(\s|$)/.test(args[1])) {
                 // A test run answered by recorded console lines over the given time: nothing boots, builds or opens a window.
-                const pause = (answeredTestRun.ms / 1000 / Math.max(1, answeredTestRun.lines.length)).toFixed(3);
-                const script = answeredTestRun.lines.map((line) => `printf '%s\\n' '${line.replace(/'/g, "'\\''")}'; sleep ${pause}`).join('; ');
-                return spawnProcess.call(this, '/bin/sh', ['-c', script], ...rest);
+                // The console's lines over `linesMs` (all the run's time unless given), and the process lives the run's whole time.
+                const linesMs = Math.min(answeredTestRun.linesMs || answeredTestRun.ms, answeredTestRun.ms);
+                const pause = (linesMs / 1000 / Math.max(1, answeredTestRun.lines.length)).toFixed(3);
+                const remainder = ((answeredTestRun.ms - linesMs) / 1000).toFixed(3);
+                const script = [...answeredTestRun.lines.map((line) => `printf '%s\\n' '${line.replace(/'/g, "'\\''")}'; sleep ${pause}`), `sleep ${remainder}`].join('; ');
+                // The recorded stream, written in steps over the run's time to the file the command names, as xcodebuild does.
+                const streamPath = (/-resultStreamPath "([^"]+)"/.exec(args[1]) || [])[1];
+                if (answeredTestRun.stream && streamPath) {
+                    const steps = answeredTestRun.streamSteps || 6;
+                    const size = Math.ceil(answeredTestRun.stream.length / steps);
+                    for (let step = 0; step < steps; step++) {
+                        setTimeout(() => {
+                            try {
+                                fs.appendFileSync(streamPath, answeredTestRun.stream.slice(step * size, (step + 1) * size));
+                                record('stream step', { step: step + 1, of: steps, at: Date.now() });
+                            } catch (error) {
+                                record('stream step', { step: step + 1, of: steps, error: String(error), at: Date.now() });
+                            }
+                        }, Math.round((answeredTestRun.ms * (step + 1)) / (steps + 1)));
+                    }
+                }
+                const answered = spawnProcess.call(this, '/bin/sh', ['-c', script], ...rest);
+                answered.on('exit', () => record('answered exit', { at: Date.now() }));
+                return answered;
             }
         }
         return spawnProcess.call(this, command, args, ...rest);

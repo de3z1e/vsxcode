@@ -44,6 +44,12 @@ export function needsNewerXcodeForJSON(toolchain: Pick<XcodeToolchain, 'version'
     return toolchain.version !== null && toolchain.version.major < 27;
 }
 
+/** Whether runs read the result stream and Swift Testing is listed: only Xcode 27.2+, the one measured (unknown: false). */
+export function resultStreamMeasured(toolchain: Pick<XcodeToolchain, 'version'>): boolean {
+    const version = toolchain.version;
+    return version !== null && (version.major > 27 || (version.major === 27 && version.minor >= 2));
+}
+
 const DEVELOPER_SUFFIX = `${path.sep}Contents${path.sep}Developer`;
 /** Xcode 27 replaced Simulator.app with Device Hub. */
 const DEVICE_HUB_MIN_MAJOR = 27;

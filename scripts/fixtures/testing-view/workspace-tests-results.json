@@ -1,0 +1,598 @@
+[
+  {
+    "children": [],
+    "disabled": false,
+    "id": "VSXcodeCheckTests.SandboxBase",
+    "label": "SandboxBase",
+    "location": {
+      "range": {
+        "end": {
+          "character": 32,
+          "line": 7
+        },
+        "start": {
+          "character": 0,
+          "line": 7
+        }
+      },
+      "uri": "file:///WORKSPACE/Tests/Discovery.swift"
+    },
+    "style": "XCTest",
+    "tags": []
+  },
+  {
+    "children": [
+      {
+        "children": [],
+        "disabled": false,
+        "id": "VSXcodeCheckTests.BaseWithTest/testInheritedFromBase()",
+        "label": "testInheritedFromBase()",
+        "location": {
+          "range": {
+            "end": {
+              "character": 35,
+              "line": 10
+            },
+            "start": {
+              "character": 4,
+              "line": 10
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/Discovery.swift"
+        },
+        "style": "XCTest",
+        "tags": []
+      }
+    ],
+    "disabled": false,
+    "id": "VSXcodeCheckTests.BaseWithTest",
+    "label": "BaseWithTest",
+    "location": {
+      "range": {
+        "end": {
+          "character": 1,
+          "line": 11
+        },
+        "start": {
+          "character": 0,
+          "line": 9
+        }
+      },
+      "uri": "file:///WORKSPACE/Tests/Discovery.swift"
+    },
+    "style": "XCTest",
+    "tags": []
+  },
+  {
+    "children": [
+      {
+        "children": [],
+        "disabled": false,
+        "id": "VSXcodeCheckTests.DerivedCase/testOwn()",
+        "label": "testOwn()",
+        "location": {
+          "range": {
+            "end": {
+              "character": 21,
+              "line": 14
+            },
+            "start": {
+              "character": 4,
+              "line": 14
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/Discovery.swift"
+        },
+        "style": "XCTest",
+        "tags": []
+      },
+      {
+        "children": [],
+        "disabled": false,
+        "id": "VSXcodeCheckTests.DerivedCase/testInExtension()",
+        "label": "testInExtension()",
+        "location": {
+          "range": {
+            "end": {
+              "character": 29,
+              "line": 18
+            },
+            "start": {
+              "character": 4,
+              "line": 18
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/Discovery.swift"
+        },
+        "style": "XCTest",
+        "tags": []
+      }
+    ],
+    "disabled": false,
+    "id": "VSXcodeCheckTests.DerivedCase",
+    "label": "DerivedCase",
+    "location": {
+      "range": {
+        "end": {
+          "character": 1,
+          "line": 15
+        },
+        "start": {
+          "character": 0,
+          "line": 13
+        }
+      },
+      "uri": "file:///WORKSPACE/Tests/Discovery.swift"
+    },
+    "style": "XCTest",
+    "tags": []
+  },
+  {
+    "children": [
+      {
+        "children": [],
+        "disabled": false,
+        "id": "VSXcodeCheckTests.OnSandbox/testOnSandbox()",
+        "label": "testOnSandbox()",
+        "location": {
+          "range": {
+            "end": {
+              "character": 40,
+              "line": 22
+            },
+            "start": {
+              "character": 4,
+              "line": 22
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/Discovery.swift"
+        },
+        "style": "XCTest",
+        "tags": []
+      }
+    ],
+    "disabled": false,
+    "id": "VSXcodeCheckTests.OnSandbox",
+    "label": "OnSandbox",
+    "location": {
+      "range": {
+        "end": {
+          "character": 1,
+          "line": 23
+        },
+        "start": {
+          "character": 0,
+          "line": 21
+        }
+      },
+      "uri": "file:///WORKSPACE/Tests/Discovery.swift"
+    },
+    "style": "XCTest",
+    "tags": []
+  },
+  {
+    "children": [
+      {
+        "children": [],
+        "disabled": false,
+        "id": "VSXcodeCheckTests.DiscoverySuite/plain()",
+        "label": "plain()",
+        "location": {
+          "range": {
+            "end": {
+              "character": 25,
+              "line": 26
+            },
+            "start": {
+              "character": 4,
+              "line": 26
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/Discovery.swift"
+        },
+        "style": "swift-testing",
+        "tags": []
+      },
+      {
+        "children": [],
+        "disabled": false,
+        "id": "VSXcodeCheckTests.DiscoverySuite/parameterized(value:)",
+        "label": "Named display",
+        "location": {
+          "range": {
+            "end": {
+              "character": 79,
+              "line": 27
+            },
+            "start": {
+              "character": 4,
+              "line": 27
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/Discovery.swift"
+        },
+        "style": "swift-testing",
+        "tags": []
+      }
+    ],
+    "disabled": false,
+    "id": "VSXcodeCheckTests.DiscoverySuite",
+    "label": "DiscoverySuite",
+    "location": {
+      "range": {
+        "end": {
+          "character": 1,
+          "line": 28
+        },
+        "start": {
+          "character": 0,
+          "line": 25
+        }
+      },
+      "uri": "file:///WORKSPACE/Tests/Discovery.swift"
+    },
+    "style": "swift-testing",
+    "tags": []
+  },
+  {
+    "children": [],
+    "disabled": false,
+    "id": "VSXcodeCheckTests.freeFunction()",
+    "label": "freeFunction()",
+    "location": {
+      "range": {
+        "end": {
+          "character": 28,
+          "line": 30
+        },
+        "start": {
+          "character": 0,
+          "line": 30
+        }
+      },
+      "uri": "file:///WORKSPACE/Tests/Discovery.swift"
+    },
+    "style": "swift-testing",
+    "tags": []
+  },
+  {
+    "children": [
+      {
+        "children": [],
+        "disabled": false,
+        "id": "VSXcodeCheckTests.KitTests/testShout()",
+        "label": "testShout()",
+        "location": {
+          "range": {
+            "end": {
+              "character": 5,
+              "line": 7
+            },
+            "start": {
+              "character": 4,
+              "line": 5
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/KitTests.swift"
+        },
+        "style": "XCTest",
+        "tags": []
+      }
+    ],
+    "disabled": false,
+    "id": "VSXcodeCheckTests.KitTests",
+    "label": "KitTests",
+    "location": {
+      "range": {
+        "end": {
+          "character": 1,
+          "line": 8
+        },
+        "start": {
+          "character": 0,
+          "line": 4
+        }
+      },
+      "uri": "file:///WORKSPACE/Tests/KitTests.swift"
+    },
+    "style": "XCTest",
+    "tags": []
+  },
+  {
+    "children": [
+      {
+        "children": [],
+        "disabled": false,
+        "id": "VSXcodeCheckTests.FailingCase/testFails()",
+        "label": "testFails()",
+        "location": {
+          "range": {
+            "end": {
+              "character": 63,
+              "line": 7
+            },
+            "start": {
+              "character": 4,
+              "line": 7
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/Results.swift"
+        },
+        "style": "XCTest",
+        "tags": []
+      },
+      {
+        "children": [],
+        "disabled": false,
+        "id": "VSXcodeCheckTests.FailingCase/testPasses()",
+        "label": "testPasses()",
+        "location": {
+          "range": {
+            "end": {
+              "character": 24,
+              "line": 8
+            },
+            "start": {
+              "character": 4,
+              "line": 8
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/Results.swift"
+        },
+        "style": "XCTest",
+        "tags": []
+      },
+      {
+        "children": [],
+        "disabled": false,
+        "id": "VSXcodeCheckTests.FailingCase/testSkipped()",
+        "label": "testSkipped()",
+        "location": {
+          "range": {
+            "end": {
+              "character": 59,
+              "line": 9
+            },
+            "start": {
+              "character": 4,
+              "line": 9
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/Results.swift"
+        },
+        "style": "XCTest",
+        "tags": []
+      }
+    ],
+    "disabled": false,
+    "id": "VSXcodeCheckTests.FailingCase",
+    "label": "FailingCase",
+    "location": {
+      "range": {
+        "end": {
+          "character": 1,
+          "line": 10
+        },
+        "start": {
+          "character": 0,
+          "line": 6
+        }
+      },
+      "uri": "file:///WORKSPACE/Tests/Results.swift"
+    },
+    "style": "XCTest",
+    "tags": []
+  },
+  {
+    "children": [
+      {
+        "children": [],
+        "disabled": false,
+        "id": "VSXcodeCheckTests.FailingSuite/failing()",
+        "label": "failing()",
+        "location": {
+          "range": {
+            "end": {
+              "character": 44,
+              "line": 13
+            },
+            "start": {
+              "character": 4,
+              "line": 13
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/Results.swift"
+        },
+        "style": "swift-testing",
+        "tags": []
+      },
+      {
+        "children": [],
+        "disabled": false,
+        "id": "VSXcodeCheckTests.FailingSuite/passing()",
+        "label": "passing()",
+        "location": {
+          "range": {
+            "end": {
+              "character": 27,
+              "line": 14
+            },
+            "start": {
+              "character": 4,
+              "line": 14
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/Results.swift"
+        },
+        "style": "swift-testing",
+        "tags": []
+      },
+      {
+        "children": [],
+        "disabled": false,
+        "id": "VSXcodeCheckTests.FailingSuite/cases(value:)",
+        "label": "cases(value:)",
+        "location": {
+          "range": {
+            "end": {
+              "character": 78,
+              "line": 15
+            },
+            "start": {
+              "character": 4,
+              "line": 15
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/Results.swift"
+        },
+        "style": "swift-testing",
+        "tags": []
+      },
+      {
+        "children": [],
+        "disabled": true,
+        "id": "VSXcodeCheckTests.FailingSuite/disabledOne()",
+        "label": "disabledOne()",
+        "location": {
+          "range": {
+            "end": {
+              "character": 49,
+              "line": 16
+            },
+            "start": {
+              "character": 4,
+              "line": 16
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/Results.swift"
+        },
+        "style": "swift-testing",
+        "tags": []
+      },
+      {
+        "children": [],
+        "disabled": false,
+        "id": "VSXcodeCheckTests.FailingSuite/knownIssue()",
+        "label": "knownIssue()",
+        "location": {
+          "range": {
+            "end": {
+              "character": 66,
+              "line": 17
+            },
+            "start": {
+              "character": 4,
+              "line": 17
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/Results.swift"
+        },
+        "style": "swift-testing",
+        "tags": []
+      },
+      {
+        "children": [
+          {
+            "children": [],
+            "disabled": false,
+            "id": "VSXcodeCheckTests.FailingSuite/Nested/deep()",
+            "label": "deep()",
+            "location": {
+              "range": {
+                "end": {
+                  "character": 28,
+                  "line": 20
+                },
+                "start": {
+                  "character": 8,
+                  "line": 20
+                }
+              },
+              "uri": "file:///WORKSPACE/Tests/Results.swift"
+            },
+            "style": "swift-testing",
+            "tags": []
+          },
+          {
+            "children": [],
+            "disabled": false,
+            "id": "VSXcodeCheckTests.FailingSuite/Nested/innerFails()",
+            "label": "innerFails()",
+            "location": {
+              "range": {
+                "end": {
+                  "character": 56,
+                  "line": 21
+                },
+                "start": {
+                  "character": 8,
+                  "line": 21
+                }
+              },
+              "uri": "file:///WORKSPACE/Tests/Results.swift"
+            },
+            "style": "swift-testing",
+            "tags": []
+          }
+        ],
+        "disabled": false,
+        "id": "VSXcodeCheckTests.FailingSuite/Nested",
+        "label": "Nested",
+        "location": {
+          "range": {
+            "end": {
+              "character": 5,
+              "line": 22
+            },
+            "start": {
+              "character": 4,
+              "line": 19
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/Results.swift"
+        },
+        "style": "swift-testing",
+        "tags": []
+      }
+    ],
+    "disabled": false,
+    "id": "VSXcodeCheckTests.FailingSuite",
+    "label": "Display Suite",
+    "location": {
+      "range": {
+        "end": {
+          "character": 1,
+          "line": 23
+        },
+        "start": {
+          "character": 0,
+          "line": 12
+        }
+      },
+      "uri": "file:///WORKSPACE/Tests/Results.swift"
+    },
+    "style": "swift-testing",
+    "tags": []
+  },
+  {
+    "children": [],
+    "disabled": false,
+    "id": "VSXcodeCheckTests.freeFails()",
+    "label": "freeFails()",
+    "location": {
+      "range": {
+        "end": {
+          "character": 47,
+          "line": 25
+        },
+        "start": {
+          "character": 0,
+          "line": 25
+        }
+      },
+      "uri": "file:///WORKSPACE/Tests/Results.swift"
+    },
+    "style": "swift-testing",
+    "tags": []
+  }
+]

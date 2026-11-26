@@ -3,7 +3,7 @@ import * as path from 'path';
 import { fileURLToPath } from 'url';
 
 /**
- * The Testing view's tree as plain data: target → class → method, from SourceKit-LSP's `workspace/tests` answer (the
+ * The Testing view's tree as plain data: target → class or suite → test, from SourceKit-LSP's `workspace/tests` answer (the
  * in-memory mode) or from a scan of each test target's folder (package mode, and where the server answers nothing).
  * Also the id an XCTest console line names, and when a discovery may run. No `vscode` here: the controller turns the
  * nodes into test items.
@@ -17,13 +17,37 @@ export interface TestRange {
     endCharacter: number;
 }
 
+/** What a node is: a test target, an XCTest class, a Swift Testing suite, or a test (a method or a test function). */
+export type TestNodeKind = 'target' | 'class' | 'suite' | 'test';
+
 export interface TestNode {
-    /** xcodebuild's identifier, which `-only-testing:` takes as it is: `Target`, `Target/Class`, `Target/Class/method`. */
+    /**
+     * xcodebuild's identifier, which `-only-testing:` takes as it is: `Target`, `Target/Class`, `Target/Class/method`;
+     * a Swift Testing test keeps its parentheses and argument labels (`Target/Suite/Nested/test()`, `Target/free()`).
+     */
     id: string;
     label: string;
+    kind: TestNodeKind;
     file?: string;
     range?: TestRange;
     children: TestNode[];
+}
+
+/** The tests, the classes and suites, and the targets of a tree, counted by kind at any depth. */
+export function countTree(nodes: readonly TestNode[]): { tests: number; classes: number; targets: number } {
+    const counts = { tests: 0, classes: 0, targets: 0 };
+    const walk = (node: TestNode): void => {
+        if (node.kind === 'test') {
+            counts.tests += 1;
+        } else if (node.kind === 'target') {
+            counts.targets += 1;
+        } else {
+            counts.classes += 1;
+        }
+        node.children.forEach(walk);
+    };
+    nodes.forEach(walk);
+    return counts;
 }
 
 /** One item of SourceKit-LSP's `workspace/tests` answer (its experimental request, version 2). */
@@ -78,12 +102,14 @@ function rangeOf(location: SourceKitTestItem['location']): TestRange | undefined
 
 /**
  * The tree SourceKit-LSP's answer gives: under every test target whose sources hold an item's file (else under every
- * test target of the module its id names), its classes and their methods. XCTest only; an item whose id names no test
- * target's module is left out and counted.
+ * test target of the module its id names), its XCTest classes and their methods, and with `swiftTesting` its Swift
+ * Testing suites (nested ones as the child items SourceKit-LSP gives them), tests and free test functions. An item whose
+ * id names no test target's module is left out and counted.
  */
 export function testTreeFromSourceKit(
     items: readonly SourceKitTestItem[],
-    targets: readonly TestTargetSources[]
+    targets: readonly TestTargetSources[],
+    options: { swiftTesting?: boolean } = {}
 ): { nodes: TestNode[]; leftOut: number } {
     // Longest first: a module whose name begins with another's (`AppTests`, `AppTestsUI`) is matched by its own.
     const modules = [...new Set(targets.map((target) => target.moduleName))].sort((a, b) => b.length - a.length);
@@ -101,8 +127,20 @@ export function testTreeFromSourceKit(
     }
     const classesOf = new Map<string, Map<string, TestNode>>();
     let leftOut = 0;
+    /** A Swift Testing item and the items under it, ids from the module's prefix on: a test's ends with its parentheses. */
+    const swiftTestingNode = (item: SourceKitTestItem, targetName: string, module: string): TestNode => {
+        const own = item.id.startsWith(`${module}.`) ? item.id.slice(module.length + 1) : item.id;
+        return {
+            id: `${targetName}/${own}`,
+            label: item.label,
+            kind: own.endsWith(')') ? 'test' : 'suite',
+            file: fileOf(item.location),
+            range: rangeOf(item.location),
+            children: (item.children ?? []).filter((child) => child.style !== 'XCTest').map((child) => swiftTestingNode(child, targetName, module))
+        };
+    };
     for (const item of items) {
-        if (item.style !== 'XCTest') {
+        if (item.style !== 'XCTest' && !options.swiftTesting) {
             continue;
         }
         const module = modules.find((name) => item.id.startsWith(`${name}.`));
@@ -122,10 +160,17 @@ export function testTreeFromSourceKit(
                 classes = new Map();
                 classesOf.set(targetName, classes);
             }
+            if (item.style !== 'XCTest') {
+                const suite = swiftTestingNode(item, targetName, module);
+                if (!classes.has(suite.id)) {
+                    classes.set(suite.id, suite);
+                }
+                continue;
+            }
             const classId = `${targetName}/${className}`;
             let node = classes.get(classId);
             if (node === undefined) {
-                node = { id: classId, label: item.label, file, range: rangeOf(item.location), children: [] };
+                node = { id: classId, label: item.label, kind: 'class', file, range: rangeOf(item.location), children: [] };
                 classes.set(classId, node);
             }
             for (const child of item.children ?? []) {
@@ -135,12 +180,12 @@ export function testTreeFromSourceKit(
                 const own = child.id.startsWith(`${item.id}/`) ? child.id.slice(item.id.length + 1) : child.id.slice(child.id.lastIndexOf('/') + 1);
                 const methodId = `${classId}/${own.replace(CALL_SUFFIX, '')}`;
                 if (!node.children.some((method) => method.id === methodId)) {
-                    node.children.push({ id: methodId, label: child.label, file: fileOf(child.location), range: rangeOf(child.location), children: [] });
+                    node.children.push({ id: methodId, label: child.label, kind: 'test', file: fileOf(child.location), range: rangeOf(child.location), children: [] });
                 }
             }
         }
     }
-    const nodes = [...classesOf.keys()].sort().map((name): TestNode => ({ id: name, label: name, children: [...(classesOf.get(name)?.values() ?? [])] }));
+    const nodes = [...classesOf.keys()].sort().map((name): TestNode => ({ id: name, label: name, kind: 'target', children: [...(classesOf.get(name)?.values() ?? [])] }));
     return { nodes, leftOut };
 }
 
@@ -171,7 +216,7 @@ export function scanTestFiles(targetName: string, folder: string): TestNode {
         }
     };
     walk(folder);
-    return { id: targetName, label: targetName, children: [...classes.values()] };
+    return { id: targetName, label: targetName, kind: 'target', children: [...classes.values()] };
 }
 
 function scanTestFile(targetName: string, filePath: string): TestNode[] {
@@ -194,7 +239,7 @@ function scanTestFile(targetName: string, filePath: string): TestNode[] {
         const classLine = lineAt(startIndex);
         const classId = `${targetName}/${className}`;
         const node: TestNode = {
-            id: classId, label: className, file: filePath,
+            id: classId, label: className, kind: 'class', file: filePath,
             range: { startLine: classLine, startCharacter: 0, endLine: classLine, endCharacter: 0 }, children: []
         };
         const endIndex = i + 1 < classPositions.length ? classPositions[i + 1].startIndex : content.length;
@@ -207,7 +252,7 @@ function scanTestFile(targetName: string, filePath: string): TestNode[] {
             // A method declared twice is one item, the later one, as the view's collection keeps it.
             node.children = node.children.filter((method) => method.id !== methodId);
             node.children.push({
-                id: methodId, label: `${methodMatch[1]}()`, file: filePath,
+                id: methodId, label: `${methodMatch[1]}()`, kind: 'test', file: filePath,
                 range: { startLine: methodLine, startCharacter: 0, endLine: methodLine, endCharacter: 0 }, children: []
             });
         }

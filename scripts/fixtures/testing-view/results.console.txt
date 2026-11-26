@@ -1,0 +1,19 @@
+Test Case '-[VSXcodeCheckTests.BaseWithTest testInheritedFromBase]' started.
+Test Case '-[VSXcodeCheckTests.BaseWithTest testInheritedFromBase]' passed (0.001 seconds).
+Test Case '-[VSXcodeCheckTests.DerivedCase testInExtension]' started.
+Test Case '-[VSXcodeCheckTests.DerivedCase testInExtension]' passed (0.000 seconds).
+Test Case '-[VSXcodeCheckTests.DerivedCase testInheritedFromBase]' started.
+Test Case '-[VSXcodeCheckTests.DerivedCase testInheritedFromBase]' passed (0.000 seconds).
+Test Case '-[VSXcodeCheckTests.DerivedCase testOwn]' started.
+Test Case '-[VSXcodeCheckTests.DerivedCase testOwn]' passed (0.015 seconds).
+Test Case '-[VSXcodeCheckTests.FailingCase testFails]' started.
+/WORKSPACE/Tests/Results.swift:8: error: -[VSXcodeCheckTests.FailingCase testFails] : XCTAssertEqual failed: ("1") is not equal to ("2") - one is not two
+Test Case '-[VSXcodeCheckTests.FailingCase testFails]' failed (0.021 seconds).
+Test Case '-[VSXcodeCheckTests.FailingCase testPasses]' started.
+Test Case '-[VSXcodeCheckTests.FailingCase testPasses]' passed (0.000 seconds).
+Test Case '-[VSXcodeCheckTests.FailingCase testSkipped]' started.
+Test Case '-[VSXcodeCheckTests.FailingCase testSkipped]' skipped (0.005 seconds).
+Test Case '-[VSXcodeCheckTests.KitTests testShout]' started.
+Test Case '-[VSXcodeCheckTests.KitTests testShout]' passed (0.000 seconds).
+Test Case '-[VSXcodeCheckTests.OnSandbox testOnSandbox]' started.
+Test Case '-[VSXcodeCheckTests.OnSandbox testOnSandbox]' passed (0.001 seconds).
