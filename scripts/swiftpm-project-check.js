@@ -182,6 +182,9 @@ const NOT_AGAIN = "Don't Show Again";
 /** The notices about the Swift extension, and the updates of settings that are its own. */
 const swiftNotices = (result) => of(result, 'info').filter((event) => event.message.includes('Swift extension'));
 const swiftSettings = (result) => of(result, 'setting').map((event) => event.key).filter((key) => key.startsWith('swift.'));
+/** What VSXcode's log and notices call the two language modes. */
+const OWN_SERVER = "language support from VSXcode's own server";
+const FILE_BASED = 'file-based language support';
 /** The Swift extension's switch for its language server, and the workspace state that says VSXcode wrote it (in in-memory mode). */
 const EXCLUDE = 'swift.excludePathsFromActivation';
 const EXCLUSIONS_KEY = 'swiftExtensionExclusions';
@@ -525,7 +528,7 @@ const SCENARIOS = [
             // The offer is a notice, answered from `notices`; a modal dialog's answers are `answers`.
             const removing = (notices = [REMOVE]) => ({ kind: 'activate', notices, untilLog: 'removed the generated Package\\.swift', timeoutMs: 120000 });
             const offered = (notices) => ({ kind: 'activate', notices, untilLog: OFFERED, timeoutMs: 120000 });
-            const settled = [{ kind: 'activate', untilLog: '\\[language\\] (package|in-memory) mode', timeoutMs: 120000 }, { kind: 'wait', ms: 3000 }];
+            const settled = [{ kind: 'activate', untilLog: `\\[language\\] (${FILE_BASED}|${OWN_SERVER}): `, timeoutMs: 120000 }, { kind: 'wait', ms: 3000 }];
             const KEPT = 'generatedPackageKept';
             const MARK = 'generatedPackageRemoved';
             const made = [];
@@ -611,7 +614,7 @@ const SCENARIOS = [
             const unfit = thirteen();
             const [old, , oldCommand] = runPackage(unfit, [...settled, { kind: 'command', id: 'vsxcode.removeGeneratedPackageFiles' }], PERSIST);
             expect.that(offers(old).length === 0 && there(unfit, 'Package.swift') && reloads(oldCommand).length === 0
-                && of(oldCommand, 'info').some((event) => event.message.startsWith('Nothing was removed: in-memory mode needs')),
+                && of(oldCommand, 'info').some((event) => event.message.startsWith(`Nothing was removed: ${OWN_SERVER} needs`)),
                 'on an unfit toolchain the offer came, or the command removed something or did not say why');
 
             // A Generate command counts as Keep.
@@ -1364,7 +1367,7 @@ const SCENARIOS = [
             expect.that(keys.includes('swift.buildArguments') && keys.indexOf('swift.buildArguments') < keys.indexOf(EXCLUDE), `the settings were written in the order ${keys}`);
             expect.that(restarts(back).length === 1, `the language server was restarted ${restarts(back).length} time(s), where the arguments changed`);
             expect.that(!(EXCLUSIONS_KEY in stored(marked)), 'the memory of the entries was not cleared');
-            expect.that(logLines(back, 'package mode: removed the excludePathsFromActivation entries VSXcode wrote').length === 1, 'the log does not say once that the entries were removed');
+            expect.that(logLines(back, `${FILE_BASED}: removed the excludePathsFromActivation entries VSXcode wrote`).length === 1, 'the log does not say once that the entries were removed');
 
             // Nothing remembered: the user's own entries are left, and the pass is as before.
             const theirs = prepared({ [EXCLUDE]: { [MINE]: true } }, undefined);
@@ -1388,7 +1391,7 @@ const SCENARIOS = [
             // Over a Package.swift of the user's own no settings pass runs: the entries go at activation.
             const own = prepared({ [EXCLUDE]: { [MINE]: true } }, { [EXCLUSIONS_KEY]: [MINE] });
             fs.writeFileSync(path.join(own.root, 'Package.swift'), '// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(name: "Theirs")\n');
-            const [ownResult] = runPackage(own, [{ kind: 'activate', untilLog: 'package mode over a Package.swift VSXcode did not write: removed', timeoutMs: 120000 }]);
+            const [ownResult] = runPackage(own, [{ kind: 'activate', untilLog: `${FILE_BASED} over a Package.swift VSXcode did not write: removed`, timeoutMs: 120000 }]);
             checkNoCrash(ownResult, expect);
             expect.that(entryWrites(ownResult).length === 1 && entryWrites(ownResult)[0].removed === true && !(EXCLUSIONS_KEY in stored(own))
                 && !swiftSettings(ownResult).includes('swift.buildArguments'),
@@ -1803,14 +1806,14 @@ const SCENARIOS = [
             expect.that(holds(`let note = "${MANAGED_MANIFEST_MARKER}"\n`) === 'own', 'the marker inside another line is taken for the marker line');
 
             const fit = { toolchain: { sourcekitLSP: '/toolchain/usr/bin/sourcekit-lsp', swiftVersion: '6.4' } };
-            const tooOld = { unfit: 'in-memory mode needs Swift 6.4 or later; the selected toolchain has Swift 6.2' };
-            const noServer = { unfit: 'in-memory mode needs sourcekit-lsp: not found' };
+            const tooOld = { unfit: `${OWN_SERVER} needs Swift 6.4 or later; the selected toolchain has Swift 6.2` };
+            const noServer = { unfit: `${OWN_SERVER} needs sourcekit-lsp: not found` };
             for (const root of ['none', 'own', 'managed']) {
                 for (const [name, probe] of [['not asked', undefined], ['too old', tooOld], ['without sourcekit-lsp', noServer], ['fit', fit]]) {
                     const decision = decideLanguageMode(root, probe);
                     const mode = root !== 'managed' && probe === fit ? 'in-memory' : 'package';
                     expect.that(decision.mode === mode, `manifest ${root}, toolchain ${name}: ${decision.mode} mode, not ${mode}`);
-                    expect.that(decision.why.startsWith(`${mode} mode: `), `manifest ${root}, toolchain ${name}: the reason reads ${JSON.stringify(decision.why)}`);
+                    expect.that(decision.why.startsWith(`${mode === 'in-memory' ? OWN_SERVER : FILE_BASED}: `), `manifest ${root}, toolchain ${name}: the reason reads ${JSON.stringify(decision.why)}`);
                     expect.that((decision.toolchain !== undefined) === (mode === 'in-memory'), `manifest ${root}, toolchain ${name}: a toolchain to start is ${decision.toolchain ? 'given' : 'missing'}`);
                     if (root === 'managed') {
                         expect.that(decision.why.includes("VSXcode's Package.swift"), `manifest managed, toolchain ${name}: the reason does not name the manifest`);
@@ -1833,7 +1836,7 @@ const SCENARIOS = [
             const expect = expectations('fresh');
             for (const result of [open, changed]) { checkNoCrash(result, expect); }
             expect.that(of(open, 'dialog').length === 0, 'showed the SwiftPM dialog');
-            expect.that(logLines(open, '[language] in-memory mode: the workspace root holds no Package.swift').length === 1, 'the log does not say the mode and its reason once');
+            expect.that(logLines(open, `[language] ${OWN_SERVER}: the workspace root holds no Package.swift`).length === 1, 'the log does not say the mode and its reason once');
             expect.that(language(open, 'started').length === 1, `VSXcode's language support started ${language(open, 'started').length} time(s)`);
             expect.that(SYNC_WATCHERS.every((glob) => syncWatchers(open).includes(glob)), `sync watchers not started (${syncWatchers(open)})`);
             expect.that(of(open, 'state').some((event) => event.key === 'buildTaskConfig'), 'build tasks not configured');
@@ -1855,7 +1858,7 @@ const SCENARIOS = [
             const [open] = runSteps(workspace, [{ kind: 'activate' }]);
             const expect = expectations('managed');
             checkNoCrash(open, expect);
-            expect.that(logLines(open, "[language] package mode: the workspace root holds VSXcode's Package.swift").length === 1, 'the log does not say the mode and its reason once');
+            expect.that(logLines(open, `[language] ${FILE_BASED}: the workspace root holds VSXcode's Package.swift`).length === 1, 'the log does not say the mode and its reason once');
             expect.that(open.changed.includes('Package.swift') && fs.readFileSync(path.join(workspace.root, 'Package.swift'), 'utf8') !== OUTDATED_MANIFEST,
                 'the outdated Package.swift was not regenerated');
             expect.that(swiftSettings(open).includes('swift.buildArguments'), `the settings written were ${swiftSettings(open)}`);
@@ -1875,7 +1878,7 @@ const SCENARIOS = [
             const projectChange = { kind: 'fire', glob: '**/*.xcproj', event: 'change', relative: PROJECT_JSON };
             const [open, changed] = runSteps(workspace, [{ kind: 'activate' }, projectChange]);
             for (const result of [open, changed]) { checkNoCrash(result, expect); }
-            expect.that(logLines(open, "[language] in-memory mode: the workspace root holds a Package.swift that is not VSXcode's").length === 1, 'the log does not say the mode and its reason once');
+            expect.that(logLines(open, `[language] ${OWN_SERVER}: the workspace root holds a Package.swift that is not VSXcode's`).length === 1, 'the log does not say the mode and its reason once');
             expect.that(language(open, 'started').length === 1, 'the language support did not start');
             expect.that(manifest() === original && swiftSettings(open).length === 0 && swiftSettings(changed).length === 0, 'the manifest or the settings were written');
 
@@ -1995,7 +1998,7 @@ const SCENARIOS = [
             const manifest = () => { try { return fs.readFileSync(path.join(workspace.root, 'Package.swift'), 'utf8'); } catch { return ''; } };
             expect.that(language(open, 'started').length === 1, 'the language support did not start');
             expect.that(language(generated, 'stop').length === 1 && language(generated, 'starting').length === 0, `the command stopped the language support ${language(generated, 'stop').length} time(s)`);
-            expect.that(logLines(generated, '[language] in-memory mode ends: Package.swift is generated on request').length === 1, 'the log does not say once that the mode ended');
+            expect.that(logLines(generated, `[language] ${OWN_SERVER} ends: Package.swift is generated on request`).length === 1, 'the log does not say once that the mode ended');
             const block = of(generated, 'setting').filter((event) => event.key === 'swift.buildArguments');
             expect.that(block.length === 1 && block[0].manifest === false, `the settings were written ${block.length} time(s), ${block[0] && block[0].manifest ? 'after' : 'before'} the manifest`);
             expect.that(generated.changed.includes('Package.swift') && manifest().split('\n').includes(MANAGED_MANIFEST_MARKER), 'the manifest was not written with the marker');
@@ -2003,7 +2006,7 @@ const SCENARIOS = [
                 'after the command a project-file change did not regenerate the manifest, as package mode does');
             const [reopen] = runSteps(workspace, [{ kind: 'activate' }]);
             checkNoCrash(reopen, expect);
-            expect.that(logLines(reopen, "[language] package mode: the workspace root holds VSXcode's Package.swift").length === 1 && of(reopen, 'language').length === 0,
+            expect.that(logLines(reopen, `[language] ${FILE_BASED}: the workspace root holds VSXcode's Package.swift`).length === 1 && of(reopen, 'language').length === 0,
                 'the next window is not in package mode by the manifest');
 
             // Over a manifest of the user's own the command shows the diff and asks; declined, nothing changes and the support runs on.
@@ -2028,8 +2031,8 @@ const SCENARIOS = [
             ]);
             checkNoCrash(overwritten, expect);
             const overBlock = of(overwritten, 'setting').filter((event) => event.key === 'swift.buildArguments');
-            expect.that(language(overwritten, 'stop').length === 1 && logLines(overwritten, '[language] in-memory mode ends').length === 1,
-                `over a manifest of the user's own the command ended the mode ${logLines(overwritten, '[language] in-memory mode ends').length} time(s)`);
+            expect.that(language(overwritten, 'stop').length === 1 && logLines(overwritten, `[language] ${OWN_SERVER} ends`).length === 1,
+                `over a manifest of the user's own the command ended the mode ${logLines(overwritten, `[language] ${OWN_SERVER} ends`).length} time(s)`);
             expect.that(overBlock.length === 1 && overBlock[0].manifest === true && overBlock[0].managed === false,
                 `over a manifest of the user's own the settings were written ${overBlock.length} time(s): ${JSON.stringify(overBlock.map((event) => ({ manifest: event.manifest, managed: event.managed })))}`);
             expect.that(overwritten.changed.includes('Package.swift') && fs.readFileSync(path.join(replaced.root, 'Package.swift'), 'utf8').split('\n').includes(MANAGED_MANIFEST_MARKER),
@@ -2048,7 +2051,7 @@ const SCENARIOS = [
             expect.that(language(slow, 'starting').length === 1 && language(slow, 'start failed').length === 0, 'the held start had ended before the command ran, so the case shows nothing');
             expect.that(language(switched, 'start failed').length === 1 && warnings(slow).length + warnings(switched).length === 0,
                 `a start that failed after the command had ended the mode brought ${warnings(slow).length + warnings(switched).length} warning(s)`);
-            expect.that(switched.changed.includes('Package.swift') && logLines(switched, '[language] in-memory mode ends').length === 1, 'the command did not end the mode and write the manifest');
+            expect.that(switched.changed.includes('Package.swift') && logLines(switched, `[language] ${OWN_SERVER} ends`).length === 1, 'the command did not end the mode and write the manifest');
             return { workspace, problems: expect.problems, logs: [open, generated, changed, reopen, declined, after, overwritten, slow, switched] };
         }
     },

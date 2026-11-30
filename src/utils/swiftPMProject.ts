@@ -3,7 +3,7 @@ import { promises as fsp } from 'fs';
 import * as path from 'path';
 
 import { usesSwiftPMObjectIds } from '../parsers/project';
-import type { LanguageMode } from './languageMode';
+import { OWN_SERVER_SUPPORT, type LanguageMode } from './languageMode';
 import { PROJECT_FILE_NAMES } from './projectFile';
 
 // No vscode import: the dialog and the capabilities are passed in.
@@ -171,7 +171,7 @@ export function createSwiftPMProjects(options: SwiftPMProjectsOptions): SwiftPMP
                     await store.update(SWIFTPM_PROJECTS_FROM_MEMORY_KEY, othersFromMemory);
                 }
             }
-            const how = asked === 'in-memory' ? 'managing fully, from memory' : 'managing fully';
+            const how = asked === 'in-memory' ? `managing fully, with ${OWN_SERVER_SUPPORT}` : 'managing fully';
             log(`[swiftpm] ${projectFile}: ${choice === 'full' ? `${how}, ${backups.length} backup(s) written` : 'kept as a SwiftPM package'}`);
             return { outcome: choice, backups };
         }

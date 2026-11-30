@@ -269,6 +269,10 @@ const { indexPathForWorkspace, derivedDataPathForScheme, derivedDataBasePath, ed
 const { derivedSourcesPathForWorkspace, workspaceKey } = require(path.join(OUT, 'utils', 'coreDataCodegen.js'));
 const { readRecord, recordFile } = require(path.join(OUT, 'buildServer', 'xcodeArguments.js'));
 
+/** What VSXcode's log and notices call the two language modes. */
+const OWN_SERVER = "language support from VSXcode's own server";
+const FILE_BASED = 'file-based language support';
+
 const PROJECT = 'SyncApp.xcodeproj/project.xcproj';
 const SYNC_APP = fs.readFileSync(path.join(__dirname, 'fixtures', 'xcproj', 'synchronized.xcproj.txt'), 'utf8');
 const PROJECT_CHANGED = { glob: '**/*.xcproj', event: 'change', relative: PROJECT };
@@ -680,7 +684,7 @@ function swiftExtensionExclusions() {
         { kind: 'wait', ms: 2500 }
     ], options);
     noCrash(results, 'the entries, a Generate command');
-    report(logLinesOf(results, `in-memory mode ends: Package.swift is generated on request, so this workspace uses the generated package from now on: removed the ${EXCLUDE.split('.')[1]} entries VSXcode wrote`).length === 1
+    report(logLinesOf(results, `${OWN_SERVER} ends: Package.swift is generated on request, so this workspace uses the generated package from now on: removed the ${EXCLUDE.split('.')[1]} entries VSXcode wrote`).length === 1
         && exclusionsIn(workspace) === undefined && !storedKeys(workspace).includes(EXCLUSIONS_KEY),
         'a Generate command, which ends the in-memory mode, takes the entries out, and a walk that comes due after that writes none',
         `${JSON.stringify(exclusionsIn(workspace))}; remembered: ${JSON.stringify(storedState(workspace)[EXCLUSIONS_KEY])}; ${logLinesOf(results, '[swift-extension]').join(' | ').slice(0, 400)}`);
@@ -981,9 +985,9 @@ function cleanDerivedData() {
         workspace.write('Package.swift', '// swift-tools-version: 5.9\n// Managed by VSXcode — changes will be overwritten\n\nimport PackageDescription\n\nlet package = Package(name: "SyncApp")\n');
         results = runSteps(workspace, [{ kind: 'activate' }, cleanScheme, cleanEditors]);
         noCrash(results, 'clean, in package mode');
-        report((results[0].log || []).some((line) => line.includes('package mode')) && offered(results[1]).includes(EDITORS_PICK) && !fs.existsSync(schemeFolder),
+        report((results[0].log || []).some((line) => line.includes(`[language] ${FILE_BASED}: `)) && offered(results[1]).includes(EDITORS_PICK) && !fs.existsSync(schemeFolder),
             "in package mode the tree an in-memory window left is a pick too, and the scheme's pick leaves it");
-        report(!fs.existsSync(sentinel) && !fs.existsSync(built) && /A window in in-memory mode left them/.test(confirmation(results[2])),
+        report(!fs.existsSync(sentinel) && !fs.existsSync(built) && confirmation(results[2]).includes(`A window with ${OWN_SERVER} left them`),
             'that pick removes it, with a confirmation that says whose it was', confirmation(results[2]).slice(0, 200));
         fs.mkdirSync(schemeFolder, { recursive: true });
 
@@ -2624,7 +2628,7 @@ function packageMode() {
     report(flags !== null && CLASSES.every((entry) => flags[1].includes(`/SyncApp/${entry.slice('generated:'.length)}"`)),
         'a model with generated classes reaches Package.swift as before', flags ? `${flags[1].split(',').length} file(s)` : 'no .unsafeFlags entry');
     const named = (open.log || []).filter((line) => line.includes('[language]'));
-    report(events(open).length === 0 && named.length === 1 && named[0].includes("package mode: the workspace root holds VSXcode's Package.swift"),
+    report(events(open).length === 0 && named.length === 1 && named[0].includes(`${FILE_BASED}: the workspace root holds VSXcode's Package.swift`),
         'and nothing of the in-memory mode runs: the log names the mode and its reason, and no more', named.map((line) => line.replace(/^\[[^\]]*\] /, '')).join(' | '));
 }
 

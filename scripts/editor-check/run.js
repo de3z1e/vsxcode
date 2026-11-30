@@ -316,9 +316,13 @@ const HELPER = path.join(__dirname, 'helper');
 const PACKAGE_RUN = process.argv.includes('--package');
 /** A manifest VSXcode generated some time ago: its marker line makes the folder an existing workspace, in package mode. */
 const OUTDATED_MANIFEST = '// swift-tools-version: 5.9\n// Managed by VSXcode — changes will be overwritten\n\nimport PackageDescription\n\nlet package = Package(name: "Outdated")\n';
+/** What VSXcode's log calls the two language modes. */
+const OWN_SERVER = "language support from VSXcode's own server";
+const FILE_BASED = 'file-based language support';
 /** VSXcode's log line for the mode a window is in. */
-const IN_MEMORY_BY_RULE = /\[language\] in-memory mode: the workspace root holds no Package\.swift/;
-const PACKAGE_BY_MANIFEST = /\[language\] package mode: the workspace root holds VSXcode's Package\.swift/;
+const MODE_LINE = new RegExp(`\\[language\\] (${OWN_SERVER}|${FILE_BASED}): [^\\n]*`);
+const IN_MEMORY_BY_RULE = new RegExp(`\\[language\\] ${OWN_SERVER}: the workspace root holds no Package\\.swift`);
+const PACKAGE_BY_MANIFEST = new RegExp(`\\[language\\] ${FILE_BASED}: the workspace root holds VSXcode's Package\\.swift`);
 const REQUIRED_EXTENSIONS = ['swiftlang.swift-vscode', 'llvm-vs-code-extensions.lldb-dap'];
 const manifest = require(path.join(REPO, 'package.json'));
 const EXTENSION_ID = `${manifest.publisher}.${manifest.name}`;
@@ -1078,7 +1082,7 @@ async function checkInMemory(setup) {
     const initialize = sent.find((entry) => entry.method === 'initialize')?.body;
 
     report(IN_MEMORY_BY_RULE.test(log), "the window is in in-memory mode by the rule: no Package.swift of VSXcode's, a fit toolchain",
-        (/\[language\] (in-memory|package) mode: [^\n]*/.exec(log) || [])[0]);
+        (MODE_LINE.exec(log) || [])[0]);
     report((result('loaded').loaded || []).length === IN_MEMORY_MODULES.length, "and the host loads the mode's own modules",
         `${(result('loaded').loaded || []).length} of ${IN_MEMORY_MODULES.length}`);
     const noScheme = (log.match(/\[schemes\] no scheme builds VSXcodeCheckProbe/g) || []).length;
@@ -1365,7 +1369,7 @@ async function checkInMemory(setup) {
     const serverBack = await openWindow(setup, "package mode after the in-memory windows kept the Swift extension off the local package", {
         steps: [
             { do: 'process', name: 'process' },
-            { do: 'waitForLog', name: 'removed', pattern: 'package mode: removed the excludePathsFromActivation entries VSXcode wrote', timeoutMs: 120000 },
+            { do: 'waitForLog', name: 'removed', pattern: `${FILE_BASED}: removed the excludePathsFromActivation entries VSXcode wrote`, timeoutMs: 120000 },
             // The arguments changed, so the Swift extension's server is restarted after the removal: until the one that
             // runs carries them, by which time the settings have reached the extension host.
             { do: 'waitForLog', name: 'restart', pattern: 'destination arguments changed; restarting the language server', timeoutMs: 30000 },
@@ -1458,7 +1462,7 @@ async function checkInMemory(setup) {
         ]
     });
     report(IN_MEMORY_BY_RULE.test(generating.log) && generating.result('before').matched === true, "the window opens in in-memory mode, with the probe file's error from VSXcode's client");
-    report(/\[language\] in-memory mode ends: Package\.swift is generated on request/.test(generating.log) && (generating.result('own').servers || ['?']).length === 0,
+    report(new RegExp(`\\[language\\] ${OWN_SERVER} ends: Package\\.swift is generated on request`).test(generating.log) && (generating.result('own').servers || ['?']).length === 0,
         "the command ends the mode: no server of VSXcode's runs after it", `${(generating.result('own').servers || []).length} server(s)`);
     report(generating.result('left').matched === true, "and no entry of its client is left for the probe file",
         (generating.result('left').found || []).map((entry) => `[${entry.source}] ${entry.message}`).join(' | '));
@@ -1491,7 +1495,7 @@ async function checkInMemory(setup) {
         { do: 'waitForFile', name: 'package', file: 'Package.swift', timeoutMs: 120000 },
         { do: 'wait', ms: 2000 }
     ]);
-    const byToolchain = /\[language\] package mode: in-memory mode needs sourcekit-lsp[^\n]*/;
+    const byToolchain = new RegExp(`\\[language\\] ${FILE_BASED}: ${OWN_SERVER} needs sourcekit-lsp[^\\n]*`);
     report(byToolchain.test(unfit.log), 'VSXcode says that the in-memory mode needs sourcekit-lsp: the window is in package mode by its toolchain',
         (byToolchain.exec(unfit.log)?.[0] || '').slice(0, 150));
     report(unfit.result('package').found === true && hasPackage(setup), 'and the workspace gets the generated Package.swift, as on an older Xcode');
@@ -1709,7 +1713,7 @@ async function checkPackage(setup) {
             { do: 'problems', name: 'afterFixedBuild', file: path.basename(KIT), exactly: 0, timeoutMs: 20000 }
         ]
     });
-    report(PACKAGE_BY_MANIFEST.test(log), "the window is in package mode by VSXcode's manifest in the folder", (/\[language\] (in-memory|package) mode: [^\n]*/.exec(log) || [])[0]);
+    report(PACKAGE_BY_MANIFEST.test(log), "the window is in package mode by VSXcode's manifest in the folder", (MODE_LINE.exec(log) || [])[0]);
     report(Array.isArray(result('loaded').loaded) && result('loaded').loaded.length === 0, "and the host loads none of the in-memory mode's modules but the build graph, from which the generation reads the targets' files",
         (result('loaded').loaded || []).map((file) => path.relative(REPO, file)).join(', '));
     report(result('package').found === true && hasPackage(setup) && fs.readFileSync(path.join(setup.workspace, 'Package.swift'), 'utf8') !== OUTDATED_MANIFEST,
@@ -1718,7 +1722,7 @@ async function checkPackage(setup) {
     try { settings = JSON.parse(fs.readFileSync(path.join(setup.workspace, '.vscode', 'settings.json'), 'utf8')); } catch { /* reported below */ }
     report(Array.isArray(settings['swift.buildArguments']) && settings['swift.buildArguments'].includes('-sdk'),
         'and the swift.buildArguments block');
-    report(log.length > 0 && !/\[language\] (?!package mode: )/.test(log), "VSXcode's log holds nothing of the in-memory mode beyond the line that names the mode");
+    report(log.length > 0 && !new RegExp(`\\[language\\] (?!${FILE_BASED}: )`).test(log), "VSXcode's log holds nothing of the in-memory mode beyond the line that names the mode");
     const failedTasks = result('failedBuild').tasks || [];
     const reported = result('afterFailedBuild').found || [];
     report(failedTasks.some((task) => task.name === 'Build' && task.exitCode !== 0) && reported.length === 1 && reported[0].source === 'swiftc' && reported[0].severity === 0

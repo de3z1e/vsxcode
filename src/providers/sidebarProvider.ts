@@ -13,6 +13,7 @@ import { listInstalledSimulatorApps, effectiveBundleId, installableBundleIds, bu
 import { describeResolution, resolveProjectFile } from '../utils/projectFile';
 import { describeXcprojProblem } from '../parsers/xcprojIndex';
 import { resolveProductName } from '../utils/productName';
+import { FILE_BASED_SUPPORT } from '../utils/languageMode';
 
 const execFile = promisify(execFileCallback);
 
@@ -262,7 +263,7 @@ export class SidebarProvider implements vscode.TreeDataProvider<SidebarItem> {
             'vsxcode.sidebar.changeBuildConfiguration', 'tools');
         const folder = productDirForDestination(getDestinationType(config), configuration);
         item.tooltip = `Build and Build & Run build ${configuration} and install the app from its ${folder} folder, and the`
-            + ` editor's language support reads ${configuration} too (in package mode, Debug).`
+            + ` editor's language support reads ${configuration} too (${FILE_BASED_SUPPORT} reads Debug).`
             + `\n\nTests build Debug, as Xcode's Test action does.`
             + `\n\nClick to pick another configuration the project defines.`;
         return item;

@@ -228,8 +228,8 @@ src/
     ├── languageMode.ts          — The mode a workspace's language support runs in, decided when its window
     │                              opens: package mode where the root holds a Package.swift with VSXcode's marker
     │                              line or the toolchain is unfit, else in-memory mode; rootManifest, the toolchain
-    │                              probe (Swift 6.4 and a sourcekit-lsp to find), decideLanguageMode (no vscode
-    │                              import)
+    │                              probe (Swift 6.4 and a sourcekit-lsp to find), decideLanguageMode, and what users
+    │                              read each mode called (FILE_BASED_SUPPORT, OWN_SERVER_SUPPORT) (no vscode import)
     ├── path.ts                  — Target path resolution (Sources/, Tests/, shared conventions)
     ├── projectFile.ts           — Which definition file an .xcodeproj holds (project.pbxproj or project.xcproj, or
     │                              why there is none to use: neither, or both, which Xcode refuses), resolved when

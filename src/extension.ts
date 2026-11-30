@@ -74,7 +74,7 @@ import { XcodeDebugConfigProvider } from './providers/debugConfigProvider';
 import { SidebarProvider, autoConfigureBuildTasks, promptXcodeFirstLaunch } from './providers/sidebarProvider';
 import { XCTestController } from './providers/testController';
 import type { LanguageSelection, LanguageSupport } from './providers/languageClient';
-import { decideLanguageMode, generatedPackageRemovalBlocked, probeLanguageToolchain, rootManifest } from './utils/languageMode';
+import { decideLanguageMode, FILE_BASED_SUPPORT, generatedPackageRemovalBlocked, OWN_SERVER_SUPPORT, probeLanguageToolchain, rootManifest } from './utils/languageMode';
 import type { LanguageMode, LanguageModeDecision, LanguageToolchain } from './utils/languageMode';
 import { updateBuildSetting } from './writers/projectEdit';
 import { createSwiftFileWatcher, reconcileSwiftFiles } from './sync/swiftFileSync';
@@ -1685,7 +1685,7 @@ export function activate(context: vscode.ExtensionContext): void {
         }).catch((error) => logger(`[swift-extension] ${(error as { message?: string }).message || String(error)}`));
         return exclusionsChain;
     };
-    removeSwiftExclusionsFor = (logger) => removeSwiftExclusions('package mode', logger);
+    removeSwiftExclusionsFor = (logger) => removeSwiftExclusions(FILE_BASED_SUPPORT, logger);
     /** Takes VSXcode's turning off of the Swift extension's server back where VSXcode's own client is not serving the window. */
     const takeBackServerOff = (why: string): Promise<void> => {
         exclusionsChain = exclusionsChain.then(async () => {
@@ -2046,9 +2046,9 @@ export function activate(context: vscode.ExtensionContext): void {
         if ('unfit' in probe || languageMode !== 'package' || packageWritesStopped || rootManifest(projectRoot) !== 'managed') {
             return;
         }
-        log('[package] offering to remove the generated package: the toolchain serves the project from memory');
+        log('[package] offering to remove the generated package: the selected Xcode needs nothing generated in the folder');
         const choice = await vscode.window.showInformationMessage(
-            'This workspace uses a Package.swift that VSXcode generated. With this Xcode, VSXcode can serve the project from memory instead, with nothing generated in the folder. Remove the generated package and reload the window?',
+            'This workspace uses file-based language support: a Package.swift that VSXcode generated. That is deprecated, and with this Xcode VSXcode needs nothing generated in the folder. Remove the generated package and reload the window?',
             'Remove and Reload', 'Keep'
         );
         if (choice === 'Keep') {
@@ -2137,7 +2137,7 @@ export function activate(context: vscode.ExtensionContext): void {
         let projectText: string | undefined;
         try { projectText = projectFile ? fs.readFileSync(definitionFileOf(path.join(projectRoot, projectFile)).path, 'utf8') : undefined; } catch { projectText = undefined; }
         if (keepsRootManifest(projectRoot, projectText)) {
-            void removeSwiftExclusions('package mode over a Package.swift VSXcode did not write').then(() => noteSwiftServerOff(log));
+            void removeSwiftExclusions(`${FILE_BASED_SUPPORT} over a Package.swift VSXcode did not write`).then(() => noteSwiftServerOff(log));
         }
         // A Generate command can switch the workspace to keep while build tasks are configured, so the run checks again.
         await generatePackageSwift(projectRoot, 'Debug', true, currentDestinationType(context.workspaceState), log, { onlyIf: () => workspaceManaged }).catch(() => {});
@@ -2221,8 +2221,8 @@ export function activate(context: vscode.ExtensionContext): void {
         ownClientRuns = false;
         diskWatcher?.dispose();
         diskWatcher = undefined;
-        void removeSwiftExclusions(`in-memory mode ends: ${why}`);
-        log(`[language] in-memory mode ends: ${why}`);
+        void removeSwiftExclusions(`${OWN_SERVER_SUPPORT} ends: ${why}`);
+        log(`[language] ${OWN_SERVER_SUPPORT} ends: ${why}`);
         // The tree becomes the scan's.
         testController.refresh();
         await (await running)?.stop().catch((error) => log(`[language] stopping failed: ${(error as { message?: string }).message || String(error)}`));
@@ -3868,7 +3868,7 @@ export function activate(context: vscode.ExtensionContext): void {
             const codegenNote = hasDerivedSources ? ' Core Data codegen will be regenerated automatically.' : '';
             const question = pick.editor
                 ? `Delete ${pick.noun} of this workspace?${sizeNote}`
-                    + (inMemory ? ' The editor builds and indexes again.' : ' A window in in-memory mode left them; this window does not use them.')
+                    + (inMemory ? ' The editor builds and indexes again.' : ` A window with ${OWN_SERVER_SUPPORT} left them; this window does not use them.`)
                     + ` Your own build folders stay.${hasDerivedSources && !inMemory ? codegenNote : ''}`
                 : `Delete DerivedData for ${pick.noun}?${sizeNote} The next build will start from scratch.${codegenNote}`;
             const confirmed = await vscode.window.showWarningMessage(question, { modal: true }, 'Delete');

@@ -18,6 +18,11 @@ export const MINIMUM_SWIFT_VERSION = '6.4';
  */
 export type LanguageMode = 'package' | 'in-memory';
 
+/** What logs, notices and the docs call `in-memory`; the docs describe it as the default, with no name of its own. */
+export const OWN_SERVER_SUPPORT = "language support from VSXcode's own server";
+/** What they call `package`: the generated `Package.swift`, its settings block and the Swift extension's server on it. */
+export const FILE_BASED_SUPPORT = 'file-based language support';
+
 /** The selected toolchain's SourceKit-LSP, which the in-memory mode starts. */
 export interface LanguageToolchain {
     sourcekitLSP: string;
@@ -45,13 +50,13 @@ export type ToolchainProbe = { toolchain: LanguageToolchain } | { unfit: string 
 export async function probeLanguageToolchain(): Promise<ToolchainProbe> {
     const swiftVersion = await detectSwiftToolsVersion();
     if (!swiftVersion || compareVersions(swiftVersion, MINIMUM_SWIFT_VERSION) < 0) {
-        return { unfit: `in-memory mode needs Swift ${MINIMUM_SWIFT_VERSION} or later; the selected toolchain has ${swiftVersion ? `Swift ${swiftVersion}` : 'no readable Swift version'}` };
+        return { unfit: `${OWN_SERVER_SUPPORT} needs Swift ${MINIMUM_SWIFT_VERSION} or later; the selected toolchain has ${swiftVersion ? `Swift ${swiftVersion}` : 'no readable Swift version'}` };
     }
     try {
         const { stdout } = await execFile('xcrun', ['--find', 'sourcekit-lsp'], { encoding: 'utf8' });
         return { toolchain: { sourcekitLSP: stdout.trim(), swiftVersion } };
     } catch (error) {
-        return { unfit: `in-memory mode needs sourcekit-lsp: ${(error as { message?: string }).message || String(error)}` };
+        return { unfit: `${OWN_SERVER_SUPPORT} needs sourcekit-lsp: ${(error as { message?: string }).message || String(error)}` };
     }
 }
 
@@ -80,18 +85,18 @@ export function generatedPackageRemovalBlocked(manifest: RootManifest, swiftPMCh
 /** VSXcode's own manifest in the root means package mode without asking the toolchain (`probe` undefined); otherwise the toolchain decides. */
 export function decideLanguageMode(manifest: RootManifest, probe: ToolchainProbe | undefined): LanguageModeDecision {
     if (manifest === 'managed') {
-        return { mode: 'package', why: "package mode: the workspace root holds VSXcode's Package.swift" };
+        return { mode: 'package', why: `${FILE_BASED_SUPPORT}: the workspace root holds VSXcode's Package.swift` };
     }
     if (!probe) {
-        return { mode: 'package', why: 'package mode: the toolchain was not asked' };
+        return { mode: 'package', why: `${FILE_BASED_SUPPORT}: the toolchain was not asked` };
     }
     if ('unfit' in probe) {
-        return { mode: 'package', why: `package mode: ${probe.unfit}` };
+        return { mode: 'package', why: `${FILE_BASED_SUPPORT}: ${probe.unfit}` };
     }
     const holds = manifest === 'own' ? "a Package.swift that is not VSXcode's" : 'no Package.swift';
     return {
         mode: 'in-memory',
-        why: `in-memory mode: the workspace root holds ${holds}, and the toolchain has Swift ${probe.toolchain.swiftVersion} and a sourcekit-lsp`,
+        why: `${OWN_SERVER_SUPPORT}: the workspace root holds ${holds}, and the toolchain has Swift ${probe.toolchain.swiftVersion} and a sourcekit-lsp`,
         toolchain: probe.toolchain
     };
 }
