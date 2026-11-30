@@ -217,6 +217,12 @@ const SHIM = writeXcrunShim(path.join(fs.realpathSync.native(fs.mkdtempSync(path
 const runPackage = (workspace, steps, options = {}) => runSteps(workspace, steps, {
     ...options, environment: { ...(options.environment || {}), ...shimEnvironment(SHIM, 'missing') }
 });
+/**
+ * An activation in package mode that ends once its settings pass has: with the restart its changed arguments bring, after
+ * the selection is stored and the entries and their memory are written. A bare activation ends on two seconds of quiet,
+ * which a slow `xcodebuild -list` outlasts.
+ */
+const PASSED = { kind: 'activate', untilLog: 'destination arguments changed; restarting the language server', timeoutMs: 120000 };
 
 // SyncApp in the JSON format: Xcode's conversion of pbxproj/synchronized.txt.
 const SYNC_APP_JSON = fs.readFileSync(path.join(FIXTURES, 'xcproj', 'synchronized.xcproj.txt'), 'utf8');
@@ -1354,8 +1360,6 @@ const SCENARIOS = [
             const entryWrites = (result) => of(result, 'setting').filter((event) => event.key === EXCLUDE);
             const restarts = (result) => of(result, 'command').filter((event) => event.id === 'swift.restartLSPServer');
             const MINE = '**/Packages/Kit/**';
-            // The settings pass ends with the restart its changed arguments bring, after the entries and their memory.
-            const PASSED = { kind: 'activate', untilLog: 'destination arguments changed; restarting the language server', timeoutMs: 120000 };
 
             // The entry and the memory of it, as an in-memory window left them; the arguments change in this pass.
             const marked = prepared({ [EXCLUDE]: { [MINE]: true, '**/Vendor/**': true } }, { [EXCLUSIONS_KEY]: [MINE] });
@@ -2209,7 +2213,7 @@ const SCENARIOS = [
             const workspace = makeWorkspace('storyboard');
             // The first window stores the selection; the second has the view resolved at its first moment, as VS Code does
             // when the view shows as the window opens, before the setup has settled the mode.
-            const [first] = runPackage(workspace, [{ kind: 'activate' }]);
+            const [first] = runPackage(workspace, [PASSED]);
             checkNoCrash(first, expect);
             const [second] = runPackage(workspace, [{ kind: 'activate', resolveTestsAfterMs: 0, untilLog: '\\[tests\\] the Testing view lists' }]);
             checkNoCrash(second, expect);
@@ -2239,7 +2243,7 @@ const SCENARIOS = [
             const lines = fs.readFileSync(path.join(fixture, 'results.console.txt'), 'utf8').split('\n').filter(Boolean)
                 .map((line) => line.split('/WORKSPACE').join(workspace.root));
             const stream = fs.readFileSync(path.join(fixture, 'results.stream'), 'utf8').split('file:///WORKSPACE').join(pathToFileURL(workspace.root).href);
-            const [first] = runPackage(workspace, [{ kind: 'activate' }]);
+            const [first] = runPackage(workspace, [PASSED]);
             checkNoCrash(first, expect);
             const [, ran] = runPackage(workspace, [
                 { kind: 'activate', resolveTestsAfterMs: 0, untilLog: '\\[tests\\] the Testing view lists' },
