@@ -154,7 +154,8 @@ src/
 │   │                              the bound for builds that change the workspace themselves, the wait before
 │   │                              the first build for the stored selection to be checked, and the command the
 │   │                              output was built by;
-│   │                              runBackgroundBuild, which stops a build as a task is stopped (or with the
+│   │                              runBackgroundBuild (`zsh -f -c`: no startup files), which stops a build as a
+│   │                              task is stopped (or with the
 │   │                              signal its caller names), hands on what it prints and resolves once its
 │   │                              process is gone; a failed build's first error
 │   │                              lines in the log; unregisterApps, which takes what a Mac build registered out
@@ -196,7 +197,8 @@ src/
 │   ├── taskProvider.ts          — vscode.TaskProvider for xcode-build task type (4 subtasks), which name
 │   │                              VSXcode's own problem matcher (`$vsxcode-swiftc`, package.json); each build
 │   │                              task's process is counted as the user's activity, and in in-memory mode
-│   │                              starts once a build of the editor's is out of the way
+│   │                              starts once a build of the editor's is out of the way; a process that cannot
+│   │                              start ends its task with 1, the reason shown, its activity ended
 │   ├── debugConfigProvider.ts   — vscode.DebugConfigurationProvider for lldb-dap attach configs
 │   ├── languageClient.ts        — the in-memory language support: the build graph of the selection handed to
 │   │                              the build server, and

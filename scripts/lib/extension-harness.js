@@ -48,7 +48,7 @@
  * values of settings (what `get` falls back to and `inspect` gives as `globalValue`). `workbench.action.reloadWindow`
  * is recorded among the commands.
  *
- * What the extension runs through the shell (`/bin/zsh -c`, as the editor's builds are run) is recorded with its
+ * What the extension runs through the shell (`/bin/zsh -c`, or `-f -c` as the editor's builds are run) is recorded with its
  * command line and the `DEVELOPER_DIR` of its environment, as `shell` events.
  *
  * `onState: { key, fire }` on a step delivers the watcher event `fire` at the moment the extension stores that key of
@@ -585,11 +585,14 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
     const spawnProcess = childProcess.spawn;
     const answeredTestRun = languageClient && languageClient.testRunOutput;
     childProcess.spawn = function (command, args, ...rest) {
-        if (command === '/bin/zsh' && Array.isArray(args) && args[0] === '-c') {
+        // `-c` anywhere among the options: VSXcode's own background commands run `zsh -f -c`, the tasks `zsh -c`.
+        const at = command === '/bin/zsh' && Array.isArray(args) ? args.indexOf('-c') : -1;
+        if (at >= 0) {
+            const line = String(args[at + 1]);
             // With the Xcode it is to run under, when its environment names one.
             const environment = rest[0] && typeof rest[0] === 'object' ? rest[0].env : undefined;
-            record('shell', { commandLine: String(args[1]), developerDir: environment ? environment.DEVELOPER_DIR : undefined });
-            if (answeredTestRun && /\bxcodebuild\b/.test(args[1]) && /\s(test|test-without-building)(\s|$)/.test(args[1])) {
+            record('shell', { commandLine: line, developerDir: environment ? environment.DEVELOPER_DIR : undefined });
+            if (answeredTestRun && /\bxcodebuild\b/.test(line) && /\s(test|test-without-building)(\s|$)/.test(line)) {
                 // A test run answered by recorded console lines over the given time: nothing boots, builds or opens a window.
                 // The console's lines over `linesMs` (all the run's time unless given), and the process lives the run's whole time.
                 const linesMs = Math.min(answeredTestRun.linesMs || answeredTestRun.ms, answeredTestRun.ms);
@@ -597,7 +600,7 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                 const remainder = ((answeredTestRun.ms - linesMs) / 1000).toFixed(3);
                 const script = [...answeredTestRun.lines.map((line) => `printf '%s\\n' '${line.replace(/'/g, "'\\''")}'; sleep ${pause}`), `sleep ${remainder}`].join('; ');
                 // The recorded stream, written in steps over the run's time to the file the command names, as xcodebuild does.
-                const streamPath = (/-resultStreamPath '([^']+)'/.exec(args[1]) || [])[1];
+                const streamPath = (/-resultStreamPath '([^']+)'/.exec(line) || [])[1];
                 if (answeredTestRun.stream && streamPath) {
                     const steps = answeredTestRun.streamSteps || 6;
                     const size = Math.ceil(answeredTestRun.stream.length / steps);

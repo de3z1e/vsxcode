@@ -1591,6 +1591,26 @@ async function checkRunner() {
     aborted.abort();
     const never = await runBackgroundBuild('sleep 23.14069', cwd, aborted.signal);
     report(never.stopped === true && processesNamed('sleep 23.14069') === 0, 'a build stopped before it starts is never started');
+
+    // Without zsh's startup files: a .zshenv that prints and exports DEVELOPER_DIR (reached through ZDOTDIR, so the user's
+    // own is never read) would come first in a listing's JSON and override the window's Xcode.
+    const zdot = fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-prepare-zdotdir-'));
+    try {
+        fs.writeFileSync(path.join(zdot, '.zshenv'), 'echo "from .zshenv"\nexport DEVELOPER_DIR=/other/Xcode.app/Contents/Developer\n');
+        const pinned = { ...process.env, ZDOTDIR: zdot, DEVELOPER_DIR: '/the/window/Xcode' };
+        const collect = async (commandLine) => {
+            const chunks = [];
+            await runBackgroundBuild(commandLine, zdot, new AbortController().signal, (bytes) => chunks.push(bytes), pinned);
+            return Buffer.concat(chunks).toString('utf8');
+        };
+        const listing = await collect(`printf '%s' '[{"target":"App"}]'`);
+        const developer = await collect('printf %s "$DEVELOPER_DIR"');
+        report(listing === '[{"target":"App"}]' && JSON.stringify(listedTargets(listing)) === '["App"]' && developer === '/the/window/Xcode',
+            "a .zshenv that prints and exports DEVELOPER_DIR changes neither a listing's JSON nor the window's Xcode",
+            `${JSON.stringify(listing)} | ${JSON.stringify(developer)}`);
+    } finally {
+        fs.rmSync(zdot, { recursive: true, force: true });
+    }
 }
 
 async function checkActivity() {
@@ -1727,6 +1747,43 @@ async function checkTerminal() {
         terminal.open();
         report(await code === 6 && written.join('') === 'one\r\ntwo\r\nthree\r\n', "what a task's process prints reaches the terminal with its line ends turned, and its exit code the task",
             JSON.stringify(written.join('')));
+    }
+    {
+        // Node emits 'error' then 'close' for a cwd gone (ENOENT) or not enterable (EACCES); the close is awaited 5 s at most.
+        const uncaught = [];
+        const onUncaught = (error) => uncaught.push(String((error && error.message) || error));
+        process.on('uncaughtException', onUncaught);
+        const base = fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-prepare-spawn-'));
+        const locked = path.join(base, 'locked');
+        fs.mkdirSync(locked);
+        fs.chmodSync(locked, 0o000);
+        try {
+            for (const [label, folder] of [['a folder that is gone', path.join(base, 'gone')], ['a folder it may not enter', locked]]) {
+                for (const counted of [false, true]) {
+                    const activity = new UserActivity();
+                    const heard = [];
+                    activity.listen({ starting: () => Promise.resolve(), ended: () => heard.push('ended') });
+                    const terminal = new TaskTerminal('exit 0', folder, counted ? { activity } : undefined);
+                    const written = [];
+                    terminal.onDidWrite((text) => written.push(text));
+                    const codes = [];
+                    terminal.onDidClose((code) => codes.push(code));
+                    const code = Promise.race([closed(terminal), sleep(5000).then(() => 'no close')]);
+                    terminal.open();
+                    const result = await code;
+                    await sleep(100);
+                    const shown = written.join('');
+                    report(result === 1 && codes.length === 1 && /^VSXcode could not start the task's process in .+: .+\r\n$/.test(shown)
+                        && (!counted || (heard.length === 1 && activity.active === false)) && uncaught.length === 0,
+                    `${label}${counted ? ', its activity counted' : ''}: the task ends once with 1, the reason shown, nothing thrown`,
+                    `close ${JSON.stringify(result)}, ${codes.length} close(s), ${JSON.stringify(shown)}, ${heard.length} end(s), uncaught ${JSON.stringify(uncaught)}`);
+                }
+            }
+        } finally {
+            process.removeListener('uncaughtException', onUncaught);
+            fs.chmodSync(locked, 0o755);
+            fs.rmSync(base, { recursive: true, force: true });
+        }
     }
 }
 

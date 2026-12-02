@@ -34,8 +34,8 @@ const REGISTERED_LATE_MS = 3000;
 const SELECTION_CHECK_LIMIT_MS = 10000;
 
 /**
- * Runs a build's command line the way the tasks run theirs (`/bin/zsh -c`, a process group of its own). What it
- * prints goes to `onOutput` as it arrives, and is dropped without one. Aborting the signal stops it as a task is
+ * Runs a build's command line in a process group of its own, with no zsh startup files (`/bin/zsh -f -c`): a
+ * `~/.zshenv` could print into a listing's JSON or override the window's `DEVELOPER_DIR`. What it prints goes to `onOutput` as it arrives, and is dropped without one. Aborting the signal stops it as a task is
  * stopped: SIGTERM to the group, SIGKILL half a second later. Resolves only once the process is gone, so whoever
  * stopped it may start a build of their own. `environment` is what the build runs in, the host's own without it.
  * `stopWith` is the signal a stop sends first, for a program that ends what it started only when it is interrupted.
@@ -53,7 +53,7 @@ export function runBackgroundBuild(
             resolve({ exitCode: null, stopped: true });
             return;
         }
-        const child = spawn('/bin/zsh', ['-c', commandLine], { cwd, env: environment ?? process.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        const child = spawn('/bin/zsh', ['-f', '-c', commandLine], { cwd, env: environment ?? process.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
         // Read in any case: an unread pipe would stall the build once it is full.
         const take = (bytes: Buffer): void => {
             try {

@@ -99,10 +99,22 @@ export class TaskTerminal implements vscode.Pseudoterminal {
         this.process.stdout?.on('data', handleData);
         this.process.stderr?.on('data', handleData);
 
-        this.process.on('close', (code, signal) => {
+        // Settles once: a process that cannot start emits 'error' then 'close', and an unheard 'error' throws before 'close'.
+        let settled = false;
+        const settle = (exitCode: number): void => {
+            if (settled) {
+                return;
+            }
+            settled = true;
             bracket?.end();
-            const exitCode = signal === 'SIGTERM' ? 0 : (code ?? 1);
             this.closeEmitter.fire(exitCode);
+        };
+        this.process.on('error', (error) => {
+            this.writeEmitter.fire(`VSXcode could not start the task's process in ${this.cwd}: ${error.message}\r\n`);
+            settle(1);
+        });
+        this.process.on('close', (code, signal) => {
+            settle(signal === 'SIGTERM' ? 0 : (code ?? 1));
         });
     }
 
