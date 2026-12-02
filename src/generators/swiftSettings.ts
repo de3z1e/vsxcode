@@ -348,7 +348,7 @@ export function generateTargetSettings(input: TargetSettingsInput): TargetSettin
     }
     cSettings.push(...headerSearchPathSettings(scope, targetSettings, projectDir, targetDir, logger));
 
-    // The evaluation replaces only the inner reference of a nested one, `$($(NAME))`, and leaves a `$(…)` as text.
+    // A `$(…)` the evaluation leaves as text (an `$(inherited)` no list merge took) makes SwiftPM refuse the whole manifest.
     const accepted = (entries: string[], kind: string): string[] => entries.filter((entry) => {
         if (!entry.includes('$(')) {
             return true;

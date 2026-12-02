@@ -25,12 +25,24 @@ function devicectlId(config: BuildTaskConfig): string {
     return config.deviceIdentifier || config.simulatorUdid || config.simulatorDevice;
 }
 
-// Shell-string path ($HOME-relative) to the built .app for the active destination and configuration, for double quotes
-// (a configuration whose name holds what acts there can't be picked: isOfferableConfigurationName).
-function appBundleShellPath(config: BuildTaskConfig): string {
+/**
+ * The built .app for the active destination and configuration as one zsh word: the folder in double quotes (its `$HOME`
+ * form; a configuration whose name holds what acts there can't be picked: isOfferableConfigurationName), the bundle's
+ * name single-quoted, so a product name holding a quote, a backtick or `$` is text. Every command uses it as it is,
+ * never inside quotes of its own, `/Info.plist` appended unquoted.
+ */
+export function appBundleShellWord(config: BuildTaskConfig): string {
     const derivedData = derivedDataShellPathForScheme(config.schemeName);
     const productDir = productDirForDestination(getDestinationType(config), buildConfigurationOf(config));
-    return `${derivedData}/Build/Products/${productDir}/${config.productName}.app`;
+    return `"${derivedData}/Build/Products/${productDir}/"${shellQuoted(`${config.productName}.app`)}`;
+}
+
+export function simulatorInstallCommandLine(udid: string, bundleId: string, appPath: string): string {
+    return [
+        `xcrun simctl boot "${udid}" 2>/dev/null || true`,
+        `xcrun simctl terminate "${udid}" "${bundleId}" 2>/dev/null || true`,
+        `xcrun simctl install "${udid}" ${shellQuoted(appPath)}`,
+    ].join(' && ');
 }
 
 export function buildCommandLine(config: BuildTaskConfig): string {
@@ -41,7 +53,7 @@ export function buildCommandLine(config: BuildTaskConfig): string {
     // IconServices keys its icon cache on the .app wrapper's mod date, which incremental
     // xcodebuild never bumps — Dock/Finder otherwise serve a stale icon after asset edits.
     if (getDestinationType(config) === 'mac') {
-        parts.push(`&& touch -c "${appBundleShellPath(config)}"`);
+        parts.push(`&& touch -c ${appBundleShellWord(config)}`);
     }
     return parts.join(' ');
 }
@@ -134,8 +146,8 @@ export function buildForTestingCommandLine(config: BuildTaskConfig): string {
 // previous bundle id and silently run stale code. `set -eo pipefail` (set
 // by xcodebuildArgs for build tasks) aborts on plutil failure; for tasks
 // that don't run xcodebuild first, callers prepend `set -e;`.
-const BUNDLE_ID_FROM_INFOPLIST = (appPath: string): string =>
-    `BID=$(plutil -extract CFBundleIdentifier raw -o - "${appPath}/Info.plist")`;
+const BUNDLE_ID_FROM_INFOPLIST = (app: string): string =>
+    `BID=$(plutil -extract CFBundleIdentifier raw -o - ${app}/Info.plist)`;
 
 const ASSERT_BID = `if [ -z "$BID" ]; then echo "ERROR: failed to read CFBundleIdentifier from Info.plist" >&2; exit 1; fi`;
 
@@ -145,7 +157,7 @@ export function buildInstallCommandLine(config: BuildTaskConfig, toolchain: Xcod
     if (getDestinationType(config) === 'mac') {
         return `echo 'error: Build and Install is not used for macOS targets. Use Build & Run (Cmd+R) instead.' >&2; exit 1`;
     }
-    const appPath = appBundleShellPath(config);
+    const appPath = appBundleShellWord(config);
 
     if (getDestinationType(config) === 'device') {
         const devId = devicectlId(config);
@@ -153,7 +165,7 @@ export function buildInstallCommandLine(config: BuildTaskConfig, toolchain: Xcod
             ...xcodebuildArgs(config, buildConfigurationOf(config)),
             'build 2>&1',
             `&& ${BUNDLE_ID_FROM_INFOPLIST(appPath)}`,
-            `&& xcrun devicectl device install app --device "${devId}" "${appPath}"`,
+            `&& xcrun devicectl device install app --device "${devId}" ${appPath}`,
             `&& xcrun devicectl device process launch --device "${devId}" "$BID"`,
         ].join(' ');
     }
@@ -165,7 +177,7 @@ export function buildInstallCommandLine(config: BuildTaskConfig, toolchain: Xcod
         `&& ${BUNDLE_ID_FROM_INFOPLIST(appPath)}`,
         `&& { xcrun simctl boot "${udid}" 2>/dev/null || true`,
         `; xcrun simctl terminate "${udid}" "$BID" 2>/dev/null || true`,
-        `; xcrun simctl install "${udid}" "${appPath}"`,
+        `; xcrun simctl install "${udid}" ${appPath}`,
         `; ${revealSimulatorCommand(udid, toolchain)}; }`,
     ].join(' ');
 }
@@ -178,7 +190,7 @@ export function runAndDebugCommandLine(config: BuildTaskConfig): string {
     if (getDestinationType(config) === 'mac') {
         return `echo 'error: Run and Debug is not used for macOS targets. Use Build & Run (Cmd+R) instead.' >&2; exit 1`;
     }
-    const appPath = appBundleShellPath(config);
+    const appPath = appBundleShellWord(config);
     if (getDestinationType(config) === 'device') {
         const devId = devicectlId(config);
         return `set -e; ${BUNDLE_ID_FROM_INFOPLIST(appPath)}; ${ASSERT_BID}; xcrun devicectl device process launch --device "${devId}" --console "$BID" 2>&1 | ${TIMESTAMP_LINES}`;
@@ -242,7 +254,7 @@ export function testingViewCommandLine(config: BuildTaskConfig, run: TestingView
 }
 
 export function debugConsoleCommandLine(config: BuildTaskConfig): string {
-    const appPath = appBundleShellPath(config);
+    const appPath = appBundleShellWord(config);
     const devId = devicectlId(config);
     return `set -e; ${BUNDLE_ID_FROM_INFOPLIST(appPath)}; ${ASSERT_BID}; xcrun devicectl device process launch --device "${devId}" --console --start-stopped --terminate-existing "$BID" 2>&1 | ${TIMESTAMP_LINES}`;
 }

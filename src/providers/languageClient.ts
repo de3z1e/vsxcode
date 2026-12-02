@@ -791,6 +791,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             const graph = buildGraph({
                 contents,
                 projectDir: root,
+                projectName: projectNameOf(selection.projectFilePath),
                 configurationName: selection.configuration,
                 // What the editor's build is given on its command line, where VSXcode's translation reads it.
                 commandLineSettings: editorTranslatedSettings(selection.configuration),

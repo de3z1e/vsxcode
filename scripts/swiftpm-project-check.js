@@ -1645,9 +1645,10 @@ const SCENARIOS = [
                 'GCC_PREPROCESSOR_DEFINITIONS = ("FEATURE_LEVEL=3", "$(inherited)");',
                 'HEADER_SEARCH_PATHS = ("\\"$(SRCROOT)/Vendor/include\\"", "$(MISSING_ROOT)/include", "$(SDKROOT)/usr/include/libxml2");',
                 'MY_CONDS = "ONE TWO";',
-                'MY_NAME = MY_CONDS;',
+                'MY_MORE = THREE;',
+                'MY_NAME = MY_MORE;',
                 'OTHER_SWIFT_FLAGS = "$(inherited) -DFLAG_$(TARGET_NAME)";',
-                // The last condition is a nested reference, of which the evaluation leaves the outer one as text.
+                // The last condition is a nested reference, followed as Xcode 27.2 follows it: MY_NAME names MY_MORE.
                 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(MY_CONDS) $($(MY_NAME))";'
             ];
             fs.writeFileSync(path.join(workspace.root, 'SyncApp.xcodeproj', 'project.pbxproj'),
@@ -1664,6 +1665,7 @@ const SCENARIOS = [
                 ['path: "."', "the target's folder: the one that holds all its files"],
                 ['.define("ONE")', 'the first condition another setting names'],
                 ['.define("TWO")', 'the second condition another setting names'],
+                ['.define("THREE")', 'the condition a nested reference names'],
                 ['.unsafeFlags(["-DFLAG_SyncApp"])', "the flag with the target's name"]
             ]) {
                 expect.that(manifest.includes(entry), `the manifest lacks ${what}: ${entry}`);
@@ -1677,8 +1679,8 @@ const SCENARIOS = [
                 'the log does not name the path under a setting defined nowhere');
             expect.that(logLines(open, 'header search path "$(SDKROOT)/usr/include/libxml2" lies outside the project\'s folder').length === 1,
                 'the log does not name the path under the SDK');
-            expect.that(logLines(open, '.define("$(MY_CONDS)") is left out: it still holds a build-setting reference').length === 1,
-                'the log does not name the entry a nested reference left');
+            expect.that(logLines(open, 'it still holds a build-setting reference').length === 0,
+                `an entry was left out for a reference: ${logLines(open, 'it still holds a build-setting reference').join(' | ')}`);
             // SwiftPM's own verdict on the manifest, asked in the temp workspace.
             const dump = spawnSync('swift', ['package', 'dump-package'], { cwd: workspace.root, encoding: 'utf8', timeout: 300000, maxBuffer: 64 * 1024 * 1024 });
             const reason = `${dump.stdout || ''}\n${dump.stderr || ''}`.split('\n').filter((line) => /invalid component|error: /.test(line)).slice(0, 2)

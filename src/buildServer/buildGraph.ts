@@ -10,7 +10,10 @@ import type { ProjectIndex, ProjectObject, ProjectReadError } from '../parsers/p
 import { isTestTarget } from '../parsers/targets';
 import { swiftFlagModel } from '../generators/swiftSettings';
 import { c99ExtIdentifier } from '../utils/c99Identifier';
+import { productNameGuess } from '../utils/productName';
 import { INHERITED, SettingScope, own } from '../parsers/settingScope';
+
+const DEFAULT_MODULE_NAME = '$(PRODUCT_NAME:c99extidentifier)';
 
 /**
  * What a build server answers for an Xcode project, computed from the project file alone: each native target's module
@@ -23,6 +26,8 @@ export interface BuildGraphInput {
     contents: string;
     /** The folder holding the `.xcodeproj` bundle. */
     projectDir: string;
+    /** The project's name, the bundle's without `.xcodeproj`: `$(PROJECT_NAME)`. A JS caller without one leaves it unknown. */
+    projectName: string;
     /** The configuration whose settings apply: the selected one for the editor; a package-mode generation passes its own. */
     configurationName: string;
     /** Settings the build is given on xcodebuild's command line, above every level of the project file, for every target. */
@@ -559,22 +564,24 @@ export function buildGraph(input: BuildGraphInput): BuildGraphTarget[] | Project
             ['SRCROOT', input.projectDir],
             ['PROJECT_DIR', input.projectDir],
             ['SDKROOT', sdkPath],
-            ['BUILT_PRODUCTS_DIR', products]
+            ['BUILT_PRODUCTS_DIR', products],
+            ['CONFIGURATION', input.configurationName],
+            ...(input.projectName === undefined ? [] : [['PROJECT_NAME', input.projectName] as [string, string]])
         ]), input.commandLineSettings);
 
         // The target's value wins even when it evaluates to nothing: then, as with no value at all, Xcode takes the SDK's.
         const deployment = scope.value(platform.deploymentSetting);
         const version = PLAIN_VERSION.test(deployment) ? deployment : sdk.defaultDeploymentTarget ?? '';
 
+        // PRODUCT_MODULE_NAME's Xcode default, also what its `$(inherited)` is below the project (measured).
         const moduleExpression = scope.raw('PRODUCT_MODULE_NAME');
-        const module = scope.evaluate(
-            typeof moduleExpression === 'string' && moduleExpression.length > 0 ? moduleExpression : '$(PRODUCT_NAME:c99extidentifier)',
-            ['PRODUCT_MODULE_NAME']
-        );
-        // A product name only Xcode could supply falls back to the target's own.
+        const module = typeof moduleExpression === 'string' && moduleExpression.length > 0
+            ? scope.scalar('PRODUCT_MODULE_NAME', DEFAULT_MODULE_NAME)
+            : scope.evaluate(DEFAULT_MODULE_NAME, ['PRODUCT_MODULE_NAME']);
+        // A product name only Xcode could supply falls back to the guess's identifier, never to a reference.
         const moduleName = module.complete && module.text.length > 0
             ? module.text
-            : c99ExtIdentifier(stringValue(object.productName) || name);
+            : c99ExtIdentifier(productNameGuess({ name, productName: stringValue(object.productName) }));
 
         const files = filesOf(index, input.projectDir, id, object, listing);
         const sources = [...new Set([...files.sources, ...(input.generatedSources?.get(name) ?? [])])].sort();

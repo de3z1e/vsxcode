@@ -48,7 +48,9 @@ src/
 │   ├── settingScope.ts          — a target's build settings as Xcode evaluates them: `$(NAME)` and `${NAME}`
 │   │                              followed through the names Xcode sets itself, the settings given on xcodebuild's
 │   │                              command line, the target's settings, then the project's, with `c99extidentifier`;
-│   │                              used by the build graph and the product name (no vscode import)
+│   │                              nested references, `$()`, an unclosed reference (referenceEnd), and a scalar's
+│   │                              `$(inherited)` as the next level's value (scalar); used by the build graph and the
+│   │                              product name (no vscode import)
 │   ├── xcprojIndex.ts           — lowers a JSON project file into the PBX objects Xcode's own conversion to pbxproj
 │   │                              gives: isa names, fields and orders VSXcode reads, stable synthetic ids, each
 │   │                              object's JSON pointer; or the reason Xcode would refuse the file; isXcprojText,
@@ -73,11 +75,13 @@ src/
 │   │                              graph's arguments are both rendered from
 │   ├── linkerSettings.ts        — .linkedFramework() from linked frameworks
 │   ├── resources.ts             — Resource entry formatting (.process/.copy)
-│   └── buildTasks.ts            — xcodebuild shell commands (build, build-install, run-and-debug), the Testing
-│                                  view's runs (testingViewCommandLine: every value a single-quoted word, a raw
-│                                  identifier's backticks kept), and the editor's build: one shape for a simulator,
-│                                  a generic iOS device and the Mac, unsigned, into the workspace's own folder, each
-│                                  argument quoted for the shell
+│   └── buildTasks.ts            — xcodebuild shell commands (build, build-install, run-and-debug), the built app's
+│                                  path as one word (appBundleShellWord, the bundle's name single-quoted), Build &
+│                                  Run's simulator install (simulatorInstallCommandLine), the Testing view's runs
+│                                  (testingViewCommandLine: every value a single-quoted word, a raw identifier's
+│                                  backticks kept), and the editor's build: one shape for a simulator, a generic iOS
+│                                  device and the Mac, unsigned, into the workspace's own folder, each argument quoted
+│                                  for the shell
 ├── writers/
 │   ├── projectEdit.ts           — the edit operations the syncs and the setting commands use, routed by format to
 │   │                              pbxproj.ts or xcproj.ts; beginChange/endChange around one logical change;
@@ -275,7 +279,8 @@ src/
     │                              that names the selected project and scheme (no vscode import)
     ├── productName.ts           — The name Xcode gives a target's product (`<name>.app`, the executable): the
     │                              `PRODUCT_NAME` setting as Xcode evaluates it, not the target's `productName`
-    │                              field, which is only the guess for a value that can't be evaluated (no vscode
+    │                              field, which is only the guess for a value that can't be evaluated, and the
+    │                              target's name where the field holds a reference (productNameGuess) (no vscode
     │                              import)
     ├── c99Identifier.ts         — Xcode's `c99extidentifier` operator, which makes a module name of a product
     │                              name: NFC, then `_` for every character outside ASCII letters, digits, `_` and

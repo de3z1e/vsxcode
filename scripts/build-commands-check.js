@@ -10,7 +10,9 @@
  * the four command lines of src/generators/buildTasks.ts built from it. Then the build configuration: with none
  * stored, `Release` and `App Store`, Build and Build and Install pass `-configuration '<name>'` (Debug when none is
  * stored) and every app path names `<name><platform suffix>`; Build for Testing and Test pass Debug whatever is
- * stored; the products folder the editor's callers get is still Debug's.
+ * stored; the products folder the editor's callers get is still Debug's. Then the command lines that name the built
+ * app, run by a real zsh with a product name holding a quote, a backtick and `$(…)`: each tool gets the app's literal
+ * path, as one word.
  *
  * Live (Xcode 27 or later with a simulator on the fixture's iOS version or later; skipped under an older Xcode,
  * which can't build the fixture): the SwiftUI fixture is built for a simulator with those flags, and the build
@@ -28,7 +30,10 @@
 // "id=…"` alone, in the flag list and in each of the four command lines, with no `-sdk`; a device keeps
 // `-allowProvisioningUpdates`; My Mac's flags are unchanged. And the build configuration: Build and Build and Install
 // pass the stored one (Debug when none is stored) and look for the app in its products folder; Build for Testing and
-// Test pass Debug. Then, under Xcode 27 or later, it builds the SwiftUI fixture for a simulator with those flags and
+// Test pass Debug. The app's path is one word whose bundle name is single-quoted (`appBundleShellWord`): run by a real
+// zsh with stand-in tools and a product name holding a quote, a backtick and `$(…)`, each command line that names the
+// app, and Build & Run's simulator install (`simulatorInstallCommandLine`, under /bin/sh), hands each tool the literal
+// path and runs nothing else. Then, under Xcode 27 or later, it builds the SwiftUI fixture for a simulator with those flags and
 // requires that the build request Xcode records overrides no `SDKROOT` (the override reaches package macro targets and
 // breaks them on the simulator); a control build with `-sdk iphonesimulator` put back must show the override; a
 // Release build lands in `Release-iphonesimulator` with its dSYM, and an unknown configuration name builds the
@@ -109,6 +114,12 @@ function checkShape() {
     }
 }
 
+/** What zsh (`-f`, this process's HOME) makes of one word: `print -r --` prints it as the command would receive it. */
+function zshValue(word, env = process.env) {
+    const printed = spawnSync('/bin/zsh', ['-f', '-c', `print -r -- ${word}`], { encoding: 'utf8', env });
+    return printed.status === 0 ? printed.stdout.replace(/\n$/, '') : `exit ${printed.status}: ${(printed.stderr || '').trim()}`;
+}
+
 /** The configuration words of a command line, as zsh would pass them: `-configuration 'App Store'` gives `App Store`. */
 function configurationOf(line) {
     const found = /-configuration '((?:[^']|'\\'')*)'/.exec(line);
@@ -125,25 +136,108 @@ function checkConfigurations() {
             const expected = stored ?? 'Debug';
             const label = `${name}, ${stored === undefined ? 'nothing stored' : stored}`;
             const folder = `Build/Products/${expected}${SUFFIX[name]}/MyApp.app`;
+            // The app as the user's command lines name it: one word, the folder in double quotes, the bundle single-quoted.
+            const word = `"$HOME/Library/Developer/VSCode/DerivedData/MyApp/Build/Products/${expected}${SUFFIX[name]}/"'MyApp.app'`;
             const build = tasks.buildCommandLine(config);
             report(configurationOf(build) === expected, `${label}: Build builds ${expected}`, configurationOf(build));
             report(configurationOf(tasks.buildForTestingCommandLine(config)) === 'Debug' && configurationOf(tasks.testCommandLine(config, NO_XCODE)) === 'Debug',
                 `${label}: Build for Testing and Test build Debug`);
             report(builtAppPath(config).endsWith(`/${folder}`), `${label}: the app is looked for in ${expected}${SUFFIX[name]}`, builtAppPath(config));
+            report(tasks.appBundleShellWord(config) === word && zshValue(word) === builtAppPath(config),
+                `${label}: the command lines' word for the app is that app`, `${tasks.appBundleShellWord(config)} → ${zshValue(tasks.appBundleShellWord(config))}`);
             if (name === 'mac') {
-                report(build.includes(`touch -c "$HOME/Library/Developer/VSCode/DerivedData/MyApp/${folder}"`), `${label}: Build touches that app`);
+                report(build.includes(`touch -c ${word}`), `${label}: Build touches that app`);
                 continue;
             }
             const install = tasks.buildInstallCommandLine(config, NO_XCODE);
-            report(configurationOf(install) === expected && install.includes(`/${folder}`), `${label}: Build and Install builds ${expected} and installs from its folder`);
-            report(tasks.runAndDebugCommandLine(config).includes(`/${folder}/Info.plist`), `${label}: Run and Debug reads the bundle id of that app`);
+            report(configurationOf(install) === expected && install.includes(` ${word}`), `${label}: Build and Install builds ${expected} and installs from its folder`);
+            report(tasks.runAndDebugCommandLine(config).includes(` ${word}/Info.plist`), `${label}: Run and Debug reads the bundle id of that app`);
             if (name !== 'simulator') {
-                report(tasks.debugConsoleCommandLine(config).includes(`/${folder}/Info.plist`), `${label}: the device console reads the bundle id of that app`);
+                report(tasks.debugConsoleCommandLine(config).includes(` ${word}/Info.plist`), `${label}: the device console reads the bundle id of that app`);
             }
         }
     }
     report(productDirForDestination('simulator') === 'Debug-iphonesimulator' && productDirForDestination('device') === 'Debug-iphoneos' && productDirForDestination('mac') === 'Debug',
         "the products folder the editor's callers ask for is still Debug's");
+}
+
+/**
+ * The user's command lines that name the built app, run by a real zsh (`-f`) in an empty folder with a product name
+ * holding a quote, a backtick and `$(…)` (each a real `mkdir` there, were it run): stand-ins for xcodebuild, plutil (it
+ * prints a bundle id), xcrun, touch and perl on PATH log their arguments, and each tool must get the app's literal
+ * path, `…/<name>.app` and `…/<name>.app/Info.plist`, the folder staying empty. Build & Run's simulator install
+ * (`simulatorInstallCommandLine`, which VS Code runs through /bin/sh) likewise.
+ */
+function checkComposedLines() {
+    console.log('the app path in the command lines, through the shell');
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-build-commands-lines-')));
+    try {
+        const bin = path.join(root, 'bin');
+        const cwd = path.join(root, 'cwd');
+        const home = path.join(root, 'home');
+        for (const folder of [bin, cwd, home]) { fs.mkdirSync(folder); }
+        const record = path.join(root, 'calls.jsonl');
+        const recorder = path.join(root, 'record.js');
+        fs.writeFileSync(recorder, `require('fs').appendFileSync(${JSON.stringify(record)}, JSON.stringify(process.argv.slice(2)) + '\\n');\n`);
+        const quoted = (text) => `'${text.replace(/'/g, `'\\''`)}'`;
+        const log = (tool) => `exec ${quoted(process.execPath)} ${quoted(recorder)} ${tool} "$@"`;
+        const stands = {
+            xcodebuild: log('xcodebuild'),
+            xcrun: log('xcrun'),
+            touch: log('touch'),
+            plutil: `${quoted(process.execPath)} ${quoted(recorder)} plutil "$@"\necho com.example.app`,
+            perl: 'cat'
+        };
+        for (const [tool, body] of Object.entries(stands)) {
+            fs.writeFileSync(path.join(bin, tool), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+        }
+        const run = (shell, args, line) => {
+            fs.writeFileSync(record, '');
+            const ran = spawnSync(shell, [...args, line], { cwd, encoding: 'utf8', env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, ZDOTDIR: home } });
+            return { status: ran.status, calls: fs.readFileSync(record, 'utf8').split('\n').filter(Boolean).map((text) => JSON.parse(text)), stderr: (ran.stderr || '').trim() };
+        };
+        const name = `My 'App' \`mkdir TICKED\` $(mkdir SUBSTITUTED)`;
+        const appOf = (dir) => path.join(home, 'Library', 'Developer', 'VSCode', 'DerivedData', 'MyApp', 'Build', 'Products', dir, `${name}.app`);
+        const hostile = (config) => ({ ...config, productName: name });
+        const cases = [
+            ['Build, the Mac', tasks.buildCommandLine(hostile(CONFIGS.mac)), [['touch', '-c', appOf('Debug')]]],
+            ['Build and Install, a simulator', tasks.buildInstallCommandLine(hostile(CONFIGS.simulator), NO_XCODE),
+                [['plutil', '-extract', 'CFBundleIdentifier', 'raw', '-o', '-', `${appOf('Debug-iphonesimulator')}/Info.plist`], ['xcrun', 'simctl', 'install', SIMULATOR_UDID, appOf('Debug-iphonesimulator')]]],
+            ['Build and Install, a device', tasks.buildInstallCommandLine(hostile(CONFIGS.device), NO_XCODE),
+                [['plutil', '-extract', 'CFBundleIdentifier', 'raw', '-o', '-', `${appOf('Debug-iphoneos')}/Info.plist`], ['xcrun', 'devicectl', 'device', 'install', 'app', '--device', CONFIGS.device.deviceIdentifier, appOf('Debug-iphoneos')]]],
+            ['Run and Debug, a simulator', tasks.runAndDebugCommandLine(hostile(CONFIGS.simulator)),
+                [['plutil', '-extract', 'CFBundleIdentifier', 'raw', '-o', '-', `${appOf('Debug-iphonesimulator')}/Info.plist`]]],
+            ['Run and Debug, a device', tasks.runAndDebugCommandLine(hostile(CONFIGS.device)),
+                [['plutil', '-extract', 'CFBundleIdentifier', 'raw', '-o', '-', `${appOf('Debug-iphoneos')}/Info.plist`]]],
+            ['the device console', tasks.debugConsoleCommandLine(hostile(CONFIGS.device)),
+                [['plutil', '-extract', 'CFBundleIdentifier', 'raw', '-o', '-', `${appOf('Debug-iphoneos')}/Info.plist`]]]
+        ];
+        const check = (label, ran, wanted) => {
+            const missing = wanted.filter((call) => !ran.calls.some((got) => JSON.stringify(got) === JSON.stringify(call)));
+            const made = fs.readdirSync(cwd);
+            for (const entry of made) { fs.rmSync(path.join(cwd, entry), { recursive: true, force: true }); }
+            report(missing.length === 0 && made.length === 0, `${label}: each tool gets the app's literal path, and nothing else runs`,
+                missing.length || made.length
+                    ? `missing ${JSON.stringify(missing)}; made ${JSON.stringify(made)}; got ${JSON.stringify(ran.calls).slice(0, 300)}${ran.stderr ? `; ${ran.stderr.split('\n')[0]}` : ''}`
+                    : undefined);
+        };
+        const environment = { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}` };
+        for (const [dir, config] of [['Debug-iphonesimulator', CONFIGS.simulator], ['Debug-iphoneos', CONFIGS.device], ['Debug', CONFIGS.mac]]) {
+            const printed = spawnSync('/bin/zsh', ['-f', '-c', `print -r -- ${tasks.appBundleShellWord(hostile(config))}`], { cwd, encoding: 'utf8', env: environment });
+            const made = fs.readdirSync(cwd);
+            report(printed.stdout === `${appOf(dir)}\n` && made.length === 0, `the word for ${dir}'s app is its literal path, and nothing runs`,
+                printed.stdout === `${appOf(dir)}\n` && made.length === 0 ? undefined : `printed ${JSON.stringify(printed.stdout)}; made ${JSON.stringify(made)}`);
+            for (const entry of made) { fs.rmSync(path.join(cwd, entry), { recursive: true, force: true }); }
+        }
+        for (const [label, line, wanted] of cases) {
+            check(label, run('/bin/zsh', ['-f', '-c'], line), wanted);
+        }
+        const absolute = path.join(root, 'Debug Products', `${name}.app`);
+        check("Build & Run's simulator install", run('/bin/sh', ['-c'], tasks.simulatorInstallCommandLine(SIMULATOR_UDID, 'com.example.app', absolute)),
+            [['xcrun', 'simctl', 'install', SIMULATOR_UDID, absolute]]);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
 }
 
 // ── Live ─────────────────────────────────────────────────────────────────────────────
@@ -270,6 +364,7 @@ function checkLive() {
 
 checkShape();
 checkConfigurations();
+checkComposedLines();
 checkLive();
 
 if (failures > 0) {

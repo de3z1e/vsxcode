@@ -68,12 +68,17 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `npm run test:build-commands` — Check the xcodebuild flags the build commands pass for each kind of destination, and
   that the request of a build for a simulator overrides no `SDKROOT`; and the build configuration they build and the
   products folder they install from (the stored one for Build and Build and Install, Debug for the test commands), a
-  Release build's products folder, and that an unknown configuration name builds the project's default one. The first
-  half needs no Xcode; the builds need a full Xcode 27 or later and a simulator on iOS 27 or later, and are reported as
-  skipped under an older Xcode. The full description is in `scripts/build-commands-check.js`.
-- `npm run test:product-name` — Check that VSXcode names a target's product as Xcode does
-  (`src/utils/productName.ts`), against `xcodebuild -showBuildSettings` for sixteen forms of `PRODUCT_NAME`. Requires
-  a full Xcode; **re-run after every Xcode upgrade**. The full description is in `scripts/product-name-check.js`.
+  Release build's products folder, and that an unknown configuration name builds the project's default one; and, run by
+  a real zsh with stand-in tools, that every command line naming the built app hands each tool its literal path when
+  the product name holds a quote, a backtick and `$(…)`. The first half needs no Xcode; the builds need a full Xcode 27
+  or later and a simulator on iOS 27 or later, and are reported as skipped under an older Xcode. The full description
+  is in `scripts/build-commands-check.js`.
+- `npm run test:product-name` — Check that VSXcode names a target's product and module as Xcode does
+  (`src/utils/productName.ts`, the build graph's module name): first against Xcode 27.2's answers recorded in the script
+  (nested references, `$(inherited)`, `$(CONFIGURATION)`, an unclosed reference, a field holding a reference), with no
+  Xcode; then every form of `PRODUCT_NAME` against `xcodebuild -showBuildSettings`, and each recorded answer against
+  what the selected Xcode gives now. The live half requires a full Xcode; **re-run after every Xcode upgrade**. The
+  full description is in `scripts/product-name-check.js`.
 - `npm run test:build-graph` — Check that the build graph (`src/buildServer/buildGraph.ts`) gives each target the
   module name, Swift sources, dependencies, Core Data models and compiler arguments Xcode uses, by building fixtures
   for a simulator, a device and the Mac and comparing Xcode's own driver lines; also both project formats, the folder

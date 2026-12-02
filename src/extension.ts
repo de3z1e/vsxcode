@@ -63,9 +63,9 @@ import {
 } from './utils/coreDataCodegen';
 import { removeUnusedWorkspaceTrees } from './utils/workspaceTrees';
 import { XcodeBuildTaskProvider, TASK_TYPE } from './providers/taskProvider';
-import { editorBuildCommandLine, editorListingCommandLine } from './generators/buildTasks';
+import { editorBuildCommandLine, editorListingCommandLine, simulatorInstallCommandLine } from './generators/buildTasks';
 import { UserActivity } from './utils/userActivity';
-import { resolveProductName } from './utils/productName';
+import { productNameGuess, resolveProductName } from './utils/productName';
 import { EXCLUSIONS_KEY, EXCLUSIONS_SECTION, EXCLUSIONS_STATE_KEY, SWIFT_EXTENSION_ID, planExclusions, planRemoval, wantedEntries } from './utils/swiftExtensionExclusions';
 import { DISABLE_KEY, DISABLE_SETTING, SERVER_SECTION, SERVER_STATE_KEY, isTrackedByGit, planOnStart, planOnStop, stateOf, turnOffDialog, turnOffRefusal } from './utils/swiftExtensionServer';
 import type { ServerOffPlan, ServerOffState } from './utils/swiftExtensionServer';
@@ -446,7 +446,7 @@ interface ProjectTargetFiles {
  * Undefined, said once, where the graph can't be computed. `buildGraph` is required here, only when a generation runs:
  * package mode loads no other module of the in-memory support.
  */
-function projectTargetFiles(rootPath: string, contents: string, configurationName: string, destination: DestinationType, swiftVersion: string, nativeTargets: readonly NativeTarget[], logger: (message: string) => void): ProjectTargetFiles | undefined {
+function projectTargetFiles(rootPath: string, projectName: string, contents: string, configurationName: string, destination: DestinationType, swiftVersion: string, nativeTargets: readonly NativeTarget[], logger: (message: string) => void): ProjectTargetFiles | undefined {
     const unchanged = 'every target is declared by its folder, as before';
     let developerDir: string;
     try {
@@ -460,7 +460,7 @@ function projectTargetFiles(rootPath: string, contents: string, configurationNam
     try {
         const { buildGraph } = require('./buildServer/buildGraph') as typeof import('./buildServer/buildGraph');
         graph = buildGraph({
-            contents, projectDir: rootPath, configurationName, destination, developerDir,
+            contents, projectDir: rootPath, projectName, configurationName, destination, developerDir,
             // The sources depend on neither; nothing is written there.
             productsRoot: path.join(os.tmpdir(), 'vsxcode-package-mode-products'), moduleCachePath: path.join(os.tmpdir(), 'vsxcode-package-mode-module-cache'),
             toolchainSwiftVersion: swiftVersion, hostArchitecture: os.arch() === 'x64' ? 'x86_64' : 'arm64'
@@ -576,7 +576,9 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
         throw noTargetsError('No native targets found in the Xcode project.', projectFile, pbxContents);
     }
 
-    const targetFiles = projectTargetFiles(rootPath, pbxContents, configurationName, destinationType, swiftVersion, nativeTargets, logger);
+    // The project's name: the package's, and `$(PROJECT_NAME)` for the graph.
+    const packageName = path.basename(selectedProject, '.xcodeproj');
+    const targetFiles = projectTargetFiles(rootPath, packageName, pbxContents, configurationName, destinationType, swiftVersion, nativeTargets, logger);
     const leftWithout = new Set(nativeTargets.map((target) => target.name).filter((name) => targetFiles?.kept.get(name)?.length === 0));
     for (const name of leftWithout) {
         sayTargetFilesOnce(logger, `[package] ${name} keeps no Swift file of its own: it is not declared`);
@@ -585,8 +587,6 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
     const manifestPath = path.join(rootPath, 'Package.swift');
     /** The model bundles of the targets whose entry changed: their Core Data classes come from the graph's, not from declared resources. */
     const graphModels = new Map<string, string[]>();
-
-    const packageName = path.basename(selectedProject, '.xcodeproj');
 
     // A local package the project lists as a plain folder: the dependencies on its products name no package.
     const packageFolders = findLocalPackageFolders(pbxContents, rootPath);
@@ -2676,7 +2676,7 @@ export function activate(context: vscode.ExtensionContext): void {
             if (pick) {
                 const target = data.targets.find((t) => t.name === pick.targetName)!;
                 const rootPath = vscode.workspace.workspaceFolders![0].uri.fsPath;
-                let productName = target.productName || target.name;
+                let productName = productNameGuess(target);
                 try {
                     const pbxContents = await fsp.readFile(definitionFileOf(path.join(rootPath, config.projectFile)).path, 'utf8');
                     productName = resolveProductName(pbxContents, target, config.projectFile, buildConfigurationOf(config));
@@ -3175,14 +3175,7 @@ export function activate(context: vscode.ExtensionContext): void {
         const cp = await import('child_process');
         log(`[simulator-debug] installing ${appPath} (bundleId=${bundleId}, source=${resolved.source})`);
         await new Promise<void>((resolve, reject) => {
-            cp.exec(
-                [
-                    `xcrun simctl boot "${udid}" 2>/dev/null || true`,
-                    `xcrun simctl terminate "${udid}" "${bundleId}" 2>/dev/null || true`,
-                    `xcrun simctl install "${udid}" "${appPath}"`,
-                ].join(' && '),
-                (error) => error ? reject(error) : resolve()
-            );
+            cp.exec(simulatorInstallCommandLine(udid, bundleId, appPath), (error) => error ? reject(error) : resolve());
         });
         if (runId !== currentRunId) return;
         // The app is installed either way, so a simulator that won't show is reported, not fatal.

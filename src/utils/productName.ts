@@ -2,7 +2,7 @@
 import * as path from 'path';
 
 import { getBuildSettingsForTarget, getProjectBuildSettings } from '../parsers/buildSettings';
-import { INHERITED, SettingScope } from '../parsers/settingScope';
+import { SettingScope } from '../parsers/settingScope';
 
 export interface ProductNameTarget {
     name: string;
@@ -10,9 +10,15 @@ export interface ProductNameTarget {
     buildConfigurationListId?: string;
 }
 
+/** The target's `productName` field, unless it holds a reference (`$(TARGET_NAME)`), which must reach no shell. */
+export function productNameGuess(target: Pick<ProductNameTarget, 'name' | 'productName'>): string {
+    return target.productName && !/\$[({]/.test(target.productName) ? target.productName : target.name;
+}
+
 /**
- * `PRODUCT_NAME` as Xcode evaluates it for the target, which names `<name>.app`. The `productName` field is only what
- * Xcode wrote when the target was made (Xcode 27's template writes `MyApp`), so it is the guess for a value this can't evaluate.
+ * `PRODUCT_NAME` as Xcode evaluates it for the target, which names `<name>.app`: nested references, `$(inherited)` and
+ * the configuration's name included (measured with Xcode 27.2). The `productName` field is only what Xcode wrote when the
+ * target was made (Xcode 27's template writes `MyApp`), so it is the guess for a value this can't evaluate.
  */
 export function resolveProductName(contents: string, target: ProductNameTarget, projectFile: string, configurationName: string = 'Debug'): string {
     const targetSettings = target.buildConfigurationListId
@@ -20,15 +26,15 @@ export function resolveProductName(contents: string, target: ProductNameTarget, 
         : null;
     const scope = new SettingScope(targetSettings, getProjectBuildSettings(contents, configurationName), new Map([
         ['TARGET_NAME', target.name],
-        ['PROJECT_NAME', path.basename(projectFile, '.xcodeproj')]
+        ['PROJECT_NAME', path.basename(projectFile, '.xcodeproj')],
+        ['CONFIGURATION', configurationName]
     ]));
-    const raw = scope.raw('PRODUCT_NAME');
-    if (typeof raw === 'string') {
-        const evaluated = scope.evaluate(raw, ['PRODUCT_NAME']);
+    if (typeof scope.raw('PRODUCT_NAME') === 'string') {
+        const evaluated = scope.scalar('PRODUCT_NAME');
         const name = evaluated.text.trim();
-        if (evaluated.complete && name.length > 0 && !name.includes(INHERITED)) {
+        if (evaluated.complete && name.length > 0) {
             return name;
         }
     }
-    return target.productName || target.name;
+    return productNameGuess(target);
 }

@@ -1475,12 +1475,13 @@
   ],
   "cSettings": [
    ".define(\"LEVEL\", to: \"3\")",
-   ".define(\"PAIR\", to: \"A=B\")"
+   ".define(\"PAIR\", to: \"A=B\")",
+   ".define(\"NESTED\", to: \"\")",
+   ".define(\"FOLLOWED\", to: \"9\")"
   ],
   "log": [
    "[cSettings] the definition of QUOTED is left out: its value holds a quote or a backslash, which SwiftPM does not pass on whole",
-   "[cSettings] the definition of ESCAPED is left out: its value holds a quote or a backslash, which SwiftPM does not pass on whole",
-   "[cSettings] .define(\"NESTED\", to: \"$()\") is left out: it still holds a build-setting reference, which SwiftPM refuses"
+   "[cSettings] the definition of ESCAPED is left out: its value holds a quote or a backslash, which SwiftPM does not pass on whole"
   ]
  },
  "derived: definitions / SwiftUISample / Debug / tools 6.2": {
@@ -1500,12 +1501,13 @@
   ],
   "cSettings": [
    ".define(\"LEVEL\", to: \"3\")",
-   ".define(\"PAIR\", to: \"A=B\")"
+   ".define(\"PAIR\", to: \"A=B\")",
+   ".define(\"NESTED\", to: \"\")",
+   ".define(\"FOLLOWED\", to: \"9\")"
   ],
   "log": [
    "[cSettings] the definition of QUOTED is left out: its value holds a quote or a backslash, which SwiftPM does not pass on whole",
-   "[cSettings] the definition of ESCAPED is left out: its value holds a quote or a backslash, which SwiftPM does not pass on whole",
-   "[cSettings] .define(\"NESTED\", to: \"$()\") is left out: it still holds a build-setting reference, which SwiftPM refuses"
+   "[cSettings] the definition of ESCAPED is left out: its value holds a quote or a backslash, which SwiftPM does not pass on whole"
   ]
  },
  "derived: definitions / SwiftUISample / Debug / tools 6.4": {
@@ -1525,12 +1527,13 @@
   ],
   "cSettings": [
    ".define(\"LEVEL\", to: \"3\")",
-   ".define(\"PAIR\", to: \"A=B\")"
+   ".define(\"PAIR\", to: \"A=B\")",
+   ".define(\"NESTED\", to: \"\")",
+   ".define(\"FOLLOWED\", to: \"9\")"
   ],
   "log": [
    "[cSettings] the definition of QUOTED is left out: its value holds a quote or a backslash, which SwiftPM does not pass on whole",
-   "[cSettings] the definition of ESCAPED is left out: its value holds a quote or a backslash, which SwiftPM does not pass on whole",
-   "[cSettings] .define(\"NESTED\", to: \"$()\") is left out: it still holds a build-setting reference, which SwiftPM refuses"
+   "[cSettings] the definition of ESCAPED is left out: its value holds a quote or a backslash, which SwiftPM does not pass on whole"
   ]
  },
  "derived: definitions / SwiftUISample / Release / tools 5.9": {

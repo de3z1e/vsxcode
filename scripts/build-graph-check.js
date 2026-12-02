@@ -179,13 +179,17 @@ function layOut(root, folderName, fixture) {
 
 // ── Package.swift's settings ─────────────────────────────────────────────────────────
 
-/** The SwiftUI fixture's project with more definitions in its Debug list: no fixture holds one with a value besides `DEBUG=1`, nor a nested reference. */
+/**
+ * The SwiftUI fixture's project with more definitions in its Debug list: no fixture holds one with a value besides
+ * `DEBUG=1`, nor a nested reference. Two settings beside the list give the nested reference whose names are defined.
+ */
 function withDefinitions(text) {
-    const first = '\t\t\t\t\t"DEBUG=1",\n';
-    if (text.split(first).length !== 2) { throw new Error('the SwiftUI fixture does not hold its list of definitions once'); }
-    // The last one holds a nested reference, of which the evaluation leaves `$()`.
-    const more = ['"LEVEL=3"', '"PAIR=A=B"', '"QUOTED=\\"x\\""', '"ESCAPED=\\\\\\"y\\\\\\""', 'PLAIN_FLAG', '"NESTED=$($(LEVEL_NAME))"'];
-    return text.replace(first, () => first + more.map((item) => `\t\t\t\t\t${item},\n`).join(''));
+    const list = '\t\t\t\tGCC_PREPROCESSOR_DEFINITIONS = (\n\t\t\t\t\t"DEBUG=1",\n';
+    if (text.split(list).length !== 2) { throw new Error('the SwiftUI fixture does not hold its list of definitions once'); }
+    // Nested references, as Xcode 27.2 evaluates them: NESTED's outer name is `$()`, empty (`NESTED=`); FOLLOWED's is
+    // LEVEL_TOP, 9.
+    const more = ['"LEVEL=3"', '"PAIR=A=B"', '"QUOTED=\\"x\\""', '"ESCAPED=\\\\\\"y\\\\\\""', 'PLAIN_FLAG', '"NESTED=$($(LEVEL_NAME))"', '"FOLLOWED=$(LEVEL_$(KIND))"'];
+    return text.replace(list, () => `\t\t\t\tKIND = TOP;\n\t\t\t\tLEVEL_TOP = 9;\n${list}${more.map((item) => `\t\t\t\t\t${item},\n`).join('')}`);
 }
 
 /**
