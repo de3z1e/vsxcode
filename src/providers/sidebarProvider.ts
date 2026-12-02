@@ -6,8 +6,8 @@ import { execFile as execFileCallback } from 'child_process';
 import type { BuildTaskConfig, NativeTarget } from '../types/interfaces';
 import { listAvailableSimulators, listPhysicalDevices, type SimulatorDevice, type PhysicalDevice } from '../utils/simulator';
 import { parseNativeTargets, isTestTarget } from '../parsers/targets';
-import { getBuildSettingsForTarget, getProjectBuildSettings, platformsSupported } from '../parsers/buildSettings';
-import { buildConfigurationOf, DEFAULT_BUILD_CONFIGURATION, getDestinationType, productDirForDestination } from '../utils/destination';
+import { getBuildSettingsForTarget, getProjectBuildSettings, platformsSupported, projectConfigurationNames, targetPlatforms } from '../parsers/buildSettings';
+import { buildConfigurationOf, configurationForProject, DEFAULT_BUILD_CONFIGURATION, getDestinationType, productDirForDestination } from '../utils/destination';
 import { detectSupportedSwiftVersions, isXcodeFirstLaunchComplete } from '../utils/version';
 import { listInstalledSimulatorApps, effectiveBundleId, installableBundleIds, bundleIdsInEveryConfiguration, hasBuildSettingReference, resolveBuiltBundleIds, DEV_BUNDLE_ID_SUFFIX, type InstalledAppSummary } from '../utils/bundleId';
 import { describeResolution, resolveProjectFile } from '../utils/projectFile';
@@ -615,8 +615,10 @@ export async function autoConfigureBuildTasks(
             return false;
         }
         const target = nonTestTargets[0];
+        // The configuration the reconcile stores next, so a project without Debug isn't read as iOS-only.
+        const configuration = configurationForProject(undefined, projectConfigurationNames(pbxContents)) ?? DEFAULT_BUILD_CONFIGURATION;
 
-        const resolvedProductName = resolveProductName(pbxContents, target, projectFile);
+        const resolvedProductName = resolveProductName(pbxContents, target, projectFile, configuration);
 
         let schemeName = path.basename(projectFile, '.xcodeproj');
         if (await isXcodeFirstLaunchComplete()) {
@@ -636,11 +638,7 @@ export async function autoConfigureBuildTasks(
             promptXcodeFirstLaunch();
         }
 
-        const targetSettings = target.buildConfigurationListId
-            ? getBuildSettingsForTarget(pbxContents, target.buildConfigurationListId, 'Debug')
-            : null;
-        const projectSettings = getProjectBuildSettings(pbxContents, 'Debug');
-        const caps = platformsSupported(targetSettings, projectSettings);
+        const caps = targetPlatforms(pbxContents, target.buildConfigurationListId, configuration);
 
         const simulators = await listAvailableSimulators();
         let config: BuildTaskConfig;

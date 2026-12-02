@@ -1196,6 +1196,34 @@ const SCENARIOS = [
         }
     },
     {
+        name: 'a Mac-only project without a configuration named Debug: auto-configure and the build-task wizard read its platforms in its own configuration',
+        run() {
+            const expect = expectations('Mac-only, no Debug');
+            // SyncApp for the Mac alone: its configurations Dev and Prod at both levels, Prod the default, SDKROOT macosx.
+            const project = SYNC_APP_PBXPROJ.split('name = Debug;').join('name = Dev;').split('name = Release;').join('name = Prod;')
+                .split('defaultConfigurationName = Release;').join('defaultConfigurationName = Prod;').split('SDKROOT = iphoneos;').join('SDKROOT = macosx;');
+            const count = (text) => project.split(text).length - 1;
+            expect.that(count('name = Dev;') === 2 && count('name = Prod;') === 2 && count('defaultConfigurationName = Prod;') === 2 && count('SDKROOT = macosx;') === 2
+                && !/name = (?:Debug|Release);|SDKROOT = iphoneos;/.test(project), "the fixture's replacements did not land as planned");
+            const workspace = makeWorkspace('ordinary-fresh');
+            fs.writeFileSync(path.join(workspace.root, 'SyncApp.xcodeproj', 'project.pbxproj'), project);
+            const stored = () => { try { return JSON.parse(fs.readFileSync(workspace.statePath, 'utf8')).buildTaskConfig || {}; } catch { return {}; } };
+            const [open] = runSteps(workspace, [{ kind: 'activate', untilLog: 'defines no configuration Debug: Dev is selected in its place', timeoutMs: 120000 }]);
+            checkNoCrash(open, expect);
+            const first = stored();
+            expect.that(first.destinationType === 'mac' && first.simulatorDevice === 'My Mac' && first.buildConfiguration === 'Dev'
+                && logLines(open, '[build-configuration] SyncApp.xcodeproj defines no configuration Debug: Dev is selected in its place').length === 1,
+                `auto-configure stored ${JSON.stringify({ destinationType: first.destinationType, device: first.simulatorDevice, configuration: first.buildConfiguration })}`);
+            const [, configured] = runSteps(workspace, [{ kind: 'activate' }, { kind: 'command', id: 'vsxcode.generateBuildTasks', inputs: ['My Mac'] }]);
+            checkNoCrash(configured, expect);
+            const devicePick = of(configured, 'quickPick').find((event) => (event.labels || []).includes('My Mac'));
+            expect.that(devicePick !== undefined && of(configured, 'state').some((event) => event.key === 'buildTaskConfig') && stored().destinationType === 'mac',
+                // Counts only: the device pick lists this Mac's own devices by name.
+                `the build-task wizard ${devicePick ? 'offered' : 'did not offer'} My Mac among ${of(configured, 'quickPick').map((event) => (event.labels || []).length).join(', ') || 'no'} item(s) and stored ${JSON.stringify(stored().destinationType)}`);
+            return { workspace, problems: expect.problems, logs: [open, configured] };
+        }
+    },
+    {
         name: "a stored build configuration the project doesn't define is replaced when the workspace opens, and when a project-file change removes the selected one, in both formats",
         run() {
             const expect = expectations('configuration gone');

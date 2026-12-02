@@ -115,6 +115,12 @@ export function getProjectBuildSettings(
     return listId === undefined ? null : getBuildSettingsForTarget(pbxContents, listId, configurationName);
 }
 
+/** A target's platforms in a configuration; required, since a configuration the project lacks reads as iOS. */
+export function targetPlatforms(pbxContents: string, buildConfigurationListId: string | undefined, configurationName: string): { ios: boolean; mac: boolean } {
+    const targetSettings = buildConfigurationListId ? getBuildSettingsForTarget(pbxContents, buildConfigurationListId, configurationName) : null;
+    return platformsSupported(targetSettings, getProjectBuildSettings(pbxContents, configurationName));
+}
+
 /**
  * Determine which Apple platforms a target can build for. Checks the target's
  * own settings first and falls back to project-level settings, since

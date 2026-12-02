@@ -24,7 +24,7 @@ import { followsFolderRule, keptSources, targetLayout, usableFiles } from './gen
 import type { TargetLayout } from './generators/targetFiles';
 import { readProject, resolvedPath } from './parsers/projectIndex';
 import { findLocalPackageFolders, parseSwiftPackageReferences, parseSwiftPackageProductDependencies } from './parsers/packages';
-import { getBuildSettingsForTarget, getProjectBuildSettings, resolveConfigurationListId, platformsSupported, projectConfigurationNames } from './parsers/buildSettings';
+import { getBuildSettingsForTarget, getProjectBuildSettings, resolveConfigurationListId, projectConfigurationNames, targetPlatforms } from './parsers/buildSettings';
 import { parseDefaultLocalization, parseDeploymentTargets, parseExcludedFiles, parseSwiftVersion, usesSwiftPMObjectIds } from './parsers/project';
 import { SWIFTPM_PROJECT_CHOICES_KEY, createSwiftPMProjects, swiftPMOwnedProjects } from './utils/swiftPMProject';
 import type { SwiftPMProjectChoice, SwiftPMProjectDecision, SwiftPMProjectPrompt } from './utils/swiftPMProject';
@@ -36,7 +36,7 @@ import { buildPackageSwift, formatPackageDependencyEntry } from './generators/pa
 import { listAvailableSimulators, replacementSimulator, listPhysicalDevices, devicectlInstall, checkDeviceReady, getMyMacDestination, listSimulatorAppProcesses, waitForNewSimulatorAppProcess } from './utils/simulator';
 import { findDeviceSymbols, deviceSupportFolderName, prepareDeviceSupport, PrepareAbortedError } from './utils/deviceSupport';
 import type { SimulatorAppQuery, SimulatorAppProcess, PhysicalDevice } from './utils/simulator';
-import { getDestinationType, builtAppPath, buildConfigurationOf, configurationForProject, derivedDataBasePath, editorDerivedDataPath, indexPathForWorkspace } from './utils/destination';
+import { getDestinationType, builtAppPath, buildConfigurationOf, configurationForProject, DEFAULT_BUILD_CONFIGURATION, derivedDataBasePath, editorDerivedDataPath, indexPathForWorkspace } from './utils/destination';
 import { detectXcodeToolchain, revealSimulator, canPrepareDeviceSupport, needsNewerXcodeForJSON } from './utils/xcodeToolchain';
 import type { XcodeToolchain } from './utils/xcodeToolchain';
 import {
@@ -1008,11 +1008,8 @@ async function configureBuildTasks(rootPath: string, workspaceState: vscode.Meme
         workspaceState.get<BuildTaskConfig>('buildTaskConfig')?.buildConfiguration, projectConfigurationNames(pbxContents));
     const resolvedProductName = resolveProductName(pbxContents, selectedTarget, selectedProject, buildConfiguration);
 
-    const targetSettings = selectedTarget.buildConfigurationListId
-        ? getBuildSettingsForTarget(pbxContents, selectedTarget.buildConfigurationListId, 'Debug')
-        : null;
-    const projectSettings = getProjectBuildSettings(pbxContents, 'Debug');
-    const caps = platformsSupported(targetSettings, projectSettings);
+    // The selection's configuration, not Debug: a project without Debug would read as iOS-only.
+    const caps = targetPlatforms(pbxContents, selectedTarget.buildConfigurationListId, buildConfiguration ?? DEFAULT_BUILD_CONFIGURATION);
 
     const [simulators, physicalDevices] = await Promise.all([
         listAvailableSimulators(),
