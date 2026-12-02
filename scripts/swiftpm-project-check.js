@@ -249,6 +249,75 @@ function replaceInObject(text, id, from, to) {
     if (end === -1) { throw new Error(`the fixture has no object ${id}`); }
     return text.slice(0, start) + replaceOnce(text.slice(start, end), from, to) + text.slice(end);
 }
+/**
+ * SyncApp's pbxproj with an aggregate target, Lint, that SyncApp depends on, as Xcode writes one: a configuration list of
+ * its own, a container item proxy and a target dependency. plutil takes it and `xcodebuild -list` lists both targets.
+ */
+function withAggregateLint(text) {
+    let edited = replaceOnce(text, '/* Begin PBXBuildFile section */', `/* Begin PBXAggregateTarget section */
+\t\tF10000000000000000000A01 /* Lint */ = {
+\t\t\tisa = PBXAggregateTarget;
+\t\t\tbuildConfigurationList = F10000000000000000000A04 /* Build configuration list for PBXAggregateTarget "Lint" */;
+\t\t\tbuildPhases = (
+\t\t\t);
+\t\t\tdependencies = (
+\t\t\t);
+\t\t\tname = Lint;
+\t\t\tproductName = Lint;
+\t\t};
+/* End PBXAggregateTarget section */
+
+/* Begin PBXBuildFile section */`);
+    edited = replaceOnce(edited, '/* End PBXBuildFile section */\n', `/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+\t\tF10000000000000000000A03 /* PBXContainerItemProxy */ = {
+\t\t\tisa = PBXContainerItemProxy;
+\t\t\tcontainerPortal = A10000000000000000000001 /* Project object */;
+\t\t\tproxyType = 1;
+\t\t\tremoteGlobalIDString = F10000000000000000000A01;
+\t\t\tremoteInfo = Lint;
+\t\t};
+/* End PBXContainerItemProxy section */
+`);
+    edited = replaceOnce(edited, '/* End PBXSourcesBuildPhase section */\n', `/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+\t\tF10000000000000000000A02 /* PBXTargetDependency */ = {
+\t\t\tisa = PBXTargetDependency;
+\t\t\ttarget = F10000000000000000000A01 /* Lint */;
+\t\t\ttargetProxy = F10000000000000000000A03 /* PBXContainerItemProxy */;
+\t\t};
+/* End PBXTargetDependency section */
+`);
+    edited = replaceOnce(edited, '/* End XCBuildConfiguration section */', `\t\tF10000000000000000000A05 /* Debug */ = {
+\t\t\tisa = XCBuildConfiguration;
+\t\t\tbuildSettings = {
+\t\t\t};
+\t\t\tname = Debug;
+\t\t};
+\t\tF10000000000000000000A06 /* Release */ = {
+\t\t\tisa = XCBuildConfiguration;
+\t\t\tbuildSettings = {
+\t\t\t};
+\t\t\tname = Release;
+\t\t};
+/* End XCBuildConfiguration section */`);
+    edited = replaceOnce(edited, '/* End XCConfigurationList section */', `\t\tF10000000000000000000A04 /* Build configuration list for PBXAggregateTarget "Lint" */ = {
+\t\t\tisa = XCConfigurationList;
+\t\t\tbuildConfigurations = (
+\t\t\t\tF10000000000000000000A05 /* Debug */,
+\t\t\t\tF10000000000000000000A06 /* Release */,
+\t\t\t);
+\t\t\tdefaultConfigurationIsVisible = 0;
+\t\t\tdefaultConfigurationName = Release;
+\t\t};
+/* End XCConfigurationList section */`);
+    edited = replaceInObject(edited, 'A10000000000000000000601', 'dependencies = (\n\t\t\t);', 'dependencies = (\n\t\t\t\tF10000000000000000000A02 /* PBXTargetDependency */,\n\t\t\t);');
+    return replaceOnce(edited, 'targets = (\n\t\t\t\tA10000000000000000000601 /* SyncApp */,\n\t\t\t);',
+        'targets = (\n\t\t\t\tA10000000000000000000601 /* SyncApp */,\n\t\t\t\tF10000000000000000000A01 /* Lint */,\n\t\t\t);');
+}
+
 /** SyncApp's Release configurations in pbxproj/synchronized.txt: the project's and the target's. */
 const RELEASE_OF_PROJECT = 'A10000000000000000000A03';
 const RELEASE_OF_TARGET = 'E70000000000000000000A06';
@@ -453,6 +522,19 @@ const SCENARIOS = [
             } finally {
                 fs.rmSync(root, { recursive: true, force: true });
             }
+            // No product and no target left: empty lists, which SwiftPM accepts, where it refused the placeholders.
+            const { buildPackageSwift } = require(path.join(OUT, 'generators', 'packageSwift.js'));
+            const empty = buildPackageSwift({ packageName: 'App', swiftVersion: '6.4', platforms: [{ platform: 'iOS', version: '17.0' }], products: [], dependencies: [], targets: [] });
+            expect.that(/\n    products: \[\],\n    targets: \[\]\n\)\n$/.test(empty) && !/Library|Placeholder/.test(empty),
+                `no product and no target are written as empty lists: ${JSON.stringify(empty.slice(empty.indexOf('products:')))}`);
+            const emptyRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-swiftpm-empty-')));
+            try {
+                fs.writeFileSync(path.join(emptyRoot, 'Package.swift'), empty);
+                const run = spawnSync('xcrun', ['swift', 'package', '--package-path', emptyRoot, '--scratch-path', path.join(emptyRoot, '.scratch'), 'describe', '--type', 'json'], { encoding: 'utf8', timeout: 300000 });
+                expect.that(run.status === 0, `SwiftPM refuses the manifest with no product and no target: ${(run.stderr || '').split('\n').find((line) => /error/.test(line))}`);
+            } finally {
+                fs.rmSync(emptyRoot, { recursive: true, force: true });
+            }
             return { problems: expect.problems, logs: [] };
         }
     },
@@ -511,6 +593,56 @@ const SCENARIOS = [
                 fs.rmSync(derivedSourcesPathForWorkspace(work), { recursive: true, force: true });
             }
             return { problems: expect.problems, logs: open ? [open] : [] };
+        }
+    },
+    {
+        name: 'package mode: a manifest SwiftPM accepts with no product left (a main.swift target) and with a dependency on an aggregate target',
+        run() {
+            const expect = expectations('manifests SwiftPM accepts');
+            const logs = [];
+            const made = [];
+            // With a scratch folder of its own, so SwiftPM writes nothing into the workspace.
+            const describe = (workspace) => {
+                const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-swiftpm-describe-'));
+                try {
+                    const run = spawnSync('xcrun', ['swift', 'package', '--package-path', workspace.root, '--scratch-path', scratch, 'describe', '--type', 'json'], { encoding: 'utf8', timeout: 300000 });
+                    return { status: run.status, error: (run.stderr || '').split('\n').find((line) => /error/.test(line)) };
+                } finally {
+                    fs.rmSync(scratch, { recursive: true, force: true });
+                }
+            };
+            const manifestOf = (workspace) => { try { return fs.readFileSync(path.join(workspace.root, 'Package.swift'), 'utf8'); } catch { return ''; } };
+            try {
+                // (a) The only target holds a main.swift, which SwiftPM makes an executable: no library product is left.
+                const tool = makeWorkspace('ordinary-fresh');
+                made.push(tool);
+                fs.writeFileSync(path.join(tool.root, 'SyncApp', 'main.swift'), 'print("hi")\n');
+                const [toolOpen] = runPackage(tool, [{ kind: 'activate', untilLog: 'SyncApp holds a main\\.swift', timeoutMs: 120000 }]);
+                checkNoCrash(toolOpen, expect);
+                logs.push(toolOpen);
+                const toolManifest = manifestOf(tool);
+                const toolDescribed = describe(tool);
+                expect.that(/\n    products: \[\],\n/.test(toolManifest) && !/name: "Library"/.test(toolManifest) && toolDescribed.status === 0,
+                    `no product left: ${JSON.stringify({ products: (/\n    products: [^\n]*/.exec(toolManifest) || [''])[0].trim(), describe: toolDescribed.status, error: toolDescribed.error })}`);
+                // (b) SyncApp depends on an aggregate target, which the manifest does not declare.
+                const aggregate = makeWorkspace('ordinary-fresh');
+                made.push(aggregate);
+                fs.writeFileSync(path.join(aggregate.root, 'SyncApp.xcodeproj', 'project.pbxproj'), withAggregateLint(SYNC_APP_PBXPROJ));
+                const [aggregateOpen] = runPackage(aggregate, [{ kind: 'activate', untilLog: 'SyncApp depends on Lint, which is no target of Package\\.swift', timeoutMs: 120000 }]);
+                checkNoCrash(aggregateOpen, expect);
+                logs.push(aggregateOpen);
+                const aggregateManifest = manifestOf(aggregate);
+                const aggregateDescribed = describe(aggregate);
+                expect.that(aggregateManifest.length > 0 && !/\.target\(name: "Lint"\)/.test(aggregateManifest)
+                    && logLines(aggregateOpen, '[package] SyncApp depends on Lint, which is no target of Package.swift: left out').length === 1 && aggregateDescribed.status === 0,
+                    `a dependency on an aggregate target: ${JSON.stringify({ manifest: aggregateManifest.length > 0, lint: /\.target\(name: "Lint"\)/.test(aggregateManifest), said: logLines(aggregateOpen, 'depends on Lint').length, describe: aggregateDescribed.status, error: aggregateDescribed.error })}`);
+            } finally {
+                for (const workspace of made.slice(1)) {
+                    fs.rmSync(workspace.root, { recursive: true, force: true });
+                    fs.rmSync(workspace.statePath, { force: true });
+                }
+            }
+            return { workspace: made[0], problems: expect.problems, logs };
         }
     },
     {

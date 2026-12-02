@@ -36,7 +36,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   harness in `scripts/lib/extension-harness.js`, shared with `test:language-support`) on temp workspaces: the
   SwiftPM-generated project prompt, the language mode and its rule, package mode's manifest, settings and local
   packages, the Swift extension being optional, a manifest of the user's own, a stored simulator that is gone, each
-  target's files, a Mac-only project without a Debug configuration (My Mac picked and offered), the offer to remove a
+  target's files, manifests SwiftPM accepts with no product left and with a dependency on an aggregate target, a
+  Mac-only project without a Debug configuration (My Mac picked and offered), the offer to remove a
   generated package (refused beside a project a Swift package owns, after a
   deletion that fails, and for a second removal at once), that an open adds no file to the project while Sync
   Project Files does, and the build configuration choice (picked among the project's own, stored with the product

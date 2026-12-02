@@ -590,6 +590,7 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
         sayTargetFilesOnce(logger, `[package] ${name} keeps no Swift file of its own: it is not declared`);
     }
     const declaredTargets = nativeTargets.filter((target) => !leftWithout.has(target.name));
+    const declaredNames = new Set(declaredTargets.map((target) => target.name));
     const manifestPath = path.join(rootPath, 'Package.swift');
     /** The model bundles of the targets whose entry changed: their Core Data classes come from the graph's, not from declared resources. */
     const graphModels = new Map<string, string[]>();
@@ -664,7 +665,17 @@ async function generatePackageSwiftSerialized(rootPath: string, configurationNam
                       .filter((entry): entry is string => entry !== undefined)
                 : [];
 
-        const nativeTargetDeps = (targetDependencies.get(target.name) || []).filter((dep) => !leftWithout.has(dep.targetName));
+        // Only targets the manifest declares: SwiftPM refuses a dependency on one it does not know (measured).
+        const nativeTargetDeps = (targetDependencies.get(target.name) || []).filter((dep) => {
+            if (declaredNames.has(dep.targetName)) {
+                return true;
+            }
+            if (!leftWithout.has(dep.targetName)) {
+                // An aggregate or external-build target: a target left without files has its own line.
+                sayTargetFilesOnce(logger, `[package] ${target.name} depends on ${dep.targetName}, which is no target of Package.swift: left out`);
+            }
+            return false;
+        });
         const targetDepStrings = nativeTargetDeps.map(
             (dep) => `.target(name: "${dep.targetName}")`
         );

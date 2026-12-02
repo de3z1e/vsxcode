@@ -35,10 +35,8 @@ export function formatPlatforms(platforms: DeploymentTarget[]): string {
         .join('\n');
 }
 
+/** The products' entries; none for an empty list, which the manifest writes as `products: []`. */
 export function formatProducts(products: ProductDefinition[]): string {
-    if (products.length === 0) {
-        return `${indent(2)}.library(\n${indent(3)}name: "Library",\n${indent(3)}targets: []\n${indent(2)})`;
-    }
     return products
         .map((product) => {
             const targetsList = product.targets.map((item) => `"${item}"`).join(', ');
@@ -146,10 +144,8 @@ function formatTargetArray(label: string, items: string[], indentLevel: number):
     return `${indent(indentLevel)}${label}: [\n${itemLines}\n${indent(indentLevel)}]`;
 }
 
+/** The targets' entries; none for an empty list, which the manifest writes as `targets: []`. */
 export function formatTargets(targets: TargetOutput[]): string {
-    if (targets.length === 0) {
-        return `${indent(2)}.target(\n${indent(3)}name: "Placeholder",\n${indent(3)}path: "Sources"\n${indent(2)})`;
-    }
     return targets
         .map((target) => {
             const properties: string[] = [`${indent(3)}name: "${target.name}"`];
@@ -237,9 +233,9 @@ let package = Package(
     platforms: [
 ${platformsSection}
     ],
-    products: [
+    products: ${productsSection ? `[
 ${productsSection}
-    ],${
+    ]` : '[]'},${
         dependenciesSection
             ? `
     dependencies: [
@@ -247,9 +243,9 @@ ${dependenciesSection}
     ],`
             : ''
     }
-    targets: [
+    targets: ${targetsSection ? `[
 ${targetsSection}
-    ]
+    ]` : '[]'}
 )
 `;
 }
