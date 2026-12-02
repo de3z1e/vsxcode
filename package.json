@@ -362,12 +362,7 @@
         "images/vsxcode-icons.woff",
         "README.md",
         "LICENSE",
-        "node_modules/semver",
-        "node_modules/vscode-jsonrpc",
-        "node_modules/vscode-languageclient",
-        "node_modules/vscode-languageserver-protocol",
-        "node_modules/vscode-languageserver-textdocument",
-        "node_modules/vscode-languageserver-types"
+        "node_modules"
     ],
     "dependencies": {
         "vscode-jsonrpc": "10.0.0",

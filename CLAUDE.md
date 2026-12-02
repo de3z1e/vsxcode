@@ -9,9 +9,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `npm run package` — Package as `.vsix` for distribution
 - `npm run release` — Publish the current version to the Marketplace and tag it. Refuses, listing every
   reason, unless the branch is a clean `main` that matches `origin/main` and `v<version>` exists neither
-  locally nor on origin; then runs `npx vsce publish` (which compiles first through `vscode:prepublish`),
-  creates the annotated tag `v<version>` at that commit and pushes it. `npm run release -- --dry-run` runs
-  the checks and prints the commands without running them.
+  locally nor on origin. Once those checks pass, it packages the extension once into a temp folder (`npx vsce
+  package`, which compiles first through `vscode:prepublish`), runs the package check on that file and refuses
+  if it fails, then publishes that same file (`npx vsce publish --packagePath`), creates the annotated tag
+  `v<version>` at that commit and pushes it. `npm run release -- --dry-run` runs the checks, packages and
+  checks the file, and prints the commands without publishing.
 - `npm run test:flag-parity` — Check that the Swift compiler flags that change semantics are the same when Xcode
   builds a fixture project and when SwiftPM builds the `Package.swift` generated from it. Requires a full Xcode; runs
   entirely in a temp directory. **Re-run after every Xcode upgrade**: the flag table in
@@ -99,8 +101,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   package is checked too. **Re-run after every Xcode upgrade.** The full description is in
   `scripts/xcode-arguments-check.js`.
 - `npm run test:package` — Check that the `.vsix` carries the runtime dependencies and nothing else from
-  `node_modules`. Run it after adding, removing or updating a dependency. Needs no Xcode. The full description is in
-  `scripts/package-check.js`.
+  `node_modules`, and that the language client loads from the extracted package. It builds the package itself, or
+  checks the one `-- --vsix <file>` names; `npm run release` runs it on the file it publishes. Run it after adding,
+  removing or updating a dependency. Needs no Xcode. The full description is in `scripts/package-check.js`.
 - `npm run test:editor` — Check what the extension does in a real VS Code window: an isolated VS Code with the Swift
   extension and LLDB DAP, on a temp copy of the check's own project (`scripts/fixtures/background-build/`), one window
   for the whole run whose scenarios are reloads, driven by the helper in `scripts/editor-check/helper`. By default the
@@ -140,7 +143,7 @@ No test framework or linter is configured; the checks are plain Node scripts.
 
 **Where VSXcode writes settings**: a setting that applies to VSXcode as a whole may be written at user level; anything specific to a project goes into the workspace's settings, relative and the same on every machine. The check harness holds it: a scenario fails when the extension writes a user-level setting not on its list of VSXcode-wide ones (`USER_LEVEL_SETTINGS` in `scripts/lib/extension-harness.js`, today the terminal's skip list).
 
-**Releases**: Publish only with `npm run release`, never a bare `npx vsce publish`, so every published version is tagged `v<version>` on the commit it was built from.
+**Releases**: Publish only with `npm run release`, never a bare `npx vsce publish`, so every published version passed the package check and is tagged `v<version>` on the commit it was built from.
 
 **Important**: After every code change, always compile, package, and install the extension into VS Code:
 ```
@@ -151,7 +154,7 @@ find . -maxdepth 1 -name "*.vsix" -delete && npm run compile && npm run package 
 
 ## Architecture
 
-VS Code extension that parses Xcode `.xcodeproj` files and gives the editor Swift language support and build/debug task configurations for iOS simulator, device and Mac development. The language support comes in one of two modes per workspace (Language mode, below): from VSXcode's own SourceKit-LSP and build server, with nothing generated in the folder (beside the Swift extension, the workspace's settings get one entry per package folder that keeps that extension off it), or from a generated `Package.swift` manifest (package mode, deprecated, which user-facing text calls file-based language support: see Key Patterns). Requires macOS with Xcode installed. Beyond the VS Code API and Node.js built-ins it has two runtime dependencies, `vscode-jsonrpc` and `vscode-languageclient`, pinned to exact versions and shipped in the package as the folders listed in `files` (`npm run test:package`). It requires one other extension, LLDB DAP; the Swift extension is optional (Swift extension optional, below).
+VS Code extension that parses Xcode `.xcodeproj` files and gives the editor Swift language support and build/debug task configurations for iOS simulator, device and Mac development. The language support comes in one of two modes per workspace (Language mode, below): from VSXcode's own SourceKit-LSP and build server, with nothing generated in the folder (beside the Swift extension, the workspace's settings get one entry per package folder that keeps that extension off it), or from a generated `Package.swift` manifest (package mode, deprecated, which user-facing text calls file-based language support: see Key Patterns). Requires macOS with Xcode installed. Beyond the VS Code API and Node.js built-ins it has two runtime dependencies, `vscode-jsonrpc` and `vscode-languageclient`, pinned to exact versions and shipped in the package with the production dependency folders vsce collects through npm, wherever npm placed them (`files` names `node_modules` whole; `npm run test:package`). It requires one other extension, LLDB DAP; the Swift extension is optional (Swift extension optional, below).
 
 **Data flow**: Read `project.pbxproj` (ASCII plist), or Xcode 27.2's JSON `project.xcproj` lowered to the same objects, → structured data through a `plutil`-backed object index (targets, target dependencies, build phases, groups, version groups, build settings, packages, frameworks, resources, folder exceptions and the project-level fields; nothing is read from the file's comments) → formatted Swift/JSON output → diff view → user confirmation → write file. Bidirectional: `.swift` file additions/removals are synced back into the project file by editing entries located by id, with or without comments and section markers.
 
