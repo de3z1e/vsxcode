@@ -69,8 +69,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   that the request of a build for a simulator overrides no `SDKROOT`; and the build configuration they build and the
   products folder they install from (the stored one for Build and Build and Install, Debug for the test commands), a
   Release build's products folder, and that an unknown configuration name builds the project's default one; and, run by
-  a real zsh with stand-in tools, that every command line naming the built app hands each tool its literal path when
-  the product name holds a quote, a backtick and `$(…)`. The first half needs no Xcode; the builds need a full Xcode 27
+  a real zsh with stand-in tools, that every task line hands each tool each value as one literal word when the project,
+  scheme, target, simulator, configuration and product names hold quotes, backticks and `$(…)`, as do the single
+  `xcrun` commands run without a shell, the list of a simulator's apps, and lldb's reading of a quoted process name. The first half needs no Xcode; the builds need a full Xcode 27
   or later and a simulator on iOS 27 or later, and are reported as skipped under an older Xcode. The full description
   is in `scripts/build-commands-check.js`.
 - `npm run test:product-name` — Check that VSXcode names a target's product and module as Xcode does

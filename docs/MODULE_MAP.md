@@ -78,9 +78,12 @@ src/
 │   │                              graph's arguments are both rendered from
 │   ├── linkerSettings.ts        — .linkedFramework() from linked frameworks
 │   ├── resources.ts             — Resource entry formatting (.process/.copy)
-│   └── buildTasks.ts            — xcodebuild shell commands (build, build-install, run-and-debug), the built app's
-│                                  path as one word (appBundleShellWord, the bundle's name single-quoted), Build &
-│                                  Run's simulator install (simulatorInstallCommandLine), the Testing view's runs
+│   └── buildTasks.ts            — xcodebuild shell commands (build, build-install, run-and-debug), every value one
+│                                  single-quoted word (shellQuoted), the built app's absolute path among them
+│                                  (appBundleShellWord), Build & Run's simulator install (simulatorInstallCommandLine),
+│                                  the argv of the single xcrun commands run without a shell (simctlUninstallArgs,
+│                                  devicectlUninstallArgs, simctlTerminateArgs), lldb's quoting of a process name
+│                                  (lldbQuoted), the Testing view's runs
 │                                  (testingViewCommandLine: every value a single-quoted word, a raw identifier's
 │                                  backticks kept), and the editor's build: one shape for a simulator, a generic iOS
 │                                  device and the Mac, unsigned, into the workspace's own folder, each argument quoted
@@ -254,16 +257,16 @@ src/
     │                              dir + version.plist mtime; whether xcodebuild has -prepareDeviceSupport,
     │                              probed lazily from `xcodebuild -help` (stderr) on the same key (no vscode import)
     ├── bundleId.ts              — Bundle id resolution (Info.plist, the project file), Dev Bundle ID suffix, installed
-    │                              simulator apps via simctl; the ids builds produce for a PRODUCT_BUNDLE_IDENTIFIER
+    │                              simulator apps via simctl (no shell); the ids builds produce for a PRODUCT_BUNDLE_IDENTIFIER
     │                              holding build-setting references, from xcodebuild -showBuildSettings -json; a
     │                              target's literal id in every configuration, which the leftover checks expect
     ├── destination.ts           — Destination type, the selection's build configuration (stored, else Debug; one the
-    │                              project defines, never a name with shell characters), DerivedData paths, products
+    │                              project defines, whatever its name holds), DerivedData paths, products
     │                              folders per configuration, a workspace's index
     │                              folder (~/Library/Developer/VSCode/Index/<key>) and in it the editor's build
     │                              folder, its stamps and the record of what a Mac build registered; the
-    │                              destination the editor's build names; xcodebuild destination flags (never -sdk),
-    │                              also as plain words; where a Testing view run's result bundle goes
+    │                              destination the editor's build names; xcodebuild's destination as plain words
+    │                              (never -sdk); where a Testing view run's result bundle goes
     ├── workspaceTrees.ts        — removeUnusedWorkspaceTrees: the editor's trees (Index, DerivedSources) of
     │                              workspaces no window has opened for 30 days, judged by their markers alone
     │                              (no vscode import)

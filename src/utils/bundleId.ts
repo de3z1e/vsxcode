@@ -1,5 +1,5 @@
 import { promisify } from 'util';
-import { execFile as execFileCallback, exec as execCallback } from 'child_process';
+import { execFile as execFileCallback, execFileSync } from 'child_process';
 import { promises as fsp } from 'fs';
 import * as path from 'path';
 import { getBuildSettingsForTarget, getProjectBuildSettings, projectConfigurationNames } from '../parsers/buildSettings';
@@ -8,7 +8,6 @@ import { isXcodeFirstLaunchComplete } from './version';
 import type { BuildTaskConfig } from '../types/interfaces';
 
 const execFile = promisify(execFileCallback);
-const exec = promisify(execCallback);
 
 export type BundleIdSource = 'info-plist' | 'pbxproj';
 
@@ -217,12 +216,9 @@ export async function listInstalledSimulatorApps(udid: string): Promise<Installe
     // simctl wedges when Xcode first-launch setup is incomplete — gate it.
     if (!(await isXcodeFirstLaunchComplete())) { return []; }
     try {
-        // listapps emits an old-style plist keyed by bundle id; pipe through
-        // plutil → JSON for reliable parsing.
-        const { stdout: jsonOut } = await exec(
-            `xcrun simctl listapps "${udid.replace(/"/g, '\\"')}" | plutil -convert json -r -o - -`,
-            { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
-        );
+        // No shell: an old selection names its simulator by a free-text name, which may hold `$(…)` or a backtick.
+        const { stdout: listed } = await execFile('xcrun', ['simctl', 'listapps', udid], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+        const jsonOut = execFileSync('/usr/bin/plutil', ['-convert', 'json', '-r', '-o', '-', '-'], { input: listed, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
         const parsed = JSON.parse(jsonOut) as Record<string, {
             CFBundleIdentifier?: string;
             CFBundleName?: string;

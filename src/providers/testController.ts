@@ -9,7 +9,7 @@ import { parseNativeTargets, isTestTarget } from '../parsers/targets';
 import { determineTargetPath } from '../utils/path';
 import { resolveProjectFile } from '../utils/projectFile';
 import { derivedDataBasePath, getDestinationType, testResultBundlePath } from '../utils/destination';
-import { testingViewCommandLine } from '../generators/buildTasks';
+import { lldbQuoted, testingViewCommandLine } from '../generators/buildTasks';
 import { listSimulatorAppProcesses, waitForNewSimulatorAppProcess } from '../utils/simulator';
 import { currentXcodeToolchain, resultStreamMeasured, revealSimulator } from '../utils/xcodeToolchain';
 import type { UserActivity } from '../utils/userActivity';
@@ -495,7 +495,7 @@ export class XCTestController implements vscode.Disposable {
                 name: testSessionName,
                 stopOnEntry: false,
                 attachCommands: [
-                    `process attach --name ${config.productName} --waitfor --include-existing`,
+                    `process attach --name ${lldbQuoted(config.productName)} --waitfor --include-existing`,
                 ]
             };
             vscode.debug.startDebugging(folder, debugConfig);

@@ -1,21 +1,21 @@
 import type { BuildTaskConfig } from '../types/interfaces';
 import { devBundleIdOverrideArgs } from '../utils/bundleId';
-import { buildConfigurationOf, DEFAULT_BUILD_CONFIGURATION, derivedDataPathForScheme, derivedDataShellPathForScheme, editorBuildDestination, getDestinationType, productDirForDestination, xcodebuildDestinationArgs, xcodebuildDestinationFlags } from '../utils/destination';
+import { buildConfigurationOf, builtAppPath, DEFAULT_BUILD_CONFIGURATION, derivedDataPathForScheme, editorBuildDestination, getDestinationType, xcodebuildDestinationArgs } from '../utils/destination';
 import { currentXcodeToolchain, revealSimulatorCommand } from '../utils/xcodeToolchain';
 import type { XcodeToolchain } from '../utils/xcodeToolchain';
 
 /** Tests build Debug whatever is selected, as Xcode's Test action does: Release turns off testability, which `@testable import` needs. */
 const TEST_CONFIGURATION = DEFAULT_BUILD_CONFIGURATION;
 
+/** xcodebuild's words for the user's tasks, every value one single-quoted word: names can hold spaces, quotes, `$` and backticks. */
 function xcodebuildArgs(config: BuildTaskConfig, configuration: string): string[] {
-    const derivedData = derivedDataShellPathForScheme(config.schemeName);
     return [
         'set -eo pipefail; xcodebuild',
-        `-project "${config.projectFile}"`,
-        `-scheme "${config.schemeName}"`,
+        `-project ${shellQuoted(config.projectFile)}`,
+        `-scheme ${shellQuoted(config.schemeName)}`,
         `-configuration ${shellQuoted(configuration)}`,
-        ...xcodebuildDestinationFlags(config),
-        `-derivedDataPath "${derivedData}"`,
+        ...xcodebuildDestinationArgs(config).map(shellQuoted),
+        `-derivedDataPath ${shellQuoted(derivedDataPathForScheme(config.schemeName))}`,
         ...devBundleIdOverrideArgs(config),
     ];
 }
@@ -26,23 +26,41 @@ function devicectlId(config: BuildTaskConfig): string {
 }
 
 /**
- * The built .app for the active destination and configuration as one zsh word: the folder in double quotes (its `$HOME`
- * form; a configuration whose name holds what acts there can't be picked: isOfferableConfigurationName), the bundle's
- * name single-quoted, so a product name holding a quote, a backtick or `$` is text. Every command uses it as it is,
+ * The built .app for the active destination and configuration as one zsh word: its absolute path single-quoted, so a
+ * scheme, configuration or product name holding a quote, a backtick or `$` is text. Every command uses it as it is,
  * never inside quotes of its own, `/Info.plist` appended unquoted.
  */
 export function appBundleShellWord(config: BuildTaskConfig): string {
-    const derivedData = derivedDataShellPathForScheme(config.schemeName);
-    const productDir = productDirForDestination(getDestinationType(config), buildConfigurationOf(config));
-    return `"${derivedData}/Build/Products/${productDir}/"${shellQuoted(`${config.productName}.app`)}`;
+    return shellQuoted(builtAppPath(config));
 }
 
+/** Build & Run's install on a simulator, from VS Code: one /bin/sh line, every value single-quoted; boot and terminate may fail. */
 export function simulatorInstallCommandLine(udid: string, bundleId: string, appPath: string): string {
     return [
-        `xcrun simctl boot "${udid}" 2>/dev/null || true`,
-        `xcrun simctl terminate "${udid}" "${bundleId}" 2>/dev/null || true`,
-        `xcrun simctl install "${udid}" ${shellQuoted(appPath)}`,
+        `xcrun simctl boot ${shellQuoted(udid)} 2>/dev/null || true`,
+        `xcrun simctl terminate ${shellQuoted(udid)} ${shellQuoted(bundleId)} 2>/dev/null || true`,
+        `xcrun simctl install ${shellQuoted(udid)} ${shellQuoted(appPath)}`,
     ].join(' && ');
+}
+
+/** `xcrun`'s arguments to remove an app from a simulator, for execFile: no shell. */
+export function simctlUninstallArgs(udid: string, bundleId: string): string[] {
+    return ['simctl', 'uninstall', udid, bundleId];
+}
+
+/** `xcrun`'s arguments to remove an app from a physical device, for execFile: no shell. */
+export function devicectlUninstallArgs(deviceId: string, bundleId: string): string[] {
+    return ['devicectl', 'device', 'uninstall', 'app', '--device', deviceId, bundleId];
+}
+
+/** `xcrun`'s arguments to stop an app on a simulator, for execFile: no shell. */
+export function simctlTerminateArgs(udid: string, bundleId: string): string[] {
+    return ['simctl', 'terminate', udid, bundleId];
+}
+
+/** One lldb command argument (measured, Xcode 27.2): inside double quotes only `\` and `"` need escaping; `$` and backticks are text. */
+export function lldbQuoted(text: string): string {
+    return `"${text.replace(/[\\"]/g, '\\$&')}"`;
 }
 
 export function buildCommandLine(config: BuildTaskConfig): string {
@@ -136,7 +154,7 @@ export function editorListingCommandLine(projectFile: string, scheme: string, de
 export function buildForTestingCommandLine(config: BuildTaskConfig): string {
     return [
         ...xcodebuildArgs(config, TEST_CONFIGURATION),
-        `build-for-testing -only-testing:"${config.targetName}" 2>&1`,
+        `build-for-testing -only-testing:${shellQuoted(config.targetName)} 2>&1`,
     ].join(' ');
 }
 
@@ -165,8 +183,8 @@ export function buildInstallCommandLine(config: BuildTaskConfig, toolchain: Xcod
             ...xcodebuildArgs(config, buildConfigurationOf(config)),
             'build 2>&1',
             `&& ${BUNDLE_ID_FROM_INFOPLIST(appPath)}`,
-            `&& xcrun devicectl device install app --device "${devId}" ${appPath}`,
-            `&& xcrun devicectl device process launch --device "${devId}" "$BID"`,
+            `&& xcrun devicectl device install app --device ${shellQuoted(devId)} ${appPath}`,
+            `&& xcrun devicectl device process launch --device ${shellQuoted(devId)} "$BID"`,
         ].join(' ');
     }
 
@@ -175,9 +193,9 @@ export function buildInstallCommandLine(config: BuildTaskConfig, toolchain: Xcod
         ...xcodebuildArgs(config, buildConfigurationOf(config)),
         'build 2>&1',
         `&& ${BUNDLE_ID_FROM_INFOPLIST(appPath)}`,
-        `&& { xcrun simctl boot "${udid}" 2>/dev/null || true`,
-        `; xcrun simctl terminate "${udid}" "$BID" 2>/dev/null || true`,
-        `; xcrun simctl install "${udid}" ${appPath}`,
+        `&& { xcrun simctl boot ${shellQuoted(udid)} 2>/dev/null || true`,
+        `; xcrun simctl terminate ${shellQuoted(udid)} "$BID" 2>/dev/null || true`,
+        `; xcrun simctl install ${shellQuoted(udid)} ${appPath}`,
         `; ${revealSimulatorCommand(udid, toolchain)}; }`,
     ].join(' ');
 }
@@ -193,17 +211,17 @@ export function runAndDebugCommandLine(config: BuildTaskConfig): string {
     const appPath = appBundleShellWord(config);
     if (getDestinationType(config) === 'device') {
         const devId = devicectlId(config);
-        return `set -e; ${BUNDLE_ID_FROM_INFOPLIST(appPath)}; ${ASSERT_BID}; xcrun devicectl device process launch --device "${devId}" --console "$BID" 2>&1 | ${TIMESTAMP_LINES}`;
+        return `set -e; ${BUNDLE_ID_FROM_INFOPLIST(appPath)}; ${ASSERT_BID}; xcrun devicectl device process launch --device ${shellQuoted(devId)} --console "$BID" 2>&1 | ${TIMESTAMP_LINES}`;
     }
     const udid = config.simulatorUdid || config.simulatorDevice;
-    return `set -e; ${BUNDLE_ID_FROM_INFOPLIST(appPath)}; ${ASSERT_BID}; xcrun simctl launch --console-pty --wait-for-debugger "${udid}" "$BID" 2>&1 | ${TIMESTAMP_LINES}`;
+    return `set -e; ${BUNDLE_ID_FROM_INFOPLIST(appPath)}; ${ASSERT_BID}; xcrun simctl launch --console-pty --wait-for-debugger ${shellQuoted(udid)} "$BID" 2>&1 | ${TIMESTAMP_LINES}`;
 }
 
 export function testCommandLine(config: BuildTaskConfig, toolchain: XcodeToolchain = currentXcodeToolchain()): string {
-    const args = [...xcodebuildArgs(config, TEST_CONFIGURATION), `test -only-testing:"${config.targetName}" 2>&1`];
+    const args = [...xcodebuildArgs(config, TEST_CONFIGURATION), `test -only-testing:${shellQuoted(config.targetName)} 2>&1`];
     if (getDestinationType(config) === 'simulator') {
         const udid = config.simulatorUdid || config.simulatorDevice;
-        args.unshift(`xcrun simctl boot "${udid}" 2>/dev/null || true; ${revealSimulatorCommand(udid, toolchain)};`);
+        args.unshift(`xcrun simctl boot ${shellQuoted(udid)} 2>/dev/null || true; ${revealSimulatorCommand(udid, toolchain)};`);
     }
     return args.join(' ');
 }
@@ -256,5 +274,5 @@ export function testingViewCommandLine(config: BuildTaskConfig, run: TestingView
 export function debugConsoleCommandLine(config: BuildTaskConfig): string {
     const appPath = appBundleShellWord(config);
     const devId = devicectlId(config);
-    return `set -e; ${BUNDLE_ID_FROM_INFOPLIST(appPath)}; ${ASSERT_BID}; xcrun devicectl device process launch --device "${devId}" --console --start-stopped --terminate-existing "$BID" 2>&1 | ${TIMESTAMP_LINES}`;
+    return `set -e; ${BUNDLE_ID_FROM_INFOPLIST(appPath)}; ${ASSERT_BID}; xcrun devicectl device process launch --device ${shellQuoted(devId)} --console --start-stopped --terminate-existing "$BID" 2>&1 | ${TIMESTAMP_LINES}`;
 }

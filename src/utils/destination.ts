@@ -65,11 +65,6 @@ export function editorBuildDestination(config: BuildTaskConfig): string {
     }
 }
 
-/** `$HOME/...` form of a scheme's DerivedData tree for shell command lines. */
-export function derivedDataShellPathForScheme(schemeName: string): string {
-    return `$HOME/${DERIVED_DATA_SEGMENTS.join('/')}/${schemeName}`;
-}
-
 /** The configuration a selection stored before the choice existed builds, and the one tests build. */
 export const DEFAULT_BUILD_CONFIGURATION = 'Debug';
 
@@ -78,17 +73,13 @@ export function buildConfigurationOf(config: BuildTaskConfig): string {
     return config.buildConfiguration ?? DEFAULT_BUILD_CONFIGURATION;
 }
 
-/** The name reaches double-quoted shell text through the app's path, where these characters would act; spaces are safe. */
-export function isOfferableConfigurationName(name: string): boolean {
-    return name.length > 0 && !/["$`\\]/.test(name);
-}
-
 /**
- * `wanted` when the project defines it, else Debug, else its first; undefined when none can be picked. xcodebuild
+ * `wanted` when the project defines it, else Debug, else its first; undefined when it defines none. xcodebuild
  * silently builds the default configuration for an unknown name, and the app would be looked for in another folder.
+ * Any name is offered: Xcode keeps it as text in the products folder's name, and every command passes it as text.
  */
 export function configurationForProject(wanted: string | undefined, names: readonly string[]): string | undefined {
-    const offered = names.filter(isOfferableConfigurationName);
+    const offered = names.filter((name) => name.length > 0);
     if (wanted !== undefined && offered.includes(wanted)) {
         return wanted;
     }
@@ -123,23 +114,10 @@ export function productDirForDestination(dest: DestinationType, configuration: s
 }
 
 /**
- * The destination tokens for an xcodebuild invocation. Never `-sdk`: it overrides SDKROOT on every target, package
- * macros included, and a macro built for the simulator can't run on the Mac.
+ * The destination of an xcodebuild invocation as plain words, each one argument, for a command line that quotes every
+ * word itself. Never `-sdk`: it overrides SDKROOT on every target, package macros included, and a macro built for the
+ * simulator can't run on the Mac.
  */
-export function xcodebuildDestinationFlags(config: BuildTaskConfig): string[] {
-    const dest = getDestinationType(config);
-    if (dest === 'mac') {
-        return [`-destination 'platform=macOS'`, '-allowProvisioningUpdates'];
-    }
-    const udid = config.simulatorUdid || config.simulatorDevice;
-    const flags = [`-destination "id=${udid}"`];
-    if (dest === 'device') {
-        flags.push('-allowProvisioningUpdates');
-    }
-    return flags;
-}
-
-/** The same destination as plain words, each one argument, for a command line that quotes every word itself. */
 export function xcodebuildDestinationArgs(config: BuildTaskConfig): string[] {
     const dest = getDestinationType(config);
     if (dest === 'mac') {

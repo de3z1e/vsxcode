@@ -36,7 +36,7 @@ import { buildPackageSwift, formatPackageDependencyEntry } from './generators/pa
 import { listAvailableSimulators, replacementSimulator, listPhysicalDevices, devicectlInstall, checkDeviceReady, getMyMacDestination, listSimulatorAppProcesses, waitForNewSimulatorAppProcess } from './utils/simulator';
 import { findDeviceSymbols, deviceSupportFolderName, prepareDeviceSupport, PrepareAbortedError } from './utils/deviceSupport';
 import type { SimulatorAppQuery, SimulatorAppProcess, PhysicalDevice } from './utils/simulator';
-import { getDestinationType, builtAppPath, buildConfigurationOf, configurationForProject, derivedDataBasePath, editorDerivedDataPath, indexPathForWorkspace, isOfferableConfigurationName } from './utils/destination';
+import { getDestinationType, builtAppPath, buildConfigurationOf, configurationForProject, derivedDataBasePath, editorDerivedDataPath, indexPathForWorkspace } from './utils/destination';
 import { detectXcodeToolchain, revealSimulator, canPrepareDeviceSupport, needsNewerXcodeForJSON } from './utils/xcodeToolchain';
 import type { XcodeToolchain } from './utils/xcodeToolchain';
 import {
@@ -63,7 +63,7 @@ import {
 } from './utils/coreDataCodegen';
 import { removeUnusedWorkspaceTrees } from './utils/workspaceTrees';
 import { XcodeBuildTaskProvider, TASK_TYPE } from './providers/taskProvider';
-import { editorBuildCommandLine, editorListingCommandLine, simulatorInstallCommandLine } from './generators/buildTasks';
+import { devicectlUninstallArgs, editorBuildCommandLine, editorListingCommandLine, lldbQuoted, simctlTerminateArgs, simctlUninstallArgs, simulatorInstallCommandLine } from './generators/buildTasks';
 import { UserActivity } from './utils/userActivity';
 import { productNameGuess, resolveProductName } from './utils/productName';
 import { EXCLUSIONS_KEY, EXCLUSIONS_SECTION, EXCLUSIONS_STATE_KEY, SWIFT_EXTENSION_ID, planExclusions, planRemoval, wantedEntries } from './utils/swiftExtensionExclusions';
@@ -1291,20 +1291,16 @@ async function handlePossibleBundleIdRename(
         return false;
     }
 
-    const cp = await import('child_process');
     let didUninstall = false;
+    // No shell: the bundle id can be the project file's raw value, `$(…)` included.
     if (config.simulatorUdid && !config.isPhysicalDevice) {
         log(`[pbxproj-watcher] uninstalling "${previousInstalled}" from simulator ${config.simulatorUdid}`);
-        await new Promise<void>((resolve) => {
-            cp.exec(`xcrun simctl uninstall "${config.simulatorUdid}" "${previousInstalled}"`, () => resolve());
-        });
+        await execFile('xcrun', simctlUninstallArgs(config.simulatorUdid, previousInstalled)).catch(() => undefined);
         didUninstall = true;
     }
     if (config.deviceIdentifier && config.isPhysicalDevice) {
         log(`[pbxproj-watcher] uninstalling "${previousInstalled}" from device ${config.deviceIdentifier}`);
-        await new Promise<void>((resolve) => {
-            cp.exec(`xcrun devicectl device uninstall app --device "${config.deviceIdentifier}" "${previousInstalled}"`, () => resolve());
-        });
+        await execFile('xcrun', devicectlUninstallArgs(config.deviceIdentifier, previousInstalled)).catch(() => undefined);
         didUninstall = true;
     }
     return didUninstall;
@@ -2383,16 +2379,6 @@ export function activate(context: vscode.ExtensionContext): void {
         }
     }
 
-    /** Names of configurations that can't be picked, each logged once per window. */
-    const unofferableConfigurationsLogged = new Set<string>();
-    function logUnofferableConfigurations(projectFile: string, names: readonly string[]): void {
-        for (const name of names.filter((candidate) => !isOfferableConfigurationName(candidate))) {
-            if (unofferableConfigurationsLogged.has(name)) { continue; }
-            unofferableConfigurationsLogged.add(name);
-            log(`[build-configuration] ${projectFile}'s configuration ${JSON.stringify(name)} can't be picked: a quote, $, backtick or backslash in its name would act in the commands that name its products folder`);
-        }
-    }
-
     /**
      * Replaces a configuration the project doesn't define (xcodebuild would silently build its default one), then the
      * product name, which can predate a PRODUCT_NAME edit, be an earlier version's `productName`, or be another configuration's.
@@ -2405,7 +2391,6 @@ export function activate(context: vscode.ExtensionContext): void {
             if (!file) { return; }
             const contents = await fsp.readFile(file, 'utf8');
             const names = projectConfigurationNames(contents);
-            logUnofferableConfigurations(config.projectFile, names);
             const configuration = configurationForProject(config.buildConfiguration, names) ?? buildConfigurationOf(config);
             // Without the target (after Change Project, say) the configuration is still put right.
             const target = parseNativeTargets(contents).find((candidate) => candidate.name === config.targetName);
@@ -2723,8 +2708,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 log(`[build-configuration] ${config.projectFile} could not be read: ${(error as { message?: string }).message || String(error)}`);
             }
             const names = contents === undefined ? [] : projectConfigurationNames(contents);
-            logUnofferableConfigurations(config.projectFile, names);
-            const offered = names.filter(isOfferableConfigurationName);
+            const offered = names.filter((name) => name.length > 0);
             if (offered.length === 0) {
                 log(`[build-configuration] ${config.projectFile} gives no build configuration to pick`);
                 vscode.window.showWarningMessage(`VSXcode couldn't read the build configurations of ${config.projectFile}.`);
@@ -2897,12 +2881,9 @@ export function activate(context: vscode.ExtensionContext): void {
                 'Cancel',
             );
             if (choice !== 'Uninstall') { return; }
-            const cp = await import('child_process');
             for (const app of stale) {
                 log(`[stale-uninstall] uninstalling "${app.bundleId}" from simulator ${config.simulatorUdid}`);
-                await new Promise<void>((resolve) => {
-                    cp.exec(`xcrun simctl uninstall "${config.simulatorUdid}" "${app.bundleId}"`, () => resolve());
-                });
+                await execFile('xcrun', simctlUninstallArgs(config.simulatorUdid, app.bundleId)).catch(() => undefined);
             }
             sidebarProvider.refresh();
         }
@@ -3646,7 +3627,7 @@ export function activate(context: vscode.ExtensionContext): void {
             initCommands,
             attachCommands: [
                 `device select ${devId}`,
-                `device process attach --name ${config.productName} --waitfor --include-existing`,
+                `device process attach --name ${lldbQuoted(config.productName)} --waitfor --include-existing`,
             ],
         };
         log('[physical-debug] starting debug session...');
@@ -4090,15 +4071,9 @@ export function activate(context: vscode.ExtensionContext): void {
                 devBundleId: config.devBundleId,
             });
             if (resolved) {
-                const cp = await import('child_process');
                 const udid = config.simulatorUdid || config.simulatorDevice;
                 log(`[debug-end] terminating app "${resolved.bundleId}" on simulator`);
-                await new Promise<void>((resolve) => {
-                    cp.exec(
-                        `xcrun simctl terminate "${udid}" "${resolved.bundleId}"`,
-                        () => resolve()
-                    );
-                });
+                await execFile('xcrun', simctlTerminateArgs(udid, resolved.bundleId)).catch(() => undefined);
             }
         }
 
