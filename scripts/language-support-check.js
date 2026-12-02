@@ -348,6 +348,30 @@ function noCrash(results, label) {
 
 const BASE_SOURCES = ['Extras/Helper.swift', 'SyncApp/ContentView.swift'];
 
+// ── The sweep of .gone folders (no Xcode) ──
+
+/** What a pass of `removeUnusedWorkspaceTrees` does with `.gone` folders other passes left, and its own rename (scripts/lib/gone-sweep.js). */
+function goneFolders() {
+    console.log('the .gone folders a pass leaves (no Xcode)');
+    const ran = spawnSync(process.execPath, [path.join(__dirname, 'lib', 'gone-sweep.js'), OUT], { encoding: 'utf8', timeout: 60000 });
+    let found;
+    try {
+        found = JSON.parse((ran.stdout || '').trim().split('\n').pop());
+    } catch {
+        found = { threw: `no result: ${(ran.stderr || '').slice(0, 300)}` };
+    }
+    report(found.threw === undefined, 'the pass runs', found.threw);
+    report(found.busy === true, 'a .gone folder whose pass is still under way (its process, in the name, runs) stays');
+    report(found.taken?.back === true && found.taken?.gone === false, 'one whose pass ended and whose tree is used again (a fresh marker) is given back under its key');
+    report(found.twice?.gone === false && found.twice?.live === true && found.twice?.marker === true,
+        "where a window has made the key's tree meanwhile, the .gone folder goes and the live tree's marker stays as it was");
+    report(found.dead === false, 'one whose pass ended and whose tree no window has used for 30 days goes');
+    report(found.left === false, 'one with no marker goes');
+    report(JSON.stringify(found.pass?.renamedTo) === JSON.stringify([found.pass?.expected]) && found.pass?.there === false,
+        "the pass renames a tree away with its own process in the name, then deletes it", JSON.stringify(found.pass?.renamedTo));
+    report(JSON.stringify(found.removed) === JSON.stringify([found.pass?.key]), "and names that tree alone as removed, not what it swept", JSON.stringify(found.removed));
+}
+
 /**
  * The client's life, with no Xcode: each scenario of scripts/lib/client-life.js runs in a child of its own (VSXcode's
  * startLanguageSupport with the real client library, a stand-in for SourceKit-LSP, channels that throw once disposed),
@@ -2962,6 +2986,7 @@ function unusedTrees() {
 function main() {
     try {
         clientLife();
+        goneFolders();
         activation();
         whileStarting();
         selection();

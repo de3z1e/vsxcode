@@ -66,11 +66,52 @@ async function writtenAnew(tree: string, gone: string, now: number): Promise<boo
     return true;
 }
 
+/** A `.gone` folder's name: the key of the tree it was and, where it says one, the process of the pass that made it. */
+function goneOf(name: string): { key: string; pid?: number } {
+    const withPid = /^(.+)\.(\d+)\.gone$/.exec(name);
+    if (withPid) {
+        const pid = Number(withPid[2]);
+        // `process.kill(0, 0)` signals the process group: a pid that is no positive integer names no pass.
+        return Number.isSafeInteger(pid) && pid > 0 ? { key: withPid[1], pid } : { key: withPid[1] };
+    }
+    return { key: name.slice(0, -GONE_SUFFIX.length) };
+}
+
+/** A `.gone` folder another pass left: kept while that pass runs, else deleted when unused or given back when in use. */
+async function sweepGone(base: string, name: string, now: number): Promise<void> {
+    const { key, pid } = goneOf(name);
+    if (pid !== undefined && isRunning(pid)) {
+        return;
+    }
+    const folder = path.join(base, name);
+    let unused: boolean;
+    try {
+        unused = await isUnused(folder, key, now);
+    } catch {
+        // No marker to judge it by: a leftover.
+        unused = true;
+    }
+    if (unused) {
+        await fs.promises.rm(folder, { recursive: true, force: true });
+        return;
+    }
+    try {
+        await fs.promises.rename(folder, path.join(base, key));
+    } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        // A window has made the key's tree meanwhile: unlike `writtenAnew`, no marker copy, which would overwrite its pid.
+        if (code === 'ENOTEMPTY' || code === 'EEXIST' || code === 'ENOTDIR') {
+            await fs.promises.rm(folder, { recursive: true, force: true });
+        }
+    }
+}
+
 /**
  * Removes the editor's trees of workspaces no window has opened for 30 days, and gives their names. The workspace's
  * folder itself is never looked at: asking about a folder this editor was never let into can raise a privacy prompt,
- * and one on an unreachable share can wait for its timeout. A tree is renamed away before it is deleted, so a window
- * that starts on its workspace meanwhile makes a new one; a rename left behind is deleted by the next pass.
+ * and one on an unreachable share can wait for its timeout. A tree is renamed away (`<key>.<pid>.gone`, the pass's own
+ * process) before it is deleted, so a window that starts on its workspace meanwhile makes a new one; a rename another
+ * pass left is judged once that pass's process has ended (`sweepGone`).
  */
 export async function removeUnusedWorkspaceTrees({ bases, ownKey, log }: UnusedTreesOptions): Promise<string[]> {
     const now = Date.now();
@@ -84,7 +125,7 @@ export async function removeUnusedWorkspaceTrees({ bases, ownKey, log }: UnusedT
         }
         const folders = entries.filter((entry) => entry.isDirectory());
         for (const { name } of folders.filter((entry) => entry.name.endsWith(GONE_SUFFIX))) {
-            await fs.promises.rm(path.join(base, name), { recursive: true, force: true }).catch(() => undefined);
+            await sweepGone(base, name, now).catch(() => undefined);
         }
         for (const { name } of folders) {
             if (name.endsWith(GONE_SUFFIX) || name === ownKey) {
@@ -95,7 +136,8 @@ export async function removeUnusedWorkspaceTrees({ bases, ownKey, log }: UnusedT
                 if (!(await isUnused(tree, name, now))) {
                     continue;
                 }
-                const gone = `${tree}${GONE_SUFFIX}`;
+                // With this process in its name: another window's sweep leaves it alone while this pass is under way.
+                const gone = `${tree}.${process.pid}${GONE_SUFFIX}`;
                 await fs.promises.rename(tree, gone);
                 if (await writtenAnew(tree, gone, now)) {
                     continue;

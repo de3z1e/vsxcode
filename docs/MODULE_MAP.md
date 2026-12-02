@@ -283,7 +283,8 @@ src/
     │                              destination the editor's build names; xcodebuild's destination as plain words
     │                              (never -sdk); where a Testing view run's result bundle goes
     ├── workspaceTrees.ts        — removeUnusedWorkspaceTrees: the editor's trees (Index, DerivedSources) of
-    │                              workspaces no window has opened for 30 days, judged by their markers alone
+    │                              workspaces no window has opened for 30 days, judged by their markers alone; the
+    │                              `.gone` folders other passes left, by the pass's process in their name first
     │                              (no vscode import)
     ├── debugStops.ts            — lldb-dap `stopped` classification for the attach tracker: launch artifacts
     │                              (SIGSTOP, negative-id breakpoints, no reason) are resumed; breakpoint, step,

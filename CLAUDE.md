@@ -126,7 +126,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   later. **Re-run after every Xcode or VS Code upgrade.** The full description is in `scripts/editor-check/run.js`.
 - `npm run test:language-support` — First, with no Xcode, the language client's life: VSXcode's client with the real
   library against a stand-in for SourceKit-LSP (`scripts/lib/client-life.js`), a stop in each state the library can
-  hold it in, a start that fails, the library giving up, and nothing written to a closed channel. Then check that the
+  hold it in, a start that fails, the library giving up, and nothing written to a closed channel; and the `.gone`
+  folders a pass of the unused editor folders leaves (`scripts/lib/gone-sweep.js`). Then check that the
   in-memory mode keeps the build server current: activation in plain
   Node (the harness of `test:swiftpm-project`) with a stand-in for the client library, on temp copies of fixtures,
   with real `xcodebuild` runs for the editor's builds (also in Release, for a simulator, a device and the Mac), Xcode's
