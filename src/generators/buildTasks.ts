@@ -1,6 +1,6 @@
 import type { BuildTaskConfig } from '../types/interfaces';
 import { devBundleIdOverrideArgs } from '../utils/bundleId';
-import { buildConfigurationOf, DEFAULT_BUILD_CONFIGURATION, derivedDataShellPathForScheme, editorBuildDestination, getDestinationType, productDirForDestination, xcodebuildDestinationFlags } from '../utils/destination';
+import { buildConfigurationOf, DEFAULT_BUILD_CONFIGURATION, derivedDataPathForScheme, derivedDataShellPathForScheme, editorBuildDestination, getDestinationType, productDirForDestination, xcodebuildDestinationArgs, xcodebuildDestinationFlags } from '../utils/destination';
 import { currentXcodeToolchain, revealSimulatorCommand } from '../utils/xcodeToolchain';
 import type { XcodeToolchain } from '../utils/xcodeToolchain';
 
@@ -194,6 +194,51 @@ export function testCommandLine(config: BuildTaskConfig, toolchain: XcodeToolcha
         args.unshift(`xcrun simctl boot "${udid}" 2>/dev/null || true; ${revealSimulatorCommand(udid, toolchain)};`);
     }
     return args.join(' ');
+}
+
+/** What a Testing view run asks of xcodebuild: Run and Coverage `test`, Debug `build-for-testing` then `test-without-building`. */
+export interface TestingViewRun {
+    action: 'test' | 'build-for-testing' | 'test-without-building';
+    /** xcodebuild's identifiers, as the tree gives them: a Swift Testing raw identifier keeps its backticks. */
+    include: readonly string[];
+    exclude: readonly string[];
+    /** Coverage's bundle: removed first, in the same line, so the removal counts as part of the run. */
+    coverageBundle?: string;
+    /** The result stream's file, and the bundle a run names for it when Coverage names none. */
+    resultStream?: { file: string; bundle?: string };
+}
+
+/**
+ * The zsh line of a Testing view run, every value one single-quoted word: a raw identifier's backticks must reach
+ * xcodebuild verbatim (measured: without them nothing runs). Debug boots the simulator itself, so only `test` does here.
+ */
+export function testingViewCommandLine(config: BuildTaskConfig, run: TestingViewRun, toolchain: XcodeToolchain = currentXcodeToolchain()): string {
+    const words = [
+        'xcodebuild',
+        '-project', shellQuoted(config.projectFile),
+        '-scheme', shellQuoted(config.schemeName),
+        '-configuration', shellQuoted(TEST_CONFIGURATION),
+        ...xcodebuildDestinationArgs(config).map(shellQuoted),
+        '-derivedDataPath', shellQuoted(derivedDataPathForScheme(config.schemeName)),
+        // A test run installs the same host app, so it must resolve to the same bundle id a build does.
+        ...devBundleIdOverrideArgs(config),
+        ...(run.coverageBundle !== undefined ? ['-enableCodeCoverage', 'YES', '-resultBundlePath', shellQuoted(run.coverageBundle)] : []),
+        ...(run.resultStream?.bundle !== undefined ? ['-resultBundlePath', shellQuoted(run.resultStream.bundle)] : []),
+        ...(run.resultStream !== undefined ? ['-resultStreamPath', shellQuoted(run.resultStream.file)] : []),
+        run.action,
+        ...run.include.map((id) => `-only-testing:${shellQuoted(id)}`),
+        ...run.exclude.map((id) => `-skip-testing:${shellQuoted(id)}`),
+        '2>&1',
+    ];
+    let line = words.join(' ');
+    if (run.action === 'test' && getDestinationType(config) === 'simulator') {
+        const udid = config.simulatorUdid || config.simulatorDevice;
+        line = `xcrun simctl boot ${shellQuoted(udid)} 2>/dev/null || true; ${revealSimulatorCommand(udid, toolchain)}; ${line}`;
+    }
+    if (run.coverageBundle !== undefined) {
+        line = `rm -rf ${shellQuoted(run.coverageBundle)}; ${line}`;
+    }
+    return line;
 }
 
 export function debugConsoleCommandLine(config: BuildTaskConfig): string {

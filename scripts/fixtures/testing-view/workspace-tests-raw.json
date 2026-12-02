@@ -1,0 +1,256 @@
+[
+  {
+    "tags": [],
+    "location": {
+      "range": {
+        "start": {
+          "line": 2,
+          "character": 0
+        },
+        "end": {
+          "line": 11,
+          "character": 1
+        }
+      },
+      "uri": "file:///WORKSPACE/Tests/RawPkgTests/RawTests.swift"
+    },
+    "label": "Plain",
+    "disabled": false,
+    "id": "RawPkgTests.Plain",
+    "children": [
+      {
+        "location": {
+          "range": {
+            "start": {
+              "character": 4,
+              "line": 3
+            },
+            "end": {
+              "character": 40,
+              "line": 3
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/RawPkgTests/RawTests.swift"
+        },
+        "style": "swift-testing",
+        "id": "RawPkgTests.Plain/`adding two numbers`()",
+        "label": "adding two numbers",
+        "children": [],
+        "disabled": false,
+        "tags": []
+      },
+      {
+        "location": {
+          "uri": "file:///WORKSPACE/Tests/RawPkgTests/RawTests.swift",
+          "range": {
+            "start": {
+              "character": 4,
+              "line": 4
+            },
+            "end": {
+              "character": 30,
+              "line": 4
+            }
+          }
+        },
+        "label": "costs $5",
+        "children": [],
+        "tags": [],
+        "disabled": false,
+        "style": "swift-testing",
+        "id": "RawPkgTests.Plain/`costs $5`()"
+      },
+      {
+        "disabled": false,
+        "id": "RawPkgTests.Plain/`runs $(touch MARKER)`()",
+        "tags": [],
+        "children": [],
+        "location": {
+          "range": {
+            "start": {
+              "line": 5,
+              "character": 4
+            },
+            "end": {
+              "character": 42,
+              "line": 5
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/RawPkgTests/RawTests.swift"
+        },
+        "label": "runs $(touch MARKER)",
+        "style": "swift-testing"
+      },
+      {
+        "location": {
+          "range": {
+            "start": {
+              "line": 6,
+              "character": 4
+            },
+            "end": {
+              "line": 6,
+              "character": 38
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/RawPkgTests/RawTests.swift"
+        },
+        "label": "handles \"quotes\"",
+        "children": [],
+        "disabled": false,
+        "style": "swift-testing",
+        "id": "RawPkgTests.Plain/`handles \"quotes\"`()",
+        "tags": []
+      },
+      {
+        "children": [],
+        "id": "RawPkgTests.Plain/`returns $0`()",
+        "label": "returns $0",
+        "tags": [],
+        "disabled": false,
+        "style": "swift-testing",
+        "location": {
+          "uri": "file:///WORKSPACE/Tests/RawPkgTests/RawTests.swift",
+          "range": {
+            "end": {
+              "line": 7,
+              "character": 32
+            },
+            "start": {
+              "character": 4,
+              "line": 7
+            }
+          }
+        }
+      },
+      {
+        "tags": [],
+        "location": {
+          "range": {
+            "start": {
+              "character": 4,
+              "line": 8
+            },
+            "end": {
+              "line": 8,
+              "character": 25
+            }
+          },
+          "uri": "file:///WORKSPACE/Tests/RawPkgTests/RawTests.swift"
+        },
+        "disabled": false,
+        "label": "plain()",
+        "id": "RawPkgTests.Plain/plain()",
+        "children": [],
+        "style": "swift-testing"
+      },
+      {
+        "tags": [],
+        "location": {
+          "uri": "file:///WORKSPACE/Tests/RawPkgTests/RawTests.swift",
+          "range": {
+            "start": {
+              "character": 4,
+              "line": 9
+            },
+            "end": {
+              "line": 9,
+              "character": 38
+            }
+          }
+        },
+        "disabled": false,
+        "label": "touch the button",
+        "id": "RawPkgTests.Plain/`touch the button`()",
+        "children": [],
+        "style": "swift-testing"
+      },
+      {
+        "tags": [],
+        "location": {
+          "uri": "file:///WORKSPACE/Tests/RawPkgTests/RawTests.swift",
+          "range": {
+            "start": {
+              "line": 10,
+              "character": 4
+            },
+            "end": {
+              "line": 10,
+              "character": 67
+            }
+          }
+        },
+        "disabled": false,
+        "label": "display",
+        "id": "RawPkgTests.Plain/labelled(value:)",
+        "children": [],
+        "style": "swift-testing"
+      }
+    ],
+    "style": "swift-testing"
+  },
+  {
+    "children": [
+      {
+        "children": [],
+        "id": "RawPkgTests.`Suite with spaces`/inner()",
+        "location": {
+          "uri": "file:///WORKSPACE/Tests/RawPkgTests/RawTests.swift",
+          "range": {
+            "start": {
+              "line": 14,
+              "character": 4
+            },
+            "end": {
+              "line": 14,
+              "character": 25
+            }
+          }
+        },
+        "label": "inner()",
+        "tags": [],
+        "style": "swift-testing",
+        "disabled": false
+      }
+    ],
+    "location": {
+      "range": {
+        "start": {
+          "line": 13,
+          "character": 0
+        },
+        "end": {
+          "line": 15,
+          "character": 1
+        }
+      },
+      "uri": "file:///WORKSPACE/Tests/RawPkgTests/RawTests.swift"
+    },
+    "disabled": false,
+    "tags": [],
+    "label": "Suite with spaces",
+    "style": "swift-testing",
+    "id": "RawPkgTests.`Suite with spaces`"
+  },
+  {
+    "label": "free $HOME",
+    "children": [],
+    "tags": [],
+    "id": "RawPkgTests.`free $HOME`()",
+    "style": "swift-testing",
+    "disabled": false,
+    "location": {
+      "uri": "file:///WORKSPACE/Tests/RawPkgTests/RawTests.swift",
+      "range": {
+        "start": {
+          "line": 17,
+          "character": 0
+        },
+        "end": {
+          "line": 17,
+          "character": 28
+        }
+      }
+    }
+  }
+]

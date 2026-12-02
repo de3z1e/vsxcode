@@ -29,6 +29,14 @@
  * (e)  With the simulator: part (b) adds Results.swift (and records workspace-tests-results.json), and the target is run
  *      with the flags the controller passes. `RunResults` over that live stream and console gives the same states;
  *      `--update` records results.stream and results.console.txt from that run.
+ * (f)  No Xcode. The controller's command lines (`testingViewCommandLine` in src/generators/buildTasks.ts) for Run,
+ *      Coverage and Debug's two steps, on a simulator (with a Device Hub to reveal, and without one), an old selection
+ *      without its udid, a device and the Mac. The ids are the tree's for raw-identifier tests (backticks kept, spaces,
+ *      `$0`, `$(…)`, quotes), from workspace-tests-raw.json, and the project's and scheme's names hold quotes, `$(…)`, a
+ *      backtick and a `/`. Each line runs through a real zsh in an empty folder, with stand-ins for xcodebuild, xcrun,
+ *      rm and open on PATH that only record their argv: each tool must get exactly the words it was given, and nothing
+ *      else may run. workspace-tests-raw.json is hand-made, not rewritten by `--update`: Xcode 27.2's SourceKit-LSP's
+ *      answer for a package of raw-identifier tests, recorded once, its file URLs made `file:///WORKSPACE/…`.
  *
  * Re-run after every Xcode upgrade: SourceKit-LSP's answer and xcodebuild's identifiers are Xcode's.
  */
@@ -46,6 +54,8 @@ const FIXTURE = path.join(__dirname, 'fixtures', 'testing-view');
 const BACKGROUND = path.join(__dirname, 'fixtures', 'background-build');
 const RECORDED = path.join(FIXTURE, 'workspace-tests.json');
 const RECORDED_RESULTS_TREE = path.join(FIXTURE, 'workspace-tests-results.json');
+/** SourceKit-LSP's answer for a package of Swift Testing raw-identifier tests (hand-made: see part (f)). */
+const RECORDED_RAW = path.join(FIXTURE, 'workspace-tests-raw.json');
 const RESULTS_STREAM = path.join(FIXTURE, 'results.stream');
 const RESULTS_CONSOLE = path.join(FIXTURE, 'results.console.txt');
 const UPDATE = process.argv.includes('--update');
@@ -705,11 +715,103 @@ function checkIdentifiers(copy, tree) {
         `exit ${whole.status}${problems.length ? `; ${problems.join(' | ')}` : ''}`);
 }
 
+/**
+ * (f) The controller's command lines through a real zsh, with stand-ins on PATH that record each tool's argv: a raw
+ * identifier's backticks, `$(…)` and quotes, and the names' quotes and `/`, reach each tool as the words they were.
+ */
+function checkCommandLines() {
+    console.log('the Testing view\'s command lines through zsh');
+    const { testingViewCommandLine } = require(path.join(OUT, 'generators', 'buildTasks.js'));
+    const { derivedDataPathForScheme, testResultBundlePath } = require(path.join(OUT, 'utils', 'destination.js'));
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-testing-view-lines-')));
+    try {
+        const bin = path.join(root, 'bin');
+        const cwd = path.join(root, 'cwd');
+        const zdotdir = path.join(root, 'zdotdir');
+        for (const folder of [bin, cwd, zdotdir]) { fs.mkdirSync(folder); }
+        const record = path.join(root, 'calls.jsonl');
+        const recorder = path.join(root, 'record.js');
+        fs.writeFileSync(recorder, `require('fs').appendFileSync(${JSON.stringify(record)}, JSON.stringify(process.argv.slice(2)) + '\\n');\n`);
+        const quoted = (text) => `'${text.replace(/'/g, `'\\''`)}'`;
+        for (const tool of ['xcodebuild', 'xcrun', 'rm', 'open']) {
+            fs.writeFileSync(path.join(bin, tool), `#!/bin/sh\nexec ${quoted(process.execPath)} ${quoted(recorder)} ${tool} "$@"\n`, { mode: 0o755 });
+        }
+        const zsh = (line) => {
+            fs.writeFileSync(record, '');
+            const ran = spawnSync('/bin/zsh', ['-c', line], { cwd, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ZDOTDIR: zdotdir } });
+            const calls = fs.readFileSync(record, 'utf8').split('\n').filter(Boolean).map((text) => JSON.parse(text));
+            return { status: ran.status, calls, stderr: (ran.stderr || '').trim() };
+        };
+
+        const ids = [];
+        const walk = (nodes) => { for (const node of nodes) { ids.push(node.id); walk(node.children); } };
+        walk(testTreeFromSourceKit(answerFor('/WORKSPACE', RECORDED_RAW), [{ name: 'RawPkgTests', moduleName: 'RawPkgTests', sources: [] }], { swiftTesting: true }).nodes);
+        const pick = (part) => ids.find((id) => id.includes(part));
+        const include = ['`touch the button`', '`returns $0`', '`handles "quotes"`', '`runs $(touch MARKER)`', '`Suite with spaces`', '`free $HOME`'].map(pick);
+        const skipped = pick('`costs $5`');
+        report(include.every(Boolean) && Boolean(skipped), 'the recorded answer gives the raw-identifier ids, backticks kept', include.filter(Boolean).join(', '));
+        if (!include.every(Boolean) || !skipped) { return; }
+        include.push(include[0].replace('`touch the button`', "`it's fine`"));
+        const filters = [...include.map((id) => `-only-testing:${id}`), `-skip-testing:${skipped}`];
+
+        const SCHEME = 'My/App $(touch MARKER) "q" `x`';
+        const UDID = '00000000-0000-0000-0000-00000000000A';
+        const base = { projectFile: "My App's.xcodeproj", schemeName: SCHEME, targetName: 'RawPkgTests', productName: 'App', devBundleId: true };
+        const DEVICE_HUB = { developerDir: '/Fixture/Xcode.app/Contents/Developer', appPath: '/Fixture/Xcode.app', version: null, simulatorUI: { kind: 'deviceHub', appPath: '/Fixture/Xcode.app' } };
+        const NO_UI = { ...DEVICE_HUB, simulatorUI: null };
+        const derivedData = derivedDataPathForScheme(SCHEME);
+        const streamFile = path.join(root, 'stream folder', 'results.stream');
+        const bundle = testResultBundlePath(SCHEME, '2026.12.01_00-00-00-000-1');
+        const coverage = path.join(derivedData, 'coverage.xcresult');
+        report(path.dirname(bundle) === path.join(derivedData, 'Logs', 'Test') && path.basename(bundle) === 'Test-My%2FApp $(touch MARKER) "q" `x`-2026.12.01_00-00-00-000-1.xcresult',
+            'the result bundle lies directly in the scheme\'s Logs/Test, a `/` of the scheme as %2F in its name', path.basename(bundle));
+
+        const selections = [
+            ['a simulator, Device Hub revealing it', { ...base, simulatorDevice: 'iPhone', simulatorUdid: UDID, destinationType: 'simulator' }, ['-destination', `id=${UDID}`], DEVICE_HUB,
+                [['xcrun', 'simctl', 'boot', UDID], ['open', '-a', '/Fixture/Xcode.app', `devices://device/open?id=${UDID}`]]],
+            ['a simulator, nothing to reveal it with', { ...base, simulatorDevice: 'iPhone', simulatorUdid: UDID, destinationType: 'simulator' }, ['-destination', `id=${UDID}`], NO_UI,
+                [['xcrun', 'simctl', 'boot', UDID]]],
+            ['an old simulator selection without its udid', { ...base, simulatorDevice: 'iPhone $(touch MARKER) "q"', simulatorUdid: '' }, ['-destination', 'id=iPhone $(touch MARKER) "q"'], DEVICE_HUB,
+                [['xcrun', 'simctl', 'boot', 'iPhone $(touch MARKER) "q"']]],
+            ['a device', { ...base, simulatorDevice: 'My iPhone', simulatorUdid: '00000000-0000000000000000', deviceIdentifier: '11111111-2222-3333-4444-555555555555', isPhysicalDevice: true, destinationType: 'device' },
+                ['-destination', 'id=00000000-0000000000000000', '-allowProvisioningUpdates'], DEVICE_HUB, []],
+            ['the Mac', { ...base, simulatorDevice: 'My Mac', simulatorUdid: '', destinationType: 'mac' }, ['-destination', 'platform=macOS', '-allowProvisioningUpdates'], DEVICE_HUB, []],
+        ];
+        for (const [name, config, destination, toolchain, before] of selections) {
+            const xcodebuild = ['xcodebuild', '-project', "My App's.xcodeproj", '-scheme', SCHEME, '-configuration', 'Debug', ...destination, '-derivedDataPath', derivedData, 'PRODUCT_BUNDLE_IDENTIFIER=$(inherited)-dev'];
+            const lines = [
+                ['Run', { action: 'test', include, exclude: [skipped], resultStream: { file: streamFile, bundle } },
+                    [...before, [...xcodebuild, '-resultBundlePath', bundle, '-resultStreamPath', streamFile, 'test', ...filters]]],
+                ['Coverage', { action: 'test', include, exclude: [skipped], coverageBundle: coverage, resultStream: { file: streamFile } },
+                    [['rm', '-rf', coverage], ...before, [...xcodebuild, '-enableCodeCoverage', 'YES', '-resultBundlePath', coverage, '-resultStreamPath', streamFile, 'test', ...filters]]],
+                ['Debug\'s build-for-testing', { action: 'build-for-testing', include, exclude: [skipped] },
+                    [[...xcodebuild, 'build-for-testing', ...filters]]],
+                ['Debug\'s test-without-building', { action: 'test-without-building', include, exclude: [skipped], resultStream: { file: streamFile, bundle } },
+                    [[...xcodebuild, '-resultBundlePath', bundle, '-resultStreamPath', streamFile, 'test-without-building', ...filters]]],
+            ];
+            const wrong = [];
+            for (const [lineName, run, expected] of lines) {
+                const ran = zsh(testingViewCommandLine(config, run, toolchain));
+                if (ran.status !== 0 || !same(ran.calls, expected)) {
+                    const at = ran.calls.findIndex((call, index) => !same(call, expected[index]));
+                    wrong.push(`${lineName}: exit ${ran.status}${ran.stderr ? `, ${ran.stderr.split('\n')[0]}` : ''}; call ${at < 0 ? ran.calls.length : at + 1} was ${JSON.stringify(ran.calls[at < 0 ? ran.calls.length : at] || 'none')}`);
+                }
+            }
+            report(wrong.length === 0, `${name}: Run, Coverage and Debug's two lines reach each tool word for word`, wrong.join(' | '));
+        }
+        const left = fs.readdirSync(cwd);
+        report(left.length === 0, 'nothing else ran: the folder the lines ran in stays empty', left.join(', '));
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+}
+
 async function main() {
     checkTree();
     checkScan();
     await checkQueue();
     checkResults();
+    checkCommandLines();
 
     const environment = toolchainOrSkip();
     if (!environment) {

@@ -574,7 +574,7 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                 const remainder = ((answeredTestRun.ms - linesMs) / 1000).toFixed(3);
                 const script = [...answeredTestRun.lines.map((line) => `printf '%s\\n' '${line.replace(/'/g, "'\\''")}'; sleep ${pause}`), `sleep ${remainder}`].join('; ');
                 // The recorded stream, written in steps over the run's time to the file the command names, as xcodebuild does.
-                const streamPath = (/-resultStreamPath "([^"]+)"/.exec(args[1]) || [])[1];
+                const streamPath = (/-resultStreamPath '([^']+)'/.exec(args[1]) || [])[1];
                 if (answeredTestRun.stream && streamPath) {
                     const steps = answeredTestRun.streamSteps || 6;
                     const size = Math.ceil(answeredTestRun.stream.length / steps);

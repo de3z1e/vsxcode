@@ -1450,7 +1450,7 @@ function testingView() {
     const refreshedAt = (ran.events || []).find((event) => event.type === 'tests refresh');
     const runAsks = asked(ran);
     const testRuns = shells(ran).filter((line) => / test /.test(line));
-    report(Boolean(passed && end) && testRuns.length === 1 && / -only-testing:"VSXcodeCheckTests\/KitTests"/.test(testRuns[0]),
+    report(Boolean(passed && end) && testRuns.length === 1 && / -only-testing:'VSXcodeCheckTests\/KitTests'/.test(testRuns[0]),
         'the run passes its method on its item under the target level', `${states.map((event) => `${event.what}${event.id ? ` ${event.id}` : ''}`).join(', ')}`);
     report(Boolean(end && refreshedAt && refreshedAt.at < end.at) && runAsks.length === 1 && runAsks[0].at > end.at,
         'the refresh sent during the run is asked about only after its end', end && runAsks[0] ? `asked ${runAsks[0].at - end.at} ms after the end` : `${runAsks.length} asked`);

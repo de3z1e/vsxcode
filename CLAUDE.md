@@ -133,8 +133,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   and `RunResults` over a recorded run (`results.stream`, `results.console.txt`). Then Xcode's SourceKit-LSP against
   VSXcode's build server on a copy of the background-build fixture (the `test` tag, the server's first refresh, the
   answers against the recordings, a refresh after a test file joins), and on an iOS 27+ simulator the tree's ids run by
-  `xcodebuild` and a run of the whole target with the result stream (skipped without one). `npm run test:testing-view
-  -- --update` records the answers and the run again — review that diff. Requires a full Xcode with Swift 6.4 or later
+  `xcodebuild` and a run of the whole target with the result stream (skipped without one). Also with no Xcode: the
+  Testing view's command lines for Run, Coverage and Debug, with raw-identifier ids (`workspace-tests-raw.json`,
+  hand-made and not rewritten by `--update`) and names holding quotes, `$(…)` and backticks, run through a real zsh
+  with stand-ins that record each tool's arguments. `npm run test:testing-view -- --update` records the answers and
+  the run again — review that diff. Requires a full Xcode with Swift 6.4 or later
   for the live parts; **re-run after every Xcode upgrade**. The full description is in `scripts/testing-view-check.js`.
 
 No test framework or linter is configured; the checks are plain Node scripts.

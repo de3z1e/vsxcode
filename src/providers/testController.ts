@@ -8,10 +8,10 @@ import type { BuildTaskConfig } from '../types/interfaces';
 import { parseNativeTargets, isTestTarget } from '../parsers/targets';
 import { determineTargetPath } from '../utils/path';
 import { resolveProjectFile } from '../utils/projectFile';
-import { devBundleIdOverrideArgs } from '../utils/bundleId';
-import { derivedDataBasePath, derivedDataShellPathForScheme, getDestinationType, xcodebuildDestinationFlags } from '../utils/destination';
+import { derivedDataBasePath, getDestinationType, testResultBundlePath } from '../utils/destination';
+import { testingViewCommandLine } from '../generators/buildTasks';
 import { listSimulatorAppProcesses, waitForNewSimulatorAppProcess } from '../utils/simulator';
-import { currentXcodeToolchain, resultStreamMeasured, revealSimulator, revealSimulatorCommand } from '../utils/xcodeToolchain';
+import { currentXcodeToolchain, resultStreamMeasured, revealSimulator } from '../utils/xcodeToolchain';
 import type { UserActivity } from '../utils/userActivity';
 import { consoleTestId, countTree, DiscoveryQueue, scanTestFiles, testTreeFromSourceKit } from '../utils/testTree';
 import type { LanguageTests, TestNode } from '../utils/testTree';
@@ -42,10 +42,10 @@ interface FailureDetail {
     line: number;
 }
 
-/** A run's result stream: the file xcodebuild writes it to, the flags that ask for it, and its removal afterwards. */
+/** A run's result stream: the file xcodebuild writes it to, the bundle named for it (none when Coverage names its own), and its removal afterwards. */
 interface ResultStreamFile {
     file: string;
-    flags: string;
+    bundle?: string;
     dispose(): void;
 }
 
@@ -235,10 +235,9 @@ export class XCTestController implements vscode.Disposable {
         const two = (value: number): string => String(value).padStart(2, '0');
         resultBundles += 1;
         const stamp = `${now.getFullYear()}.${two(now.getMonth() + 1)}.${two(now.getDate())}_${two(now.getHours())}-${two(now.getMinutes())}-${two(now.getSeconds())}-${String(now.getMilliseconds()).padStart(3, '0')}-${resultBundles}`;
-        const bundle = `${derivedDataShellPathForScheme(config.schemeName)}/Logs/Test/Test-${config.schemeName}-${stamp}.xcresult`;
         return {
             file,
-            flags: `${bundleNamed ? '' : `-resultBundlePath "${bundle}" `}-resultStreamPath "${file}"`,
+            bundle: bundleNamed ? undefined : testResultBundlePath(config.schemeName, stamp),
             dispose: () => fs.rmSync(folder, { recursive: true, force: true })
         };
     }
@@ -356,8 +355,18 @@ export class XCTestController implements vscode.Disposable {
             : [];
 
         const leafItems = this.collectLeafItems(itemsToRun);
-        const stream = this.resultStreamFor(config, run, Boolean(options?.coverage));
-        const commandLine = this.buildCommand(config, includeFilters, excludeFilters, options, stream);
+        const coverageBundle = options?.coverage ? path.join(DERIVED_DATA_BASE, config.schemeName, 'coverage.xcresult') : undefined;
+        if (coverageBundle !== undefined) {
+            this.coverageResultPath = coverageBundle;
+        }
+        const stream = this.resultStreamFor(config, run, coverageBundle !== undefined);
+        const commandLine = testingViewCommandLine(config, {
+            action: 'test',
+            include: includeFilters,
+            exclude: excludeFilters,
+            coverageBundle,
+            resultStream: stream && { file: stream.file, bundle: stream.bundle },
+        }, currentXcodeToolchain());
         const results = await this.executeAndParse(run, commandLine, token, stream);
 
         this.settle(run, results, leafItems);
@@ -392,9 +401,8 @@ export class XCTestController implements vscode.Disposable {
             : [];
 
         // 1. Build for testing
-        const buildCmd = this.buildXcodebuildBase(config);
-        const filterArgs = this.buildFilterArgs(includeFilters, excludeFilters);
-        const buildForTestingCmd = `${buildCmd} build-for-testing ${filterArgs} 2>&1`;
+        const toolchain = currentXcodeToolchain();
+        const buildForTestingCmd = testingViewCommandLine(config, { action: 'build-for-testing', include: includeFilters, exclude: excludeFilters }, toolchain);
 
         run.appendOutput('Building for testing...\r\n');
         this.activeSpawns++;
@@ -507,7 +515,12 @@ export class XCTestController implements vscode.Disposable {
         // so nothing awaited before the run can leave it behind.
         const leafItems = this.collectLeafItems(itemsToRun);
         const stream = this.resultStreamFor(config, run, false);
-        const testCmd = `${buildCmd}${stream ? ` ${stream.flags}` : ''} test-without-building ${filterArgs} 2>&1`;
+        const testCmd = testingViewCommandLine(config, {
+            action: 'test-without-building',
+            include: includeFilters,
+            exclude: excludeFilters,
+            resultStream: stream && { file: stream.file, bundle: stream.bundle },
+        }, toolchain);
         const results = await this.executeAndParse(run, testCmd, token, stream);
 
         // Let an in-flight attach settle so the stop below sees a registered session.
@@ -524,57 +537,6 @@ export class XCTestController implements vscode.Disposable {
         }
 
         run.end();
-    }
-
-    private buildXcodebuildBase(config: BuildTaskConfig): string {
-        const derivedData = derivedDataShellPathForScheme(config.schemeName);
-        return [
-            'xcodebuild',
-            `-project "${config.projectFile}"`,
-            `-scheme "${config.schemeName}"`,
-            '-configuration Debug',
-            ...xcodebuildDestinationFlags(config),
-            `-derivedDataPath "${derivedData}"`,
-            // A test run installs the same host app, so it must resolve to the same bundle id a build does.
-            ...devBundleIdOverrideArgs(config),
-        ].join(' ');
-    }
-
-    private buildFilterArgs(include: string[], exclude: string[]): string {
-        const parts: string[] = [];
-        for (const filter of include) {
-            parts.push(`-only-testing:"${filter}"`);
-        }
-        for (const filter of exclude) {
-            parts.push(`-skip-testing:"${filter}"`);
-        }
-        return parts.join(' ');
-    }
-
-    private buildCommand(
-        config: BuildTaskConfig,
-        include: string[],
-        exclude: string[],
-        options?: { coverage?: boolean },
-        stream?: ResultStreamFile
-    ): string {
-        const base = this.buildXcodebuildBase(config);
-        const filters = this.buildFilterArgs(include, exclude);
-        let coverageArgs = '';
-        if (options?.coverage) {
-            const resultPath = path.join(DERIVED_DATA_BASE, config.schemeName, 'coverage.xcresult');
-            this.coverageResultPath = resultPath;
-            coverageArgs = ` -enableCodeCoverage YES -resultBundlePath "${resultPath}"`;
-        }
-        let command = `${base}${coverageArgs}${stream ? ` ${stream.flags}` : ''} test ${filters} 2>&1`;
-        if (getDestinationType(config) === 'simulator') {
-            const udid = config.simulatorUdid || config.simulatorDevice;
-            command = `xcrun simctl boot "${udid}" 2>/dev/null || true; ${revealSimulatorCommand(udid, currentXcodeToolchain())}; ${command}`;
-        }
-        if (options?.coverage && this.coverageResultPath) {
-            command = `rm -rf "${this.coverageResultPath}"; ${command}`;
-        }
-        return command;
     }
 
     private executeAndParse(

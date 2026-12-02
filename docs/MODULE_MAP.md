@@ -73,9 +73,11 @@ src/
 │   │                              graph's arguments are both rendered from
 │   ├── linkerSettings.ts        — .linkedFramework() from linked frameworks
 │   ├── resources.ts             — Resource entry formatting (.process/.copy)
-│   └── buildTasks.ts            — xcodebuild shell commands (build, build-install, run-and-debug), and the
-│                                  editor's build: one shape for a simulator, a generic iOS device and the Mac,
-│                                  unsigned, into the workspace's own folder, each argument quoted for the shell
+│   └── buildTasks.ts            — xcodebuild shell commands (build, build-install, run-and-debug), the Testing
+│                                  view's runs (testingViewCommandLine: every value a single-quoted word, a raw
+│                                  identifier's backticks kept), and the editor's build: one shape for a simulator,
+│                                  a generic iOS device and the Mac, unsigned, into the workspace's own folder, each
+│                                  argument quoted for the shell
 ├── writers/
 │   ├── projectEdit.ts           — the edit operations the syncs and the setting commands use, routed by format to
 │   │                              pbxproj.ts or xcproj.ts; beginChange/endChange around one logical change;
@@ -212,7 +214,8 @@ src/
 │                                  class or suite → test from SourceKit-LSP (in-memory mode, through the
 │                                  language support's workspaceTests; Swift Testing with Xcode 27.2+) or from
 │                                  the scan (package mode), discovered when asked and held during runs;
-│                                  execution, XCTest console parsing and the result stream's events applied
+│                                  execution (its zsh lines from buildTasks' testingViewCommandLine), XCTest
+│                                  console parsing and the result stream's events applied
 │                                  through RunResults, and xccov code coverage; each run is counted as the
 │                                  user's activity from its build to its end
 └── utils/
@@ -252,7 +255,8 @@ src/
     │                              folders per configuration, a workspace's index
     │                              folder (~/Library/Developer/VSCode/Index/<key>) and in it the editor's build
     │                              folder, its stamps and the record of what a Mac build registered; the
-    │                              destination the editor's build names; xcodebuild destination flags (never -sdk)
+    │                              destination the editor's build names; xcodebuild destination flags (never -sdk),
+    │                              also as plain words; where a Testing view run's result bundle goes
     ├── workspaceTrees.ts        — removeUnusedWorkspaceTrees: the editor's trees (Index, DerivedSources) of
     │                              workspaces no window has opened for 30 days, judged by their markers alone
     │                              (no vscode import)

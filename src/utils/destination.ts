@@ -139,6 +139,21 @@ export function xcodebuildDestinationFlags(config: BuildTaskConfig): string[] {
     return flags;
 }
 
+/** The same destination as plain words, each one argument, for a command line that quotes every word itself. */
+export function xcodebuildDestinationArgs(config: BuildTaskConfig): string[] {
+    const dest = getDestinationType(config);
+    if (dest === 'mac') {
+        return ['-destination', 'platform=macOS', '-allowProvisioningUpdates'];
+    }
+    const udid = config.simulatorUdid || config.simulatorDevice;
+    return ['-destination', `id=${udid}`, ...(dest === 'device' ? ['-allowProvisioningUpdates'] : [])];
+}
+
+/** Where xcodebuild puts a test bundle by itself; a `/` in the scheme is `%2F` in the name so the bundle lies directly in `Logs/Test`. */
+export function testResultBundlePath(schemeName: string, stamp: string): string {
+    return path.join(derivedDataPathForScheme(schemeName), 'Logs', 'Test', `Test-${schemeName.replace(/\//g, '%2F')}-${stamp}.xcresult`);
+}
+
 /**
  * Absolute path to the built `.app` bundle in the extension's DerivedData, in the selected configuration's folder.
  */

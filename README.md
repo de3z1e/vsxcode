@@ -20,7 +20,7 @@ Lightweight Xcode project integration for VS Code — IntelliSense, build tasks,
 
 **Every test in the Testing view.** With Xcode 27 or later the Testing view lists every XCTest test of your test targets, as SourceKit-LSP finds them: classes on a base class of your own and test methods declared in extensions included, where earlier versions found only classes declared directly on `XCTestCase`. With Xcode 27.2 or later Swift Testing's suites and tests are listed and run too, and every test's result appears as it ends, with a failure's message at its line. Tests are grouped under their test target, and a target runs as a whole. The list is fetched when you open the view, so a window where you never open it does no extra work.
 
-**Smaller changes.** When an Xcode update removes the selected simulator, VSXcode selects one of the same name. The built app is named by its `PRODUCT_NAME`. Simulator builds no longer force the SDK, which broke package macros. **Clean DerivedData** offers the editor's build folder and index as a pick of its own, and the editor's folders of workspaces you haven't opened for 30 days are removed.
+**Smaller changes.** The Testing view passes test, scheme and project names to the shell as text, so a name holding quotes, `$` or backticks no longer breaks a run or runs part of it as a command. When an Xcode update removes the selected simulator, VSXcode selects one of the same name. The built app is named by its `PRODUCT_NAME`. Simulator builds no longer force the SDK, which broke package macros. **Clean DerivedData** offers the editor's build folder and index as a pick of its own, and the editor's folders of workspaces you haven't opened for 30 days are removed.
 
 ### How It Works
 
