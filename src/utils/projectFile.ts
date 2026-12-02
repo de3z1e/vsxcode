@@ -51,6 +51,18 @@ export function findProjectBundle(rootPath: string): string | null {
     }
 }
 
+/** Every project bundle in a folder (`<Name>.xcodeproj`), by name; none where the folder can't be read. */
+export function projectBundleNames(rootPath: string): string[] {
+    try {
+        return fs.readdirSync(rootPath, { withFileTypes: true })
+            .filter((entry) => entry.isDirectory() && entry.name.endsWith('.xcodeproj'))
+            .map((entry) => entry.name)
+            .sort();
+    } catch {
+        return [];
+    }
+}
+
 /** Whether two resolutions name the same state: the same file, or the same reason for having none. */
 export function sameResolution(a: ProjectFileResolution | undefined, b: ProjectFileResolution | undefined): boolean {
     if (!a || !b) { return a === b; }

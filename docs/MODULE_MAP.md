@@ -252,15 +252,20 @@ src/
     │                              opens: package mode where the root holds a Package.swift with VSXcode's marker
     │                              line or the toolchain is unfit, else in-memory mode; rootManifest, the toolchain
     │                              probe (Swift 6.4 and a sourcekit-lsp to find), decideLanguageMode, and what users
-    │                              read each mode called (FILE_BASED_SUPPORT, OWN_SERVER_SUPPORT) (no vscode import)
+    │                              read each mode called (FILE_BASED_SUPPORT, OWN_SERVER_SUPPORT); where the generated
+    │                              package may be removed (generatedPackageRemovalBlocked) and the deletion of its
+    │                              manifest once asked again (deleteGeneratedManifest) (no vscode import)
     ├── path.ts                  — Target path resolution (Sources/, Tests/, shared conventions)
     ├── projectFile.ts           — Which definition file an .xcodeproj holds (project.pbxproj or project.xcproj, or
     │                              why there is none to use: neither, or both, which Xcode refuses), resolved when
-    │                              each job runs; the first bundle in a folder; writeProjectFile, which writes only
+    │                              each job runs; the first bundle in a folder, and all of them (projectBundleNames);
+    │                              writeProjectFile, which writes only
     │                              into the file that was read and never creates one (no vscode import)
     ├── swiftPMProject.ts        — SwiftPM-generated project choice: the files VSXcode changes in each mode,
     │                              collision-safe backups, per-project decision; "fully" given for the in-memory
-    │                              mode's files is kept apart from the released one (no vscode import)
+    │                              mode's files is kept apart from the released one; whether SwiftPM generated a
+    │                              bundle (generatedBySwiftPM) and the bundles in a folder a Swift package owns
+    │                              (swiftPMOwnedProjects) (no vscode import)
     ├── xcodeToolchain.ts        — The selected Xcode (developer dir, version, simulator UI app) and the
     │                              simulator reveal: Device Hub's `devices://` URL handed to the selected
     │                              bundle on Xcode 27+, Simulator.app by path before; cached per developer

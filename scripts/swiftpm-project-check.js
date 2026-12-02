@@ -155,7 +155,14 @@
 // project-file change's generation is under way leaves nothing written after the removal; on an unfit toolchain no
 // offer comes and the command says why and removes nothing; after a Generate command the offer does not come; in a
 // window served from memory the command removes a leftover block alone and reloads nothing; a SwiftPM-generated project
-// managed fully gets no offer and the command removes nothing; and the rule itself for every manifest and choice.
+// managed fully gets no offer and the command removes nothing; and the rule itself for every manifest, with the
+// projects a Swift package owns (by their ids in either format, or a stored choice) read only beside VSXcode's
+// manifest, and the deletion once asked again (`deleteGeneratedManifest`: deleted, gone, kept, an immutable file kept
+// with its error). Only VSXcode's goes: beside a project a Swift package owns, with no choice stored, alone or beside an
+// ordinary project, the command removes nothing and names it; a manifest the deletion fails on (immutable) is kept with
+// one warning and no reload, and writes go on in that window (a Generate command then finds it up to date); a
+// `Package.swift` written before the next window keeps `.build` and `Package.resolved`, and the mark is cleared; a
+// second removal while one is under way does nothing, so one reload.
 'use strict';
 
 const fs = require('fs');
@@ -510,11 +517,68 @@ const SCENARIOS = [
         name: 'where the generated package may be removed (src/utils/languageMode.ts), the rule',
         run() {
             const expect = expectations('removal rule');
-            const { generatedPackageRemovalBlocked } = require(path.join(OUT, 'utils', 'languageMode.js'));
-            const cases = [['managed', undefined, false], ['own', undefined, true], ['none', undefined, true], ['managed', 'full', true], ['managed', 'keep', true]];
-            for (const [manifest, choice, blocked] of cases) {
-                const reason = generatedPackageRemovalBlocked(manifest, choice);
-                expect.that((reason !== undefined) === blocked, `${manifest} manifest${choice ? `, a SwiftPM-generated project chosen ${choice}` : ''}: ${reason === undefined ? 'removable' : `blocked (${reason})`}`);
+            const { generatedPackageRemovalBlocked, deleteGeneratedManifest } = require(path.join(OUT, 'utils', 'languageMode.js'));
+            const { swiftPMOwnedProjects } = require(path.join(OUT, 'utils', 'swiftPMProject.js'));
+            // The manifest first: the projects are read only for VSXcode's own.
+            const cases = [['managed', [], false], ['own', [], true], ['none', [], true], ['managed', ['SampleKit.xcodeproj'], true], ['own', ['SampleKit.xcodeproj'], true]];
+            for (const [manifest, projects, blocked] of cases) {
+                let read = 0;
+                const reason = generatedPackageRemovalBlocked(manifest, () => { read += 1; return projects; });
+                expect.that((reason !== undefined) === blocked && read === (manifest === 'managed' ? 1 : 0),
+                    `${manifest} manifest${projects.length > 0 ? `, ${projects.join(', ')} a Swift package's` : ''}: ${reason === undefined ? 'removable' : `blocked (${reason})`}, the projects read ${read} time(s)`);
+            }
+            const roots = [];
+            const rootWith = (files) => {
+                const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-swiftpm-owned-')));
+                roots.push(root);
+                for (const [relative, text] of Object.entries(files)) {
+                    fs.mkdirSync(path.dirname(path.join(root, relative)), { recursive: true });
+                    fs.writeFileSync(path.join(root, relative), text);
+                }
+                return root;
+            };
+            try {
+                // The projects in a root that a Swift package owns: by their ids in either format, or by a stored choice.
+                const generated = fs.readFileSync(path.join(FIXTURES, 'pbxproj', 'generated-ids.txt'), 'utf8');
+                const generatedJson = fs.readFileSync(path.join(FIXTURES, 'xcproj', 'generated-ids.xcproj.txt'), 'utf8');
+                const owned = {
+                    alone: swiftPMOwnedProjects(rootWith({ 'SampleKit.xcodeproj/project.pbxproj': generated }), {}),
+                    beside: swiftPMOwnedProjects(rootWith({ 'SampleKit.xcodeproj/project.pbxproj': generated, 'SyncApp.xcodeproj/project.pbxproj': SYNC_APP_PBXPROJ }), {}),
+                    json: swiftPMOwnedProjects(rootWith({ 'SampleKit.xcodeproj/project.xcproj': generatedJson }), {}),
+                    kept: swiftPMOwnedProjects(rootWith({ 'SyncApp.xcodeproj/project.pbxproj': SYNC_APP_PBXPROJ }), { 'SyncApp.xcodeproj': 'keep' }),
+                    ordinary: swiftPMOwnedProjects(rootWith({ 'SyncApp.xcodeproj/project.pbxproj': SYNC_APP_PBXPROJ }), {})
+                };
+                expect.that(JSON.stringify(owned) === JSON.stringify({ alone: ['SampleKit.xcodeproj'], beside: ['SampleKit.xcodeproj'], json: ['SampleKit.xcodeproj'], kept: ['SyncApp.xcodeproj'], ordinary: [] }),
+                    `the projects a Swift package owns: ${JSON.stringify(owned)}`);
+                // VSXcode's manifest deleted once asked again; none there is gone; the user's own and a package's are kept.
+                const none = () => [];
+                const managed = rootWith({ 'Package.swift': OUTDATED_MANIFEST });
+                const own = rootWith({ 'Package.swift': OWN_MANIFEST });
+                const ownedRoot = rootWith({ 'Package.swift': OUTDATED_MANIFEST });
+                const outcomes = {
+                    managed: deleteGeneratedManifest(managed, none),
+                    own: deleteGeneratedManifest(own, none),
+                    none: deleteGeneratedManifest(rootWith({}), none),
+                    owned: deleteGeneratedManifest(ownedRoot, () => ['SampleKit.xcodeproj'])
+                };
+                expect.that(outcomes.managed.outcome === 'deleted' && !fs.existsSync(path.join(managed, 'Package.swift'))
+                    && outcomes.own.outcome === 'kept' && fs.readFileSync(path.join(own, 'Package.swift'), 'utf8') === OWN_MANIFEST
+                    && outcomes.none.outcome === 'gone'
+                    && outcomes.owned.outcome === 'kept' && /^SampleKit\.xcodeproj was generated from a Swift package/.test(outcomes.owned.reason)
+                    && fs.readFileSync(path.join(ownedRoot, 'Package.swift'), 'utf8') === OUTDATED_MANIFEST,
+                    `deleting the manifest: ${JSON.stringify(outcomes)}`);
+                // A deletion that fails keeps the manifest and says why.
+                const immutable = path.join(rootWith({ 'Package.swift': OUTDATED_MANIFEST }), 'Package.swift');
+                execFileSync('chflags', ['uchg', immutable]);
+                try {
+                    const failed = deleteGeneratedManifest(path.dirname(immutable), none);
+                    expect.that(failed.outcome === 'kept' && /^it could not be deleted \(EPERM/.test(failed.reason) && fs.existsSync(immutable),
+                        `an immutable manifest: ${JSON.stringify(failed)}`);
+                } finally {
+                    execFileSync('chflags', ['nouchg', immutable]);
+                }
+            } finally {
+                for (const root of roots) { fs.rmSync(root, { recursive: true, force: true }); }
             }
             return { problems: expect.problems, logs: [] };
         }
@@ -653,6 +717,104 @@ const SCENARIOS = [
                 fs.rmSync(workspace.statePath, { force: true });
             }
             return { workspace: made[0], problems: expect.problems, logs: [answered, next] };
+        }
+    },
+    {
+        name: "the generated package is removed only while it is VSXcode's: a Swift package's project beside it, a deletion that fails, a manifest written since, two removals at once",
+        run() {
+            const expect = expectations('remove only VSXcode\'s');
+            const { MANAGED_MANIFEST_MARKER } = require(path.join(OUT, 'generators', 'packageSwift.js'));
+            const OFFER = 'Package.swift that VSXcode generated';
+            const PERSIST = { persistSettings: true };
+            const MARK = 'generatedPackageRemoved';
+            const settled = [{ kind: 'activate', untilLog: `\\[language\\] (${FILE_BASED}|${OWN_SERVER}): `, timeoutMs: 120000 }, { kind: 'wait', ms: 3000 }];
+            const REMOVE = { kind: 'command', id: 'vsxcode.removeGeneratedPackageFiles' };
+            const made = [];
+            const there = (workspace, relative) => fs.existsSync(path.join(workspace.root, relative));
+            const manifestOf = (workspace) => { try { return fs.readFileSync(path.join(workspace.root, 'Package.swift'), 'utf8'); } catch { return ''; } };
+            const isVSXcodes = (workspace) => manifestOf(workspace).split('\n').includes(MANAGED_MANIFEST_MARKER);
+            const state = (workspace) => { try { return JSON.parse(fs.readFileSync(workspace.statePath, 'utf8')); } catch { return {}; } };
+            const all = (results, pick) => results.flatMap((result) => pick(result || {}));
+            const reloads = (results) => all(results, (result) => of(result, 'command').filter((event) => event.id === 'workbench.action.reloadWindow'));
+            const infos = (results, text) => all(results, (result) => of(result, 'info').filter((event) => event.message.startsWith(text)));
+            const warnings = (results, text) => all(results, (result) => of(result, 'notice').filter((event) => event.message.startsWith(text)));
+            const lines = (results, text) => all(results, (result) => logLines(result, text));
+            // What a package build left in the root.
+            const withLeftovers = (workspace) => {
+                fs.writeFileSync(path.join(workspace.root, 'Package.resolved'), '{ "pins" : [ ], "version" : 3 }\n');
+                fs.mkdirSync(path.join(workspace.root, '.build', 'debug'), { recursive: true });
+                fs.writeFileSync(path.join(workspace.root, '.build', 'debug', 'built.o'), 'object');
+                made.push(workspace);
+                return workspace;
+            };
+            const leftoversStay = (workspace) => there(workspace, '.build/debug/built.o') && there(workspace, 'Package.resolved');
+            const PACKAGE_OWNED = 'Nothing was removed: SampleKit.xcodeproj was generated from a Swift package';
+
+            // 1. A SwiftPM-generated project, VSXcode's manifest written over the package's, the dialog dismissed: no choice.
+            const swiftpm = withLeftovers(makeWorkspace('swiftpm'));
+            fs.writeFileSync(path.join(swiftpm.root, 'Package.swift'), OUTDATED_MANIFEST);
+            const alone = runSteps(swiftpm, [{ kind: 'activate', answers: [null] }, { kind: 'wait', ms: 2000 }, REMOVE], PERSIST);
+            alone.forEach((result) => checkNoCrash(result, expect));
+            expect.that(manifestOf(swiftpm) === OUTDATED_MANIFEST && leftoversStay(swiftpm) && reloads(alone).length === 0 && state(swiftpm)[MARK] === undefined
+                && infos(alone, PACKAGE_OWNED).length === 1,
+                `a Swift package's project, no choice stored: ${JSON.stringify({ manifest: isVSXcodes(swiftpm), leftovers: leftoversStay(swiftpm), reloads: reloads(alone).length, mark: state(swiftpm)[MARK], said: infos(alone, 'Nothing was removed').map((event) => event.message) })}`);
+
+            // 2. The same with an ordinary project beside it, whichever of the two the folder lists first.
+            const beside = withLeftovers(makeWorkspace('swiftpm'));
+            fs.writeFileSync(path.join(beside.root, 'Package.swift'), OUTDATED_MANIFEST);
+            fs.mkdirSync(path.join(beside.root, 'SyncApp.xcodeproj'), { recursive: true });
+            fs.writeFileSync(path.join(beside.root, 'SyncApp.xcodeproj', 'project.pbxproj'), SYNC_APP_PBXPROJ);
+            fs.mkdirSync(path.join(beside.root, 'SyncApp'), { recursive: true });
+            fs.writeFileSync(path.join(beside.root, 'SyncApp', 'ContentView.swift'), 'struct ContentView {}\n');
+            const two = runSteps(beside, [{ kind: 'activate', answers: [null] }, { kind: 'wait', ms: 3000 }, REMOVE], PERSIST);
+            two.forEach((result) => checkNoCrash(result, expect));
+            expect.that(isVSXcodes(beside) && leftoversStay(beside) && reloads(two).length === 0 && state(beside)[MARK] === undefined
+                && infos(two, PACKAGE_OWNED).length === 1 && infos(two, 'This workspace uses file-based language support').length === 0,
+                `beside an ordinary project: ${JSON.stringify({ manifest: isVSXcodes(beside), leftovers: leftoversStay(beside), reloads: reloads(two).length, mark: state(beside)[MARK], said: infos(two, '').map((event) => event.message.slice(0, 90)) })}`);
+
+            // 3. A manifest the deletion fails on (immutable): nothing goes, one warning, and writes go on in that window.
+            const locked = withLeftovers(makeWorkspace('managed'));
+            runSteps(locked, settled, PERSIST);
+            const current = manifestOf(locked);
+            expect.that(isVSXcodes(locked) && current !== OUTDATED_MANIFEST, 'the first window did not write the current manifest, which the case needs');
+            execFileSync('chflags', ['uchg', path.join(locked.root, 'Package.swift')]);
+            let failing;
+            try {
+                failing = runSteps(locked, [...settled, REMOVE, { kind: 'command', id: 'vsxcode.createFromXcodeproj' }, { kind: 'wait', ms: 1000 }], PERSIST);
+            } finally {
+                execFileSync('chflags', ['nouchg', path.join(locked.root, 'Package.swift')]);
+            }
+            failing.forEach((result) => checkNoCrash(result, expect));
+            expect.that(manifestOf(locked) === current && leftoversStay(locked) && reloads(failing).length === 0 && state(locked)[MARK] === undefined
+                && warnings(failing, 'The generated package was not removed: it could not be deleted (EPERM').length === 1
+                && infos(failing, 'Package.swift is already up to date.').length === 1,
+                `a deletion that fails: ${JSON.stringify({ manifest: manifestOf(locked) === current, leftovers: leftoversStay(locked), reloads: reloads(failing).length, mark: state(locked)[MARK], warned: warnings(failing, 'The generated package').map((event) => event.message.slice(0, 120)), upToDate: infos(failing, 'Package.swift is already up to date.').length })}`);
+
+            // 4. Removed, then a Package.swift of the user's own written before the next window: what lies beside it stays.
+            const rewritten = withLeftovers(makeWorkspace('managed'));
+            runSteps(rewritten, [{ kind: 'activate', notices: [{ answer: 'Remove and Reload', when: OFFER }], untilLog: 'removed the generated Package\\.swift', timeoutMs: 120000 }], PERSIST);
+            const removedFirst = !there(rewritten, 'Package.swift') && state(rewritten)[MARK] === true;
+            fs.writeFileSync(path.join(rewritten.root, 'Package.swift'), OWN_MANIFEST);
+            const next = runSteps(rewritten, [{ kind: 'activate', untilLog: 'are kept: the workspace root holds a Package\\.swift again', timeoutMs: 120000 }, { kind: 'wait', ms: 2000 }], PERSIST);
+            next.forEach((result) => checkNoCrash(result, expect));
+            expect.that(removedFirst && leftoversStay(rewritten) && state(rewritten)[MARK] === undefined && manifestOf(rewritten) === OWN_MANIFEST
+                && lines(next, '[package] .build and Package.resolved are kept: the workspace root holds a Package.swift again (not one VSXcode generated)').length === 1,
+                `a manifest written after the removal: ${JSON.stringify({ removedFirst, leftovers: leftoversStay(rewritten), mark: state(rewritten)[MARK] })}`);
+
+            // 5. Two removals at once: the second says that one is under way and does nothing.
+            const twice = withLeftovers(makeWorkspace('managed'));
+            // The first one's step ends at once (no quiet wait), so the second starts while the first waits for its probe.
+            const both = runSteps(twice, [...settled, { ...REMOVE, noWait: true, quietMs: 0 }, REMOVE, { kind: 'wait', ms: 1000 }], PERSIST);
+            both.forEach((result) => checkNoCrash(result, expect));
+            expect.that(!there(twice, 'Package.swift') && state(twice)[MARK] === true && reloads(both).length === 1
+                && lines(both, '[package] remove generated package files: a removal is already under way').length === 1 && warnings(both, 'The generated package was not removed').length === 0,
+                `two removals at once: ${JSON.stringify({ manifest: there(twice, 'Package.swift'), mark: state(twice)[MARK], reloads: reloads(both).length, underWay: lines(both, 'a removal is already under way').length })}`);
+
+            for (const workspace of made.slice(1)) {
+                fs.rmSync(workspace.root, { recursive: true, force: true });
+                fs.rmSync(workspace.statePath, { force: true });
+            }
+            return { workspace: made[0], problems: expect.problems, logs: [...alone, ...two, ...failing, ...next, ...both] };
         }
     },
     {

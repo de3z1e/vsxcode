@@ -4,7 +4,7 @@ import * as path from 'path';
 
 import { usesSwiftPMObjectIds } from '../parsers/project';
 import { OWN_SERVER_SUPPORT, type LanguageMode } from './languageMode';
-import { PROJECT_FILE_NAMES } from './projectFile';
+import { PROJECT_FILE_NAMES, projectBundleNames } from './projectFile';
 
 // No vscode import: the dialog and the capabilities are passed in.
 
@@ -107,22 +107,34 @@ export interface SwiftPMProjects {
     decide(projectFile: string, askEvenIfChosen: boolean, mode: () => Promise<LanguageMode>): Promise<SwiftPMProjectDecision>;
 }
 
+/** Whether SwiftPM generated a bundle, by either definition file's ids (mid format switch both exist); sync so callers act with nothing awaited between. */
+export function generatedBySwiftPM(bundlePath: string): boolean {
+    for (const name of Object.values(PROJECT_FILE_NAMES)) {
+        let text: string;
+        try {
+            text = fs.readFileSync(path.join(bundlePath, name), 'utf8');
+        } catch {
+            continue; // Absent or unreadable.
+        }
+        if (usesSwiftPMObjectIds(text)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** The bundles in a folder a Swift package owns, by their ids or a stored `full`/`keep` choice; beside one, the root's package files are its. */
+export function swiftPMOwnedProjects(projectRoot: string, choices: Readonly<Record<string, string>>): string[] {
+    return projectBundleNames(projectRoot).filter((name) =>
+        choices[name] === 'full' || choices[name] === 'keep' || generatedBySwiftPM(path.join(projectRoot, name)));
+}
+
 export function createSwiftPMProjects(options: SwiftPMProjectsOptions): SwiftPMProjects {
     const { projectRoot, store, log } = options;
 
     return {
         async decide(projectFile, askEvenIfChosen, mode) {
-            // Whichever definition file the bundle holds; mid format switch, when it holds both, either one's ids decide.
-            let generated = false;
-            for (const name of Object.values(PROJECT_FILE_NAMES)) {
-                try {
-                    generated = usesSwiftPMObjectIds(await fsp.readFile(path.join(projectRoot, projectFile, name), 'utf8'));
-                } catch {
-                    continue; // Absent or unreadable.
-                }
-                if (generated) { break; }
-            }
-            if (!generated) {
+            if (!generatedBySwiftPM(path.join(projectRoot, projectFile))) {
                 return { outcome: 'not-swiftpm', backups: [] };
             }
 

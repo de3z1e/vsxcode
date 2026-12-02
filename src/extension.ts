@@ -26,7 +26,7 @@ import { readProject, resolvedPath } from './parsers/projectIndex';
 import { findLocalPackageFolders, parseSwiftPackageReferences, parseSwiftPackageProductDependencies } from './parsers/packages';
 import { getBuildSettingsForTarget, getProjectBuildSettings, resolveConfigurationListId, platformsSupported, projectConfigurationNames } from './parsers/buildSettings';
 import { parseDefaultLocalization, parseDeploymentTargets, parseExcludedFiles, parseSwiftVersion, usesSwiftPMObjectIds } from './parsers/project';
-import { SWIFTPM_PROJECT_CHOICES_KEY, createSwiftPMProjects } from './utils/swiftPMProject';
+import { SWIFTPM_PROJECT_CHOICES_KEY, createSwiftPMProjects, swiftPMOwnedProjects } from './utils/swiftPMProject';
 import type { SwiftPMProjectChoice, SwiftPMProjectDecision, SwiftPMProjectPrompt } from './utils/swiftPMProject';
 import { parseLinkedFrameworksForTarget } from './parsers/frameworks';
 import { parseResourcesForTarget, scanForUnhandledFiles } from './parsers/resources';
@@ -74,7 +74,7 @@ import { XcodeDebugConfigProvider } from './providers/debugConfigProvider';
 import { SidebarProvider, autoConfigureBuildTasks, promptXcodeFirstLaunch } from './providers/sidebarProvider';
 import { XCTestController } from './providers/testController';
 import type { LanguageSelection, LanguageSupport } from './providers/languageClient';
-import { decideLanguageMode, FILE_BASED_SUPPORT, generatedPackageRemovalBlocked, OWN_SERVER_SUPPORT, probeLanguageToolchain, rootManifest } from './utils/languageMode';
+import { decideLanguageMode, deleteGeneratedManifest, FILE_BASED_SUPPORT, generatedPackageRemovalBlocked, OWN_SERVER_SUPPORT, probeLanguageToolchain, rootManifest } from './utils/languageMode';
 import type { LanguageMode, LanguageModeDecision, LanguageToolchain } from './utils/languageMode';
 import { updateBuildSetting } from './writers/projectEdit';
 import { createSwiftFileWatcher, reconcileSwiftFiles } from './sync/swiftFileSync';
@@ -1938,8 +1938,8 @@ export function activate(context: vscode.ExtensionContext): void {
     const GENERATED_PACKAGE_KEPT_KEY = 'generatedPackageKept';
     /** Workspace state: VSXcode removed its generated package; the root's `.build` and `Package.resolved` go at the next start. */
     const GENERATED_PACKAGE_REMOVED_KEY = 'generatedPackageRemoved';
-    const swiftPMChoiceOf = (projectFile: string | undefined): string | undefined =>
-        projectFile ? context.workspaceState.get<Record<string, string>>(SWIFTPM_PROJECT_CHOICES_KEY)?.[projectFile] : undefined;
+    const swiftPMProjectsHere = (): string[] =>
+        swiftPMOwnedProjects(projectRoot, context.workspaceState.get<Record<string, string>>(SWIFTPM_PROJECT_CHOICES_KEY) ?? {});
 
     /** Renamed out of the workspace first so the deletion events (`.build` is a build input) land before the first build (measured). */
     const removeLeftovers = async (): Promise<void> => {
@@ -1947,6 +1947,12 @@ export function activate(context: vscode.ExtensionContext): void {
             return;
         }
         await context.workspaceState.update(GENERATED_PACKAGE_REMOVED_KEY, undefined);
+        // A Package.swift written or put back since: what lies beside it is that package's.
+        const manifest = rootManifest(projectRoot);
+        if (manifest !== 'none') {
+            log(`[package] .build and Package.resolved are kept: the workspace root holds a Package.swift again (${manifest === 'managed' ? "VSXcode's" : 'not one VSXcode generated'})`);
+            return;
+        }
         const moved: string[] = [];
         for (const name of ['.build', 'Package.resolved']) {
             const place = path.join(projectRoot, name);
@@ -2006,6 +2012,8 @@ export function activate(context: vscode.ExtensionContext): void {
         return removed;
     };
 
+    /** A removal under way: a second one (the command again, or the notice's Remove meanwhile) does nothing. */
+    let removing = false;
     /** Refused while a file is unsaved: a reload lost an unsaved edit in a window running a development extension (measured). */
     const removeGeneratedPackage = async (from: 'notice' | 'command'): Promise<void> => {
         if (languageMode === 'in-memory') {
@@ -2016,7 +2024,19 @@ export function activate(context: vscode.ExtensionContext): void {
                 : 'Nothing VSXcode generated for a package is left in this workspace.');
             return;
         }
-        const blocked = generatedPackageRemovalBlocked(rootManifest(projectRoot), swiftPMChoiceOf(firstXcodeProject()));
+        if (removing) {
+            log('[package] remove generated package files: a removal is already under way');
+            return;
+        }
+        removing = true;
+        try {
+            await removeGeneratedPackageNow(from);
+        } finally {
+            removing = false;
+        }
+    };
+    const removeGeneratedPackageNow = async (from: 'notice' | 'command'): Promise<void> => {
+        const blocked = generatedPackageRemovalBlocked(rootManifest(projectRoot), swiftPMProjectsHere);
         if (blocked) {
             log(`[package] remove generated package files: nothing removed, ${blocked}`);
             void vscode.window.showInformationMessage(`Nothing was removed: ${blocked}.`);
@@ -2042,19 +2062,26 @@ export function activate(context: vscode.ExtensionContext): void {
         }
         packageWritesStopped = true;
         await (packageGenerationChains.get(path.resolve(projectRoot)) ?? Promise.resolve());
-        if (rootManifest(projectRoot) === 'managed') {
-            await fsp.rm(path.join(projectRoot, 'Package.swift'), { force: true });
+        // Asked again now that no generation runs, and deleted with nothing awaited in between.
+        const deletion = deleteGeneratedManifest(projectRoot, swiftPMProjectsHere);
+        if (deletion.outcome === 'kept') {
+            packageWritesStopped = false;
+            log(`[package] remove generated package files: nothing removed, ${deletion.reason}`);
+            void vscode.window.showWarningMessage(`The generated package was not removed: ${deletion.reason}.`);
+            return;
         }
         await removeSettingsBlocks();
         await context.workspaceState.update(GENERATED_PACKAGE_REMOVED_KEY, true);
-        log("[package] removed the generated Package.swift and VSXcode's settings block; .build and Package.resolved go when the window starts again");
+        log(deletion.outcome === 'deleted'
+            ? "[package] removed the generated Package.swift and VSXcode's settings block; .build and Package.resolved go when the window starts again"
+            : "[package] the generated Package.swift was already gone; VSXcode's settings block removed; .build and Package.resolved go when the window starts again");
         void vscode.commands.executeCommand('workbench.action.reloadWindow');
     };
 
     /** The offer, once per workspace until it is answered with Keep: VSXcode's manifest, on a toolchain that serves the project from memory. */
     const offerRemoval = async (): Promise<void> => {
         if (context.workspaceState.get<boolean>(GENERATED_PACKAGE_KEPT_KEY)
-            || generatedPackageRemovalBlocked(rootManifest(projectRoot), swiftPMChoiceOf(firstXcodeProject()))) {
+            || generatedPackageRemovalBlocked(rootManifest(projectRoot), swiftPMProjectsHere)) {
             return;
         }
         const probe = await probeLanguageToolchain();

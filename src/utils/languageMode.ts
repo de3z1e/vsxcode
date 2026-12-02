@@ -68,18 +68,39 @@ export interface LanguageModeDecision {
     toolchain?: LanguageToolchain;
 }
 
-/** Why the generated package may not be removed, or undefined; a SwiftPM-generated project's manifest and `.build` are its own. */
-export function generatedPackageRemovalBlocked(manifest: RootManifest, swiftPMChoice: string | undefined): string | undefined {
-    if (swiftPMChoice === 'full' || swiftPMChoice === 'keep') {
-        return 'the project was generated from a Swift package, whose Package.swift, Package.resolved and .build are its own';
-    }
+/** Why the generated package may not be removed, or undefined; `swiftPMProjects` (each bundle read) is asked only for VSXcode's manifest. */
+export function generatedPackageRemovalBlocked(manifest: RootManifest, swiftPMProjects: () => readonly string[]): string | undefined {
     if (manifest === 'none') {
         return 'the workspace root holds no Package.swift';
     }
     if (manifest === 'own') {
         return 'the Package.swift here is not one VSXcode generated';
     }
+    const projects = swiftPMProjects();
+    if (projects.length > 0) {
+        return `${projects.join(', ')} ${projects.length === 1 ? 'was' : 'were'} generated from a Swift package, whose Package.swift, Package.resolved and .build are its own`;
+    }
     return undefined;
+}
+
+export type ManifestDeletion = { outcome: 'deleted' } | { outcome: 'gone' } | { outcome: 'kept'; reason: string };
+
+/** Re-asks the rule and deletes VSXcode's manifest synchronously, so nothing can change in between. */
+export function deleteGeneratedManifest(projectRoot: string, swiftPMProjects: () => readonly string[]): ManifestDeletion {
+    const manifest = rootManifest(projectRoot);
+    if (manifest === 'none') {
+        return { outcome: 'gone' };
+    }
+    const blocked = generatedPackageRemovalBlocked(manifest, swiftPMProjects);
+    if (blocked) {
+        return { outcome: 'kept', reason: blocked };
+    }
+    try {
+        fs.rmSync(path.join(projectRoot, 'Package.swift'), { force: true });
+        return { outcome: 'deleted' };
+    } catch (error) {
+        return { outcome: 'kept', reason: `it could not be deleted (${(error as { message?: string }).message || String(error)})` };
+    }
 }
 
 /** VSXcode's own manifest in the root means package mode without asking the toolchain (`probe` undefined); otherwise the toolchain decides. */
