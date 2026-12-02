@@ -1,0 +1,6 @@
+Test Case '-[ProbeTests.FlakyCase testFlaky]' started (Iteration 1 of 3).
+/WORKSPACE/Tests/ProbeTests/FlakyTests.swift:9: error: -[ProbeTests.FlakyCase testFlaky] : failed - first attempt fails
+Test Case '-[ProbeTests.FlakyCase testFlaky]' failed (0.279 seconds).
+Test Case '-[ProbeTests.FlakyCase testFlaky]' started (Iteration 2 of 3).
+Test Case '-[ProbeTests.FlakyCase testFlaky]' passed (0.001 seconds).
+** TEST EXECUTE SUCCEEDED **

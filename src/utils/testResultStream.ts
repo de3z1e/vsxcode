@@ -11,8 +11,12 @@ import type { TestNodeKind } from './testTree';
 export type StreamEvent =
     /** A test began. The identifier is `Class/method()` or `Suite/Nested/test()`, with no target. */
     | { kind: 'started'; identifier: string }
-    /** A test, or one argument of a parameterized test, ended; target and path in `-only-testing`'s form. */
-    | { kind: 'finished'; target: string; path: string; status: string; durationMs: number | undefined }
+    /**
+     * A test, or one argument of a parameterized test, ended; target and path in `-only-testing`'s form. `args` names the
+     * argument (a hash, `?args=`), `iteration` the run of the test when the run repeats tests (`?i=`, else 1), and
+     * `repeating` says whether the URL carried `?i=`: only a run that repeats tests does (measured).
+     */
+    | { kind: 'finished'; target: string; path: string; status: string; durationMs: number | undefined; args: string | undefined; iteration: number; repeating: boolean }
     /** A test failed here; `name` normalized to a path's end, `line` 0-based as the stream gives it. */
     | { kind: 'issue'; name: string; message: string; file?: string; line?: number };
 
@@ -42,20 +46,67 @@ function plain(value: unknown): unknown {
 
 /**
  * An issue's test as the stream names it, made the end of an item's path: `-[S t(l:)]` and `S.t()` give `S/t()`, and a
- * nested suite's `Inner.t()` gives `Inner/t()`, which `Outer/Inner/t()` ends with. Dots inside parentheses stay.
+ * nested suite's `Inner.t()` gives `Inner/t()`, which `Outer/Inner/t()` ends with. Dots inside parentheses stay, and so
+ * does everything inside a raw identifier's backticks: `-[S \`a b\`(v:)]` splits at the first space outside them, and
+ * `S.\`version 1.2\`()` keeps its dot.
  */
 export function normalizeIssueName(name: string): string {
     const trimmed = name.trim();
-    const bracketed = /^-\[(.+) (.+)\]$/.exec(trimmed);
-    const joined = bracketed ? `${bracketed[1]}.${bracketed[2]}` : trimmed;
+    let joined = trimmed;
+    const bracketed = /^-\[(.+)\]$/.exec(trimmed);
+    if (bracketed) {
+        const inner = bracketed[1];
+        let ticked = false;
+        let split = -1;
+        for (let index = 0; index < inner.length && split < 0; index++) {
+            if (inner[index] === '`') {
+                ticked = !ticked;
+            } else if (inner[index] === ' ' && !ticked) {
+                split = index;
+            }
+        }
+        joined = split > 0 ? `${inner.slice(0, split)}.${inner.slice(split + 1)}` : inner;
+    }
     let out = '';
     let depth = 0;
+    let ticked = false;
     for (const character of joined) {
-        if (character === '(') { depth += 1; }
-        if (character === ')') { depth = Math.max(0, depth - 1); }
-        out += character === '.' && depth === 0 ? '/' : character;
+        if (character === '`') {
+            ticked = !ticked;
+        } else if (!ticked && character === '(') {
+            depth += 1;
+        } else if (!ticked && character === ')') {
+            depth = Math.max(0, depth - 1);
+        }
+        out += character === '.' && depth === 0 && !ticked ? '/' : character;
     }
     return out;
+}
+
+/** One XCTest console line VSXcode reads: a test's start (with its iteration in a run that repeats tests), end, or assertion. */
+export type ConsoleLine =
+    | { kind: 'started'; className: string; method: string; iteration: number | undefined }
+    | { kind: 'passed' | 'failed' | 'skipped'; className: string; method: string; durationMs: number }
+    /** `<file>:<line>: error: -[Module.Class method] : message`; `line` is 0-based, and none for xcodebuild's line 0. */
+    | { kind: 'assertion'; className: string; method: string; file: string; line: number | undefined; message: string };
+
+/** The XCTest console line `line` is, if it is one VSXcode reads; `className` keeps its module (`Module.Class`). */
+export function consoleLineOf(line: string): ConsoleLine | undefined {
+    const started = /Test Case '-\[([\w.]+)\s+(\w+)\]' started(?: \(Iteration (\d+) of \d+\))?\./.exec(line);
+    if (started) {
+        return { kind: 'started', className: started[1], method: started[2], iteration: started[3] === undefined ? undefined : Number(started[3]) };
+    }
+    const ended = /Test Case '-\[([\w.]+)\s+(\w+)\]' (passed|failed|skipped) \((\d+\.\d+) seconds\)/.exec(line);
+    if (ended) {
+        return { kind: ended[3] as 'passed' | 'failed' | 'skipped', className: ended[1], method: ended[2], durationMs: parseFloat(ended[4]) * 1000 };
+    }
+    const assertion = /^(.+):(\d+): error: -\[([\w.]+)\s+(\w+)\]\s*:\s*(.+)$/.exec(line);
+    if (assertion) {
+        // The console's lines are 1-based; a message's line is 0-based, as VS Code counts. Line 0 names no line.
+        const number = parseInt(assertion[2], 10);
+        return { kind: 'assertion', className: assertion[3], method: assertion[4], file: assertion[1], line: number > 0 ? number - 1 : undefined, message: assertion[5].trim() };
+    }
+    return undefined;
 }
 
 function eventOf(raw: string): StreamEvent | undefined {
@@ -74,15 +125,20 @@ function eventOf(raw: string): StreamEvent | undefined {
         case 'testFinished': {
             const test = payload.test ?? {};
             const url = typeof test.identifierURL === 'string' ? test.identifierURL : '';
-            // test://com.apple.xcode/<project>/<target>/<path>[?args=…], percent-encoded.
+            // test://com.apple.xcode/<project>/<target>/<path>[?args=<hash>][&i=<iteration>], percent-encoded.
             const segments = url.replace(/^test:\/\/[^/]+\//, '').replace(/\?.*$/, '').split('/').map((segment: string) => {
                 try { return decodeURIComponent(segment); } catch { return segment; }
             });
             if (segments.length < 3 || typeof test.testStatus !== 'string') {
                 return undefined;
             }
+            const query = new URLSearchParams((/\?(.*)$/.exec(url) || [])[1] ?? '');
             const seconds = Number(test.duration);
-            return { kind: 'finished', target: segments[1], path: segments.slice(2).join('/'), status: test.testStatus, durationMs: Number.isFinite(seconds) ? seconds * 1000 : undefined };
+            return {
+                kind: 'finished', target: segments[1], path: segments.slice(2).join('/'), status: test.testStatus,
+                durationMs: Number.isFinite(seconds) ? seconds * 1000 : undefined,
+                args: query.get('args') ?? undefined, iteration: Number(query.get('i')) || 1, repeating: query.has('i')
+            };
         }
         case 'issueEmitted': {
             if (payload.severity !== 'testFailure' || typeof payload.issue?.testCaseName !== 'string') {
@@ -178,78 +234,232 @@ export type RunDecision =
     | { kind: 'failed'; id: string; durationMs?: number; messages: RunMessage[] }
     | { kind: 'output'; text: string };
 
-type Source = 'console' | 'stream';
-interface ItemState {
+type Result = 'passed' | 'failed' | 'skipped';
+
+/** VS Code's ranking of a test's states in one run (`TestResult.updateState`, 1.145.2): it never lowers one. */
+const SHOWN_RANK: Record<Result, number> = { passed: 0, skipped: 1, failed: 2 };
+/** How a parameterized test's arguments, or a test's iterations, combine: failure over pass over skip. */
+const COMBINED_RANK: Record<Result, number> = { skipped: 0, passed: 1, failed: 2 };
+
+const DID_NOT_FINISH = 'The test did not finish (an unexpected exit, a crash or a test timeout)';
+
+/** One argument's one iteration, as either source reports it. */
+interface Slot {
     started: boolean;
-    settledBy?: Source;
-    state?: 'passed' | 'failed' | 'skipped';
+    result?: Result;
+}
+
+interface TestState {
+    /** Slots per argument (`''` for a test without arguments) and iteration. */
+    readonly argumentsOf: Map<string, Map<number, Slot>>;
+    started: boolean;
+    parameterized: boolean;
     durationMs?: number;
-    messaged: boolean;
+    /** The console's failure lines and the stream's issues; only one source's are ever given. */
+    readonly consoleMessages: RunMessage[];
+    readonly issueMessages: RunMessage[];
+    source?: 'console' | 'stream';
+    /** How many of the chosen source's messages were given. */
+    given: number;
+    /** What VS Code was given for it. */
+    shown?: 'started' | Result;
 }
 
 /**
- * One run's decisions, from XCTest's console lines and the result stream alike. Each test is started once and settled
- * once, by whichever source comes first; after the stream settled one, a failure of another of its arguments still makes
- * it failed, and nothing makes it pass again. A test the stream reports that the tree doesn't hold is created with its
- * missing parents. An issue goes to the test that failed last by the stream whose path ends with its name, is dropped
- * for a test the console settled (its failure line is in the output already), and else goes to the output.
+ * One run's decisions from XCTest's console lines and the result stream. When some argument ran again after passing
+ * (fixed iterations, until-failure) any failed iteration fails a test, else each argument's last iteration decides; VS
+ * Code never lowers a state, so a verdict is given only once it can't drop, and a failure's messages come from one source.
  */
 export class RunResults {
     private readonly ids: Set<string>;
-    private readonly states = new Map<string, ItemState>();
-    private readonly failedByStream: string[] = [];
+    private readonly tests = new Map<string, TestState>();
+    /** Tests in the order a slot of theirs failed: an issue goes to the latest whose path ends with its name. */
+    private readonly failedOrder: string[] = [];
+    /** Console failure lines of the iteration under way, per `Module.Class/method`. */
+    private readonly consoleDetails = new Map<string, RunMessage[]>();
+    private readonly consoleIteration = new Map<string, number>();
+    /** Whether the run repeats tests (`?i=`, `(Iteration N of M)`), and whether it ran an argument again after it passed. */
+    private repeating = false;
+    private repeatsAfterPass = false;
+    private ended = false;
 
     constructor(ids: Iterable<string>) {
         this.ids = new Set(ids);
     }
 
-    private state(id: string): ItemState {
-        let found = this.states.get(id);
+    private test(id: string): TestState {
+        let found = this.tests.get(id);
         if (!found) {
-            found = { started: false, messaged: false };
-            this.states.set(id, found);
+            found = { argumentsOf: new Map(), started: false, parameterized: false, consoleMessages: [], issueMessages: [], given: 0 };
+            this.tests.set(id, found);
         }
         return found;
     }
 
-    /** Whether either source has reported the item, started or settled. */
-    reported(id: string): boolean {
-        const found = this.states.get(id);
-        return found !== undefined && (found.started || found.settledBy !== undefined);
+    private slot(test: TestState, argument: string, iteration: number): Slot {
+        let slots = test.argumentsOf.get(argument);
+        if (!slots) {
+            slots = new Map();
+            test.argumentsOf.set(argument, slots);
+        }
+        let found = slots.get(iteration);
+        if (!found) {
+            found = { started: false };
+            slots.set(iteration, found);
+        }
+        return found;
     }
 
+    /** Whether some iteration of this argument passed and a later one ran: the run repeats passing tests. */
+    private noteRepeats(slots: Map<number, Slot>): void {
+        const iterations = [...slots.keys()];
+        if (iterations.some((iteration) => slots.get(iteration)!.result === 'passed' && iterations.some((later) => later > iteration))) {
+            this.repeatsAfterPass = true;
+        }
+    }
+
+    private report(id: string, argument: string, iteration: number, result: Result, durationMs: number | undefined): void {
+        const test = this.test(id);
+        const slot = this.slot(test, argument, iteration);
+        slot.started = true;
+        if (slot.result === undefined || SHOWN_RANK[result] > SHOWN_RANK[slot.result]) {
+            slot.result = result;
+        }
+        test.durationMs = durationMs ?? test.durationMs;
+        if (result === 'failed' && !this.failedOrder.includes(id)) {
+            this.failedOrder.push(id);
+        }
+        this.noteRepeats(test.argumentsOf.get(argument)!);
+    }
+
+    /** The test's verdict from its slots so far; at the end an iteration that started and never ended counts as failed. */
+    private verdict(test: TestState, cancelled: boolean): Result | undefined {
+        let combined: Result | undefined;
+        for (const slots of test.argumentsOf.values()) {
+            const ended = [...slots.entries()]
+                .map(([iteration, slot]): [number, Result | undefined] => [iteration, slot.result ?? (this.ended && slot.started && !cancelled ? 'failed' : undefined)])
+                .filter((entry): entry is [number, Result] => entry[1] !== undefined)
+                .sort((left, right) => left[0] - right[0]);
+            if (ended.length === 0) {
+                continue;
+            }
+            const argument = this.repeatsAfterPass
+                ? ended.map((entry) => entry[1]).reduce((worst, result) => (COMBINED_RANK[result] > COMBINED_RANK[worst] ? result : worst))
+                : ended[ended.length - 1][1];
+            combined = combined === undefined || COMBINED_RANK[argument] > COMBINED_RANK[combined] ? argument : combined;
+        }
+        return combined;
+    }
+
+    private messagesOf(test: TestState): RunMessage[] {
+        return test.source === 'console' ? test.consoleMessages
+            : test.source === 'stream' ? test.issueMessages
+                : test.consoleMessages.length > 0 ? test.consoleMessages : test.issueMessages;
+    }
+
+    /** What VS Code is given for the test now: its verdict once that can't drop, and failure messages not given yet. */
+    private show(id: string): RunDecision[] {
+        const test = this.test(id);
+        const verdict = this.verdict(test, false);
+        if (verdict === undefined) {
+            return [];
+        }
+        const final = verdict === 'passed' || (!this.repeating && !(verdict === 'skipped' && test.parameterized));
+        if (!final) {
+            return [];
+        }
+        return this.give(id, test, verdict, false);
+    }
+
+    private give(id: string, test: TestState, verdict: Result, ending: boolean): RunDecision[] {
+        const shown = test.shown === 'started' ? undefined : test.shown;
+        if (shown !== undefined && SHOWN_RANK[verdict] < SHOWN_RANK[shown]) {
+            return [];
+        }
+        if (verdict === 'failed') {
+            const all = this.messagesOf(test);
+            if (test.source === undefined && all.length > 0) {
+                test.source = all === test.consoleMessages ? 'console' : 'stream';
+            }
+            let fresh = all.slice(test.given);
+            test.given = all.length;
+            if (ending && all.length === 0) {
+                fresh = [{ text: [...test.argumentsOf.values()].some((slots) => [...slots.values()].some((slot) => slot.started && slot.result === undefined)) || test.argumentsOf.size === 0 ? DID_NOT_FINISH : 'Test failed' }];
+                test.given = 1;
+            }
+            if (shown === 'failed' && fresh.length === 0) {
+                return [];
+            }
+            test.shown = 'failed';
+            return [{ kind: 'failed', id, durationMs: test.durationMs, messages: fresh }];
+        }
+        if (shown === verdict) {
+            return [];
+        }
+        test.shown = verdict;
+        return [verdict === 'passed' ? { kind: 'passed', id, durationMs: test.durationMs } : { kind: 'skipped', id }];
+    }
+
+    private started(id: string): RunDecision[] {
+        const test = this.test(id);
+        test.started = true;
+        if (test.shown !== undefined) {
+            return [];
+        }
+        test.shown = 'started';
+        return [{ kind: 'started', id }];
+    }
+
+    /** The final verdicts, after `end`: how many passed, failed and were skipped. */
     counts(): { passed: number; failed: number; skipped: number } {
         const counts = { passed: 0, failed: 0, skipped: 0 };
-        for (const found of this.states.values()) {
-            if (found.state) {
-                counts[found.state] += 1;
+        for (const test of this.tests.values()) {
+            if (test.shown !== undefined && test.shown !== 'started') {
+                counts[test.shown] += 1;
             }
         }
         return counts;
     }
 
-    consoleStarted(id: string): RunDecision[] {
-        const found = this.state(id);
-        if (found.started || found.settledBy) {
-            return [];
+    /** An XCTest console line's decisions, and the item it names (`idOf`) so the caller can route the line's output. */
+    console(line: string, idOf: (className: string, method: string) => string | undefined): { parsed?: ConsoleLine; id?: string; decisions: RunDecision[] } {
+        const parsed = consoleLineOf(line);
+        if (!parsed) {
+            return { decisions: [] };
         }
-        found.started = true;
-        return [{ kind: 'started', id }];
-    }
-
-    consoleSettled(id: string, status: 'passed' | 'failed' | 'skipped', durationMs: number | undefined, messages: RunMessage[]): RunDecision[] {
-        const found = this.state(id);
-        if (found.settledBy) {
-            return [];
+        const key = `${parsed.className}/${parsed.method}`;
+        if (parsed.kind === 'assertion') {
+            this.consoleDetails.set(key, [...(this.consoleDetails.get(key) || []), { text: parsed.message, file: parsed.file, line: parsed.line }]);
+            return { parsed, decisions: [] };
         }
-        found.settledBy = 'console';
-        found.state = status;
-        found.durationMs = durationMs;
-        if (status === 'failed') {
-            found.messaged = true;
-            return [{ kind: 'failed', id, durationMs, messages }];
+        const id = idOf(parsed.className, parsed.method);
+        if (parsed.kind === 'started') {
+            // An iteration's failure lines are its own: they come between its start and its end.
+            this.consoleDetails.delete(key);
+            if (parsed.iteration !== undefined) {
+                this.repeating = true;
+            }
+            if (id === undefined) {
+                return { parsed, decisions: [] };
+            }
+            const iteration = parsed.iteration ?? 1;
+            this.consoleIteration.set(id, iteration);
+            const test = this.test(id);
+            this.slot(test, '', iteration).started = true;
+            this.noteRepeats(test.argumentsOf.get('')!);
+            return { parsed, id, decisions: this.started(id) };
         }
-        return [status === 'passed' ? { kind: 'passed', id, durationMs } : { kind: 'skipped', id }];
+        if (id === undefined) {
+            return { parsed, decisions: [] };
+        }
+        const test = this.test(id);
+        if (parsed.kind === 'failed') {
+            const details = this.consoleDetails.get(key);
+            test.consoleMessages.push(...(details && details.length > 0 ? details : [{ text: 'Test failed' }]));
+            this.consoleDetails.delete(key);
+        }
+        this.report(id, '', this.consoleIteration.get(id) ?? 1, parsed.kind, parsed.durationMs);
+        return { parsed, id, decisions: this.show(id) };
     }
 
     stream(event: StreamEvent): RunDecision[] {
@@ -258,62 +468,40 @@ export class RunResults {
                 const asGiven = `/${event.identifier}`;
                 const withoutCall = event.identifier.endsWith('()') ? `/${event.identifier.slice(0, -2)}` : undefined;
                 const matches = [...this.ids].filter((id) => id.endsWith(asGiven) || (withoutCall !== undefined && id.endsWith(withoutCall)));
-                if (matches.length !== 1) {
-                    return [];
-                }
-                const found = this.state(matches[0]);
-                if (found.started || found.settledBy) {
-                    return [];
-                }
-                found.started = true;
-                return [{ kind: 'started', id: matches[0] }];
+                return matches.length === 1 ? this.started(matches[0]) : [];
             }
             case 'finished': {
                 const id = `${event.target}/${event.path}`;
                 const decisions = this.created(id);
-                const found = this.state(id);
-                if (found.settledBy === 'console') {
-                    return decisions;
+                if (event.repeating) {
+                    this.repeating = true;
                 }
-                if (event.status === 'Failure') {
-                    if (found.state !== 'failed') {
-                        found.state = 'failed';
-                        found.settledBy = 'stream';
-                        found.durationMs = event.durationMs;
-                        this.failedByStream.push(id);
-                        decisions.push({ kind: 'failed', id, durationMs: event.durationMs, messages: [] });
-                    }
-                    return decisions;
+                const test = this.test(id);
+                test.started = true;
+                if (event.args !== undefined) {
+                    test.parameterized = true;
                 }
-                if (found.settledBy === 'stream') {
-                    // Another argument that passed or was skipped: a failure stays, a pass needs nothing more.
-                    return decisions;
-                }
-                found.settledBy = 'stream';
-                found.durationMs = event.durationMs;
-                if (event.status === 'Skipped') {
-                    found.state = 'skipped';
-                    decisions.push({ kind: 'skipped', id });
-                } else {
-                    // Success, and Expected Failure (a known issue): VS Code has no state of its own for the latter.
-                    found.state = 'passed';
-                    decisions.push({ kind: 'passed', id, durationMs: event.durationMs });
-                }
+                // Success, and Expected Failure (a known issue): VS Code has no state of its own for the latter.
+                const result: Result = event.status === 'Failure' ? 'failed' : event.status === 'Skipped' ? 'skipped' : 'passed';
+                this.report(id, event.args ?? '', event.iteration, result, event.durationMs);
+                decisions.push(...this.show(id));
                 return decisions;
             }
             case 'issue': {
+                const message: RunMessage = { text: event.message, file: event.file, line: event.line };
                 const ends = (id: string): boolean => id.endsWith(`/${event.name}`)
                     || (event.name.endsWith('()') && id.endsWith(`/${event.name.slice(0, -2)}`));
-                for (let index = this.failedByStream.length - 1; index >= 0; index--) {
-                    const id = this.failedByStream[index];
+                for (let index = this.failedOrder.length - 1; index >= 0; index--) {
+                    const id = this.failedOrder[index];
                     if (ends(id)) {
-                        const found = this.state(id);
-                        found.messaged = true;
-                        return [{ kind: 'failed', id, durationMs: found.durationMs, messages: [{ text: event.message, file: event.file, line: event.line }] }];
+                        this.test(id).issueMessages.push(message);
+                        return this.show(id);
                     }
                 }
-                for (const [id, found] of this.states) {
-                    if (found.settledBy === 'console' && ends(id)) {
+                // Its test has started and not ended yet: the issue waits for that test's result.
+                for (const [id, test] of this.tests) {
+                    if (ends(id) && test.started && this.verdict(test, false) === undefined) {
+                        test.issueMessages.push(message);
                         return [];
                     }
                 }
@@ -322,10 +510,34 @@ export class RunResults {
         }
     }
 
-    /** At the run's end: a failure the stream settled with no message gets one. */
-    end(): RunDecision[] {
-        return this.failedByStream.filter((id) => !this.state(id).messaged)
-            .map((id): RunDecision => ({ kind: 'failed', id, durationMs: this.state(id).durationMs, messages: [{ text: 'Test failed' }] }));
+    /** The final verdicts: an iteration that never ended fails (skipped when cancelled), unreported `leaves` are skipped. */
+    end(leaves: readonly string[] = [], cancelled = false): RunDecision[] {
+        this.ended = true;
+        const decisions: RunDecision[] = [];
+        for (const [id, test] of this.tests) {
+            const verdict = this.verdict(test, cancelled) ?? (test.started ? (cancelled ? 'skipped' : 'failed') : undefined);
+            if (verdict === undefined) {
+                continue;
+            }
+            decisions.push(...this.give(id, test, verdict, true));
+            if (verdict !== 'failed') {
+                const unsaid = this.messagesOf(test).slice(test.given);
+                if (unsaid.length > 0) {
+                    const why = this.failedOrder.includes(id) ? `${id} failed on an earlier iteration and passed when run again:` : `${id}:`;
+                    decisions.push({ kind: 'output', text: [why, ...unsaid.map((entry) => `    ${entry.text}`)].join('\n') });
+                }
+            }
+        }
+        for (const id of leaves) {
+            const test = this.test(id);
+            if (test.shown === undefined || test.shown === 'started') {
+                if (!test.started) {
+                    test.shown = 'skipped';
+                    decisions.push({ kind: 'skipped', id });
+                }
+            }
+        }
+        return decisions;
     }
 
     /** The items an id needs created, its missing parents first; XCTest's methods are labelled with `()` as the tree labels them. */

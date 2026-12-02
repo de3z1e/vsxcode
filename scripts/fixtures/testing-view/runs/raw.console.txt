@@ -1,0 +1,3 @@
+Test Case '-[ProbeTests.XCFailsThenWaits testFailsThenWaits]' started.
+/WORKSPACE/Tests/ProbeTests/RawTests.swift:22: error: -[ProbeTests.XCFailsThenWaits testFailsThenWaits] : failed - early
+Test Case '-[ProbeTests.XCFailsThenWaits testFailsThenWaits]' failed (2.282 seconds).

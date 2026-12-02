@@ -36,11 +36,6 @@ export interface LanguageTestsSource {
     tests(): Promise<LanguageTests | 'stopped' | undefined>;
 }
 
-interface FailureDetail {
-    message: string;
-    filePath: string;
-    line: number;
-}
 
 /** A run's result stream: the file xcodebuild writes it to, the bundle named for it (none when Coverage names its own), and its removal afterwards. */
 interface ResultStreamFile {
@@ -279,15 +274,10 @@ export class XCTestController implements vscode.Disposable {
         }
     }
 
-    /** Marks the run's leaves no source reported skipped, as before, and says how the run ended. */
-    private settle(run: vscode.TestRun, results: RunResults, leafItems: readonly vscode.TestItem[]): void {
+    /** Gives each test its final verdict (`RunResults.end`) and logs the run's counts. */
+    private settle(run: vscode.TestRun, results: RunResults, leafItems: readonly vscode.TestItem[], cancelled: boolean): void {
+        this.applyDecisions(run, results.end(leafItems.map((item) => item.id), cancelled));
         const counts = results.counts();
-        for (const item of leafItems) {
-            if (!results.reported(item.id)) {
-                run.skipped(item);
-                counts.skipped += 1;
-            }
-        }
         this.log(`[tests] the run ended: ${counts.passed} passed, ${counts.failed} failed, ${counts.skipped} skipped`);
     }
 
@@ -369,7 +359,7 @@ export class XCTestController implements vscode.Disposable {
         }, currentXcodeToolchain());
         const results = await this.executeAndParse(run, commandLine, token, stream);
 
-        this.settle(run, results, leafItems);
+        this.settle(run, results, leafItems, token.isCancellationRequested);
 
         if (options?.coverage) {
             await this.loadCoverageResults(run);
@@ -528,7 +518,7 @@ export class XCTestController implements vscode.Disposable {
         if (attachDone) { await attachDone; }
         sessionCapture.dispose();
 
-        this.settle(run, results, leafItems);
+        this.settle(run, results, leafItems, token.isCancellationRequested);
 
         // Stop exactly the session this run started, if any. mac runs (and runs
         // whose attach never happened) capture nothing and stop nothing.
@@ -581,7 +571,6 @@ export class XCTestController implements vscode.Disposable {
                 try { proc.kill('SIGTERM'); } catch { /* already exited */ }
             });
 
-            const failureDetails = new Map<string, FailureDetail[]>();
             let currentTestItem: vscode.TestItem | undefined;
             let buffer = '';
 
@@ -590,7 +579,7 @@ export class XCTestController implements vscode.Disposable {
                 const lines = buffer.split('\n');
                 buffer = lines.pop() || '';
                 for (const line of lines) {
-                    currentTestItem = this.parseLine(run, line, failureDetails, results, currentTestItem);
+                    currentTestItem = this.parseLine(run, line, results, currentTestItem);
                 }
             };
 
@@ -604,11 +593,10 @@ export class XCTestController implements vscode.Disposable {
                 this.activeSpawns--;
                 cancelListener.dispose();
                 if (buffer.length > 0) {
-                    this.parseLine(run, buffer, failureDetails, results, currentTestItem);
+                    this.parseLine(run, buffer, results, currentTestItem);
                 }
                 if (streamTimer) { clearInterval(streamTimer); }
                 readStream();
-                this.applyDecisions(run, results.end());
                 stream?.dispose();
                 resolve(results);
             };
@@ -623,90 +611,29 @@ export class XCTestController implements vscode.Disposable {
     private parseLine(
         run: vscode.TestRun,
         line: string,
-        failureDetails: Map<string, FailureDetail[]>,
         results: RunResults,
         currentTestItem: vscode.TestItem | undefined
     ): vscode.TestItem | undefined {
-        // xcodebuild uses Objective-C runtime names: -[ModuleName.ClassName methodName]
-        // The module prefix (e.g. "MyAppTests.MyAppTests") must be handled by findTestItem.
+        // Console lines name tests `-[Module.Class method]`: findTestItem maps the module-qualified class to the tree's item.
         const output = line + '\r\n';
-
-        // Test Case '-[Module.Class method]' started.
-        const startMatch = /Test Case '-\[([\w.]+)\s+(\w+)\]' started\./.exec(line);
-        if (startMatch) {
-            const item = this.findTestItem(startMatch[1], startMatch[2]);
-            if (item) {
-                this.applyDecisions(run, results.consoleStarted(item.id));
+        const { parsed, id, decisions } = results.console(line, (className, method) => this.findTestItem(className, method)?.id);
+        const item = id === undefined ? undefined : this.index.get(id);
+        switch (parsed?.kind) {
+            case 'started':
                 run.appendOutput(output, undefined, item);
-                return item;
-            }
-            run.appendOutput(output);
-            return currentTestItem;
-        }
-
-        // Test Case '-[Module.Class method]' passed (X.XXX seconds).
-        const passMatch = /Test Case '-\[([\w.]+)\s+(\w+)\]' passed \((\d+\.\d+) seconds\)/.exec(line);
-        if (passMatch) {
-            const item = this.findTestItem(passMatch[1], passMatch[2]);
-            if (item) {
+                this.applyDecisions(run, decisions);
+                return item ?? currentTestItem;
+            case 'passed':
+            case 'failed':
+            case 'skipped':
                 run.appendOutput(output, undefined, item);
-                this.applyDecisions(run, results.consoleSettled(item.id, 'passed', parseFloat(passMatch[3]) * 1000, []));
-            } else {
-                run.appendOutput(output);
-            }
-            return undefined;
+                this.applyDecisions(run, decisions);
+                return undefined;
+            default:
+                // An assertion's line, or output that isn't a test's: with the test running now, if any.
+                run.appendOutput(output, undefined, currentTestItem);
+                return currentTestItem;
         }
-
-        // Test Case '-[Module.Class method]' skipped (X.XXX seconds), for an XCTSkip.
-        const skipMatch = /Test Case '-\[([\w.]+)\s+(\w+)\]' skipped \((\d+\.\d+) seconds\)/.exec(line);
-        if (skipMatch) {
-            const item = this.findTestItem(skipMatch[1], skipMatch[2]);
-            if (item) {
-                run.appendOutput(output, undefined, item);
-                this.applyDecisions(run, results.consoleSettled(item.id, 'skipped', parseFloat(skipMatch[3]) * 1000, []));
-            } else {
-                run.appendOutput(output);
-            }
-            return undefined;
-        }
-
-        // Test Case '-[Module.Class method]' failed (X.XXX seconds).
-        const failMatch = /Test Case '-\[([\w.]+)\s+(\w+)\]' failed \((\d+\.\d+) seconds\)/.exec(line);
-        if (failMatch) {
-            const item = this.findTestItem(failMatch[1], failMatch[2]);
-            if (item) {
-                run.appendOutput(output, undefined, item);
-                const key = `${failMatch[1]}/${failMatch[2]}`;
-                const details = failureDetails.get(key);
-                const duration = parseFloat(failMatch[3]) * 1000;
-                // The console's lines are 1-based; a message's line is 0-based, as VS Code counts.
-                const messages: RunMessage[] = details && details.length > 0
-                    ? details.map((d) => ({ text: d.message, file: d.filePath, line: d.line - 1 }))
-                    : [{ text: 'Test failed' }];
-                this.applyDecisions(run, results.consoleSettled(item.id, 'failed', duration, messages));
-            } else {
-                run.appendOutput(output);
-            }
-            return undefined;
-        }
-
-        // Assertion failure: /path/file.swift:42: error: -[Module.Class method] : message
-        const assertMatch = /^(.+):(\d+): error: -\[([\w.]+)\s+(\w+)\]\s*:\s*(.+)$/.exec(line);
-        if (assertMatch) {
-            const key = `${assertMatch[3]}/${assertMatch[4]}`;
-            if (!failureDetails.has(key)) {
-                failureDetails.set(key, []);
-            }
-            failureDetails.get(key)!.push({
-                message: assertMatch[5].trim(),
-                filePath: assertMatch[1],
-                line: parseInt(assertMatch[2], 10),
-            });
-        }
-
-        // Non-test output: associate with currently running test (if any)
-        run.appendOutput(output, undefined, currentTestItem);
-        return currentTestItem;
     }
 
     // ── Helpers ──────────────────────────────────────────────────

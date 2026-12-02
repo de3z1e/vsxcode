@@ -25,7 +25,12 @@
  *      on the Xcode version.
  * (d)  No Xcode. The reader fed results.stream one byte at a time gives what it gives fed at once. `RunResults` over that
  *      stream and results.console.txt gives each test its state, message and line, whichever source comes first, with
- *      the tests the tree lacks created.
+ *      the tests the tree lacks created; each failure shows from its own event. The states are those VS Code shows: it
+ *      never lowers a test's state in a run (`runStates` keeps its rule). Then the recorded runs of runs/ (Xcode 27.2,
+ *      the Mac, from two probe packages, runs/sources-probe.json and runs/sources-repeats.json, hand-made, not rewritten by
+ *      `--update`): fixed iterations, a test plan's retry and a retried parameterized test, thrown errors and a failure
+ *      at line 0, skipped arguments, a crash with and without the stream, raw identifiers and issues that come before
+ *      their test's finish, each in both orders, every failure's messages counted.
  * (e)  With the simulator: part (b) adds Results.swift (and records workspace-tests-results.json), and the target is run
  *      with the flags the controller passes. `RunResults` over that live stream and console gives the same states;
  *      `--update` records results.stream and results.console.txt from that run.
@@ -65,7 +70,7 @@ const TEST_TARGET = 'VSXcodeCheckTests';
 const PROJECT_FILE = 'VSXcodeCheck.xcodeproj/project.xcproj';
 
 const { testTreeFromSourceKit, scanTestFiles, consoleTestId, DiscoveryQueue, countTree } = require(path.join(OUT, 'utils', 'testTree.js'));
-const { ResultStreamReader, RunResults } = require(path.join(OUT, 'utils', 'testResultStream.js'));
+const { ResultStreamReader, RunResults, normalizeIssueName } = require(path.join(OUT, 'utils', 'testResultStream.js'));
 const { resultStreamMeasured } = require(path.join(OUT, 'utils', 'xcodeToolchain.js'));
 const { buildGraph } = require(path.join(OUT, 'buildServer', 'buildGraph.js'));
 const { startBuildServer } = require(path.join(OUT, 'buildServer', 'server.js'));
@@ -141,50 +146,47 @@ function recordedConsole(output, workspace) {
     return `${lines.map((line) => relativized(line, workspace)).join('\n')}\n`;
 }
 
+/** VS Code's ranking of a test's states in one run (`TestResult.updateState`, 1.145.2): it never lowers one. */
+const SHOWN_RANK = { passed: 0, skipped: 1, failed: 2 };
+
 /**
- * A run's states as the controller decides them, from its console lines and its stream, the console's first: the
- * console's lines parsed as the controller parses them, mapped through `consoleTestId`, and the stream's events.
+ * A run's states as VS Code shows them, from the decisions `RunResults` takes over its console lines and its stream, one
+ * source read whole before the other: a terminal state is never lowered, a start after one is ignored, and a failure's
+ * messages are appended, as VS Code does. Each entry also says whether its last state came only at the run's end, and
+ * the map carries the run's output lines and final counts.
  */
-function runStates(ids, consoleText, streamBytes, order = 'console first') {
+function runStates(ids, consoleText, streamBytes, order = 'console first', options = {}) {
+    const target = options.target || TEST_TARGET;
     const results = new RunResults(ids);
     const states = new Map();
     const known = new Set(ids);
+    const outputs = [];
+    let ending = false;
     const apply = (decisions) => {
         for (const decision of decisions) {
-            if (decision.kind === 'create') { known.add(decision.id); states.set(decision.id, { created: true, parent: decision.parent, label: decision.label }); continue; }
-            if (decision.kind === 'output') { continue; }
+            if (decision.kind === 'create') { known.add(decision.id); states.set(decision.id, { ...(states.get(decision.id) || {}), created: true, parent: decision.parent, label: decision.label }); continue; }
+            if (decision.kind === 'output') { outputs.push(decision.text); continue; }
             const entry = states.get(decision.id) || {};
-            if (decision.kind === 'started') { entry.started = true; } else {
-                entry.state = decision.kind;
+            if (decision.kind === 'started') {
+                if (!entry.state) { entry.started = true; }
+            } else {
                 if (decision.kind === 'failed') { entry.messages = [...(entry.messages || []), ...decision.messages]; }
+                if (!entry.state || SHOWN_RANK[decision.kind] >= SHOWN_RANK[entry.state]) {
+                    if (entry.state !== decision.kind) { entry.atEnd = ending; }
+                    entry.state = decision.kind;
+                }
             }
             states.set(decision.id, entry);
         }
     };
-    const consoleSide = () => {
-        const details = new Map();
-        for (const line of consoleText.split('\n')) {
-            const assertion = /^(.+):(\d+): error: -\[([\w.]+)\s+(\w+)\]\s*:\s*(.+)$/.exec(line);
-            if (assertion) {
-                const key = `${assertion[3]}/${assertion[4]}`;
-                details.set(key, [...(details.get(key) || []), { text: assertion[5].trim(), file: assertion[1], line: Number(assertion[2]) - 1 }]);
-                continue;
-            }
-            const match = /Test Case '-\[([\w.]+)\s+(\w+)\]' (started|passed|failed|skipped)/.exec(line);
-            if (!match) { continue; }
-            const id = consoleTestId(match[1], match[2], (module) => (module === TEST_TARGET ? [TEST_TARGET] : []), [TEST_TARGET], (candidate) => known.has(candidate));
-            if (!id) { continue; }
-            if (match[3] === 'started') { apply(results.consoleStarted(id)); continue; }
-            const messages = match[3] === 'failed' ? (details.get(`${match[1]}/${match[2]}`) || [{ text: 'Test failed' }]) : [];
-            apply(results.consoleSettled(id, match[3], undefined, messages));
-        }
-    };
-    const streamSide = () => {
-        const reader = new ResultStreamReader();
-        for (const event of reader.push(streamBytes)) { apply(results.stream(event)); }
-    };
+    const idOf = (className, method) => consoleTestId(className, method, (module) => (module === target ? [target] : []), [target], (candidate) => known.has(candidate));
+    const consoleSide = () => { for (const line of consoleText.split('\n')) { apply(results.console(line, idOf).decisions); } };
+    const streamSide = () => { for (const event of new ResultStreamReader().push(streamBytes)) { apply(results.stream(event)); } };
     if (order === 'console first') { consoleSide(); streamSide(); } else { streamSide(); consoleSide(); }
-    apply(results.end());
+    ending = true;
+    apply(results.end(options.leaves || [], Boolean(options.cancelled)));
+    states.outputs = outputs;
+    states.counts = results.counts();
     return states;
 }
 
@@ -384,6 +386,10 @@ function checkResults() {
     const streamFirst = runStates(listed, consoleText, bytes, 'stream first');
     const fromStream = statesDiffer(streamFirst, expected, 'Results.swift');
     report(fromStream.length === 0, 'and the same with the stream read first', fromStream.join(' | '));
+    const late = [...consoleFirst.entries(), ...streamFirst.entries()].filter(([, entry]) => entry.state === 'failed' && entry.atEnd).map(([id]) => id);
+    report(late.length === 0, 'in a run without repetition each failure shows from its own event, not at the run\'s end', late.join(', '));
+    const unfinished = [...consoleFirst.entries(), ...streamFirst.entries()].filter(([, entry]) => (entry.messages || []).some((message) => /did not finish/.test(message.text))).map(([id]) => id);
+    report(unfinished.length === 0, "an XCTest test whose start names it with () and whose finish without is settled, never 'did not finish'", unfinished.join(', '));
     const created = [...consoleFirst.entries()].filter(([, entry]) => entry.created).map(([id, entry]) => `${id} under ${entry.parent}`);
     report(created.length === 1 && created[0] === `${TEST_TARGET}/DerivedCase/testInheritedFromBase under ${TEST_TARGET}/DerivedCase`,
         'the one test the tree lacks, a method DerivedCase inherits, is created under its class', created.join(', '));
@@ -400,6 +406,128 @@ function checkResults() {
     const suffix = new RunResults([`${TEST_TARGET}/OtherFailingCase/testFails`]);
     report(suffix.stream({ kind: 'started', identifier: 'FailingCase/testFails()' }).length === 0,
         'a match breaks at a slash: FailingCase/testFails is not OtherFailingCase/testFails');
+}
+
+/** The recorded runs of scripts/fixtures/testing-view/runs/ (Xcode 27.2, the Mac, 2026-12-01; see `checkRuns`). */
+const RUNS = path.join(FIXTURE, 'runs');
+
+/**
+ * (d) Runs that repeat tests, crash, throw, skip arguments and name raw identifiers, recorded from two probe packages
+ * (runs/sources-probe.json: throws, crash, raw; runs/sources-repeats.json: fixed, retry-plan, param-retry, the last three from a
+ * package whose scheme's test plan retries on failure, `-test-iterations 3` alone, and `-retry-tests-on-failure`). Each
+ * test's state as VS Code shows it, its messages counted, their lines from the sources, in both orders.
+ */
+function checkRuns() {
+    console.log('recorded runs: repeated, crashed, thrown, skipped and raw-identifier tests');
+    const root = '/check/Probe';
+    const T = 'ProbeTests';
+    const runOf = (name) => ({
+        stream: Buffer.from(fs.readFileSync(path.join(RUNS, `${name}.stream`), 'utf8').split(WORKSPACE_URL).join(pathToFileURL(root).href), 'utf8'),
+        consoleText: fs.readFileSync(path.join(RUNS, `${name}.console.txt`), 'utf8').split('/WORKSPACE').join(root)
+    });
+    const sources = { probe: JSON.parse(fs.readFileSync(path.join(RUNS, 'sources-probe.json'), 'utf8')).files, repeats: JSON.parse(fs.readFileSync(path.join(RUNS, 'sources-repeats.json'), 'utf8')).files };
+    const lineOf = (set, file, needle) => sources[set][`Tests/ProbeTests/${file}`].split('\n').findIndex((line) => line.includes(needle));
+    const leavesOf = (ids) => ids.filter((id) => !ids.some((other) => other.startsWith(`${id}/`)));
+    // expected: id → { state, messages (count), line (each located message's 0-based line), file }
+    const judge = (states, expected) => {
+        const problems = [];
+        for (const [id, want] of Object.entries(expected)) {
+            const got = states.get(id) || {};
+            const messages = got.messages || [];
+            if (got.state !== want.state) { problems.push(`${id}: ${got.state || 'none'}, not ${want.state}`); continue; }
+            if (want.messages !== undefined && messages.length !== want.messages) { problems.push(`${id}: ${messages.length} message(s), not ${want.messages}`); continue; }
+            if (want.line !== undefined && !messages.every((message) => message.line === want.line && message.file !== undefined && path.basename(message.file) === want.file)) {
+                problems.push(`${id}: at ${messages.map((message) => `${message.file ? path.basename(message.file) : '-'}:${message.line}`).join(', ')}, not ${want.file}:${want.line}`);
+            }
+            if (want.line === undefined && want.text !== undefined && !messages.some((message) => message.text.includes(want.text))) {
+                problems.push(`${id}: no message saying "${want.text}"`);
+            }
+            if (want.unlocated && messages.some((message) => message.line !== undefined)) { problems.push(`${id}: a message has a line`); }
+        }
+        const negative = [...states.entries()].filter(([, entry]) => (entry.messages || []).some((message) => message.line !== undefined && message.line < 0));
+        if (negative.length > 0) { problems.push(`a negative line: ${negative.map(([id]) => id).join(', ')}`); }
+        return problems;
+    };
+    const both = (name, ids, expected, label, options = {}) => {
+        const run = runOf(name);
+        for (const order of ['console first', 'stream first']) {
+            const states = runStates(ids, options.noStream ? '' : run.consoleText, options.noStream ? Buffer.alloc(0) : run.stream, order, { target: T, leaves: leavesOf(ids), ...options });
+            const consoleOnly = options.consoleOnly ? runStates(ids, run.consoleText, Buffer.alloc(0), order, { target: T, leaves: leavesOf(ids), ...options }) : undefined;
+            const problems = judge(consoleOnly || states, expected);
+            report(problems.length === 0, `${label} (${order})`, problems.join(' | '));
+            if (options.after) { options.after(consoleOnly || states, order); }
+            if (options.consoleOnly) { break; }
+        }
+    };
+
+    both('fixed', [T, `${T}/FlakyCase`, `${T}/FlakyCase/testFlaky`, `${T}/LateFailCase`, `${T}/LateFailCase/testFailsSecond`, `${T}/stFlaky()`, `${T}/stFailsSecond()`], {
+        [`${T}/FlakyCase/testFlaky`]: { state: 'failed', messages: 1, file: 'FlakyTests.swift', line: lineOf('repeats', 'FlakyTests.swift', 'XCTFail("first attempt fails")') },
+        [`${T}/LateFailCase/testFailsSecond`]: { state: 'failed', messages: 1, file: 'LateFailTests.swift', line: lineOf('repeats', 'LateFailTests.swift', 'XCTAssertNotEqual(run, 2') },
+        [`${T}/stFlaky()`]: { state: 'failed', messages: 1, file: 'FlakyTests.swift', line: lineOf('repeats', 'FlakyTests.swift', '#expect(run != 1') },
+        [`${T}/stFailsSecond()`]: { state: 'failed', messages: 1, file: 'LateFailTests.swift', line: lineOf('repeats', 'LateFailTests.swift', '#expect(run != 2') }
+    }, 'fixed iterations (-test-iterations 3): a test that failed in any iteration fails, though later ones passed, with its one message');
+
+    both('retry-plan', [T, `${T}/FlakyCase`, `${T}/FlakyCase/testFlaky`, `${T}/stFlaky()`], {
+        [`${T}/FlakyCase/testFlaky`]: { state: 'passed', messages: 0 },
+        [`${T}/stFlaky()`]: { state: 'passed', messages: 0 }
+    }, "a test plan's retry: a test that failed and passed when run again passes, its first failure in the output", {
+        after: (states, order) => {
+            const said = states.outputs.filter((text) => /failed on an earlier iteration and passed when run again/.test(text));
+            const counts = states.counts;
+            report(said.length === 2 && counts.passed === 2 && counts.failed === 0, `the retried tests' failures go to the output, and the run counts them passed (${order})`,
+                `${said.length} output note(s); ${JSON.stringify(counts)}`);
+        }
+    });
+
+    both('param-retry', [T, `${T}/RetrySuite`, `${T}/RetrySuite/paramRetry(value:)`], {
+        [`${T}/RetrySuite/paramRetry(value:)`]: { state: 'passed', messages: 0 }
+    }, 'a retried parameterized test whose failed argument passes when run again passes, as xcodebuild says');
+
+    const throwIds = [T, `${T}/ThrowCase`, ...['testThrows', 'testPasses', 'testExceptionRaised', 'testLineZero', 'testRecordNoLocation'].map((name) => `${T}/ThrowCase/${name}`),
+        `${T}/ParamSuite`, `${T}/ParamSuite/skipFirst(value:)`, `${T}/ParamSuite/skipLast(value:)`, `${T}/stThrows()`];
+    both('throws', throwIds, {
+        [`${T}/ThrowCase/testThrows`]: { state: 'failed', messages: 1, file: 'XCThrowTests.swift', line: lineOf('probe', 'XCThrowTests.swift', 'func testThrows()') },
+        [`${T}/ThrowCase/testExceptionRaised`]: { state: 'failed', messages: 1, file: 'XCThrowTests.swift', line: lineOf('probe', 'XCThrowTests.swift', 'NSException(name:') },
+        [`${T}/ThrowCase/testLineZero`]: { state: 'failed', messages: 1, unlocated: true },
+        [`${T}/ThrowCase/testRecordNoLocation`]: { state: 'failed', messages: 1, unlocated: true },
+        [`${T}/ThrowCase/testPasses`]: { state: 'passed' },
+        [`${T}/ParamSuite/skipFirst(value:)`]: { state: 'passed' },
+        [`${T}/ParamSuite/skipLast(value:)`]: { state: 'passed' },
+        [`${T}/stThrows()`]: { state: 'failed', messages: 1, file: 'STTests.swift', line: lineOf('probe', 'STTests.swift', '@Test func stThrows()') }
+    }, 'thrown errors, an XCTest failure at line 0 (no line, no negative one) and parameterized tests whose skipped argument is followed by passing ones');
+
+    const crashIds = [T, `${T}/CrashCase`, `${T}/CrashCase/testCrashes`, `${T}/CrashCase/testZAfterCrash`];
+    both('crash', crashIds, {
+        [`${T}/CrashCase/testCrashes`]: { state: 'failed', messages: 1, text: 'did not finish' },
+        [`${T}/CrashCase/testZAfterCrash`]: { state: 'passed' }
+    }, 'a crash with no stream (Xcode before 27.2, a device): the test that never ended fails, saying it did not finish', { consoleOnly: true });
+    both('crash', crashIds, {
+        [`${T}/CrashCase/testCrashes`]: { state: 'skipped', messages: 0 },
+        [`${T}/CrashCase/testZAfterCrash`]: { state: 'passed' }
+    }, 'the same when the run was cancelled: the test that never ended is skipped', { consoleOnly: true, cancelled: true });
+    both('crash', crashIds, {
+        [`${T}/CrashCase/testCrashes`]: { state: 'failed', messages: 1, text: 'Crash:' },
+        [`${T}/CrashCase/testZAfterCrash`]: { state: 'passed' }
+    }, "a crash with the stream: the stream's failure and its crash message");
+
+    const rawIds = [T, `${T}/RawSuite`, `${T}/RawSuite/\`adds two numbers\`()`, `${T}/RawSuite/\`param with space\`(value:)`, `${T}/RawSuite/\`version 1.2 works\`()`,
+        `${T}/failsThenWaits()`, `${T}/XCFailsThenWaits`, `${T}/XCFailsThenWaits/testFailsThenWaits`];
+    both('raw', rawIds, {
+        [`${T}/XCFailsThenWaits/testFailsThenWaits`]: { state: 'failed', messages: 1, file: 'RawTests.swift', line: lineOf('probe', 'RawTests.swift', 'XCTFail("early")') },
+        [`${T}/failsThenWaits()`]: { state: 'failed', messages: 1, file: 'RawTests.swift', line: lineOf('probe', 'RawTests.swift', '    #expect(Bool(false))') },
+        [`${T}/RawSuite/\`adds two numbers\`()`]: { state: 'failed', messages: 1, file: 'RawTests.swift', line: lineOf('probe', 'RawTests.swift', 'adds two numbers') },
+        [`${T}/RawSuite/\`param with space\`(value:)`]: { state: 'failed', messages: 2, file: 'RawTests.swift', line: lineOf('probe', 'RawTests.swift', 'param with space') },
+        [`${T}/RawSuite/\`version 1.2 works\`()`]: { state: 'failed', messages: 1, file: 'RawTests.swift', line: lineOf('probe', 'RawTests.swift', 'version 1.2 works') }
+    }, "raw identifiers, and an issue that comes before its test's finish: each failure's messages once, at their lines");
+
+    report(normalizeIssueName('-[RawSuite `param with space`(value:)]') === 'RawSuite/`param with space`(value:)'
+        && normalizeIssueName('RawSuite.`version 1.2 works`()') === 'RawSuite/`version 1.2 works`()'
+        && normalizeIssueName('-[S t(l:)]') === 'S/t(l:)' && normalizeIssueName('Inner.t()') === 'Inner/t()',
+    "issue names keep a raw identifier's spaces and dots", normalizeIssueName('-[RawSuite `param with space`(value:)]'));
+
+    const alone = new RunResults([`${T}/A/x()`]);
+    const lost = alone.stream({ kind: 'issue', name: 'Nowhere/y()', message: 'lost', file: undefined, line: undefined });
+    report(lost.length === 1 && lost[0].kind === 'output', 'an issue with no test of its own is written to the output when it arrives', JSON.stringify(lost));
 }
 
 function checkScan() {
@@ -811,6 +939,7 @@ async function main() {
     checkScan();
     await checkQueue();
     checkResults();
+    checkRuns();
     checkCommandLines();
 
     const environment = toolchainOrSkip();
@@ -839,7 +968,12 @@ async function main() {
     console.log('\nTesting view OK.');
 }
 
-main().catch((error) => {
-    console.error(error.stack || error);
-    process.exit(1);
-});
+// Its recorders turn a run's raw output into the fixtures' form (scripts/fixtures/testing-view/runs/ was made with them).
+module.exports = { recordedStream, recordedConsole };
+
+if (require.main === module) {
+    main().catch((error) => {
+        console.error(error.stack || error);
+        process.exit(1);
+    });
+}

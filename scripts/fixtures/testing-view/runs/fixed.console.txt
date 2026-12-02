@@ -1,0 +1,21 @@
+Running tests repeatedly 3 times.
+Test Case '-[ProbeTests.FlakyCase testFlaky]' started (Iteration 1 of 3).
+/WORKSPACE/Tests/ProbeTests/FlakyTests.swift:9: error: -[ProbeTests.FlakyCase testFlaky] : failed - first attempt fails
+Test Case '-[ProbeTests.FlakyCase testFlaky]' failed (0.293 seconds).
+Test Case '-[ProbeTests.FlakyCase testFlaky]' started (Iteration 2 of 3).
+Test Case '-[ProbeTests.FlakyCase testFlaky]' passed (0.001 seconds).
+Test Case '-[ProbeTests.FlakyCase testFlaky]' started (Iteration 3 of 3).
+Test Case '-[ProbeTests.FlakyCase testFlaky]' passed (0.001 seconds).
+Test Case '-[ProbeTests.LateFailCase testFailsSecond]' started (Iteration 1 of 3).
+Test Case '-[ProbeTests.LateFailCase testFailsSecond]' passed (0.001 seconds).
+Test Case '-[ProbeTests.LateFailCase testFailsSecond]' started (Iteration 2 of 3).
+/WORKSPACE/Tests/ProbeTests/LateFailTests.swift:17: error: -[ProbeTests.LateFailCase testFailsSecond] : XCTAssertNotEqual failed: ("2") is equal to ("2") - run 2 fails
+Test Case '-[ProbeTests.LateFailCase testFailsSecond]' failed (0.001 seconds).
+Test Case '-[ProbeTests.LateFailCase testFailsSecond]' started (Iteration 3 of 3).
+Test Case '-[ProbeTests.LateFailCase testFailsSecond]' passed (0.001 seconds).
+Failing tests:
+	FlakyCase.testFlaky()
+	LateFailCase.testFailsSecond()
+	stFlaky()
+	stFailsSecond()
+** TEST EXECUTE FAILED **

@@ -1,0 +1,14 @@
+Test Case '-[ProbeTests.ThrowCase testExceptionRaised]' started.
+/WORKSPACE/Tests/ProbeTests/XCThrowTests.swift:10: error: -[ProbeTests.ThrowCase testExceptionRaised] : boom reason (NSInvalidArgumentException)
+Test Case '-[ProbeTests.ThrowCase testExceptionRaised]' failed (0.307 seconds).
+Test Case '-[ProbeTests.ThrowCase testLineZero]' started.
+/WORKSPACE/Tests/ProbeTests/XCThrowTests.swift:0: error: -[ProbeTests.ThrowCase testLineZero] : failed - at line zero
+Test Case '-[ProbeTests.ThrowCase testLineZero]' failed (0.001 seconds).
+Test Case '-[ProbeTests.ThrowCase testPasses]' started.
+Test Case '-[ProbeTests.ThrowCase testPasses]' passed (0.000 seconds).
+Test Case '-[ProbeTests.ThrowCase testRecordNoLocation]' started.
+/WORKSPACE/Tests/ProbeTests/XCThrowTests.swift:0: error: -[ProbeTests.ThrowCase testRecordNoLocation] : no location issue
+Test Case '-[ProbeTests.ThrowCase testRecordNoLocation]' failed (0.001 seconds).
+Test Case '-[ProbeTests.ThrowCase testThrows]' started.
+/WORKSPACE/Tests/ProbeTests/XCThrowTests.swift:7: error: -[ProbeTests.ThrowCase testThrows] : failed: caught error: "Boom()"
+Test Case '-[ProbeTests.ThrowCase testThrows]' failed (0.001 seconds).

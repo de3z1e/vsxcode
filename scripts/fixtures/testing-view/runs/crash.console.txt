@@ -1,0 +1,3 @@
+Test Case '-[ProbeTests.CrashCase testCrashes]' started.
+Test Case '-[ProbeTests.CrashCase testZAfterCrash]' started.
+Test Case '-[ProbeTests.CrashCase testZAfterCrash]' passed (0.001 seconds).

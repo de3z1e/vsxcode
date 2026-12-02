@@ -215,7 +215,7 @@ src/
 │                                  language support's workspaceTests; Swift Testing with Xcode 27.2+) or from
 │                                  the scan (package mode), discovered when asked and held during runs;
 │                                  execution (its zsh lines from buildTasks' testingViewCommandLine), XCTest
-│                                  console parsing and the result stream's events applied
+│                                  console lines and the result stream's events read
 │                                  through RunResults, and xccov code coverage; each run is counted as the
 │                                  user's activity from its build to its end
 └── utils/
@@ -287,9 +287,10 @@ src/
     │                              target's folder, the item an XCTest console line names, and DiscoveryQueue,
     │                              when a discovery runs (no vscode import)
     ├── testResultStream.ts      — A test run's result stream (-resultStreamPath): ResultStreamReader, from bytes
-    │                              cut anywhere to started, finished and issue events, and RunResults, the run's
-    │                              decisions from those events and XCTest's console lines alike (no vscode
-    │                              import)
+    │                              cut anywhere to started, finished (argument, iteration) and issue events; the
+    │                              XCTest console line parser; and RunResults, the run's decisions from both: per
+    │                              argument and iteration, repeated tests decided as xcodebuild does, given only
+    │                              once VS Code can't be asked to lower them (no vscode import)
     ├── userActivity.ts          — What the user has under way in a scheme's build folder: the build tasks and
     │                              the test runs bracket theirs; the in-memory language support listens, so a
     │                              build of the editor's is gone before a build or test run of the user's

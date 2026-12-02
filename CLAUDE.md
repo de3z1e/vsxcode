@@ -131,7 +131,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   (`src/utils/testResultStream.ts`). With no Xcode: the trees of SourceKit-LSP's recorded answers
   (`scripts/fixtures/testing-view/workspace-tests*.json`, Swift Testing and a nested suite among them), shared test
   files, the scan of package mode, when discoveries run, the gate on the Xcode version, and the result stream's reader
-  and `RunResults` over a recorded run (`results.stream`, `results.console.txt`). Then Xcode's SourceKit-LSP against
+  and `RunResults` over a recorded run (`results.stream`, `results.console.txt`) and over the recorded runs of
+  `runs/` (repeated tests, crashes, thrown errors, raw identifiers; hand-made, not rewritten by `--update`), the states
+  as VS Code shows them (it never lowers one). Then Xcode's SourceKit-LSP against
   VSXcode's build server on a copy of the background-build fixture (the `test` tag, the server's first refresh, the
   answers against the recordings, a refresh after a test file joins), and on an iOS 27+ simulator the tree's ids run by
   `xcodebuild` and a run of the whole target with the result stream (skipped without one). Also with no Xcode: the
