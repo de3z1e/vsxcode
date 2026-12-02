@@ -16,7 +16,11 @@
  * prepare as SourceKit-LSP does before it type-checks a file (`prepare`), let a time pass (`wait`) and run the
  * extension's `deactivate` (with `asHost`, in VS Code's order: the subscriptions disposed at once without waiting for
  * it, `rejection` or `deactivate timeout` recorded when it rejects or outlasts 5 s; a disposed output channel throws on
- * every write, as VS Code's does, and records `channel closed`); `untilLog` on a step waits for a log line before the
+ * every write, as VS Code's does, and records `channel closed`); `noWait` on a `command`, `deactivate` or `tests`
+ * (`resolve`) step goes on to the next step at once and records `command done`, `deactivated` or `tests done` when it
+ * ends; a `client` step releases the stand-in's held start or stop (`release: 'start' | 'stop'`) or has the library give
+ * up on its server (`giveUp`); `untilLanguage` waits for an event of the stand-in's (`start held`, `stop held`);
+ * `untilLog` on a step waits for a log line before the
  * step is taken for done, and
  * `quietMs` is how long nothing must have happened for it to be done (two seconds unless given);
  * `languageClient.debugSession` starts with a debug session active,
@@ -712,7 +716,20 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                     // The Testing view showing as the window opens: VS Code resolves its root that early.
                     if (step.resolveTestsAfterMs !== undefined) { setTimeout(() => { void resolveTests(); }, step.resolveTestsAfterMs); }
                 } else if (step.kind === 'command') {
-                    await commands.get(step.id)();
+                    const done = Promise.resolve(commands.get(step.id)());
+                    if (step.noWait) {
+                        // The next step runs while the command is under way; its end is recorded.
+                        done.then(() => record('command done', { id: step.id }), (error) => record('command done', { id: step.id, error: String(error) }));
+                    } else {
+                        await done;
+                    }
+                } else if (step.kind === 'client') {
+                    // The stand-in's held start or stop goes on, or the library gives up on its server.
+                    const acted = !languageStandIn ? false
+                        : step.release === 'start' ? languageStandIn.releaseStart()
+                            : step.release === 'stop' ? languageStandIn.releaseStop()
+                                : step.giveUp ? languageStandIn.giveUp() : false;
+                    record('client', { release: step.release, giveUp: Boolean(step.giveUp), acted });
                 } else if (step.kind === 'fire') {
                     fire(step);
                 } else if (step.kind === 'fires') {
@@ -782,6 +799,8 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                         ]);
                         clearTimeout(timer);
                         if (outcome === 'timeout') { record('deactivate timeout', {}); }
+                    } else if (step.noWait) {
+                        Promise.resolve(extension.deactivate()).then(() => record('deactivated', {}), (error) => record('deactivated', { error: String(error) }));
                     } else {
                         await extension.deactivate();
                     }
@@ -793,7 +812,13 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                     if (step.answer !== undefined && languageStandIn) { languageStandIn.setWorkspaceTests(step.answer); }
                     if (step.refresh) { refreshTests(); }
                     if (step.button) { await testController.refreshHandler(); }
-                    if (step.resolve) { await resolveTests(); }
+                    if (step.resolve) {
+                        if (step.noWait) {
+                            resolveTests().then(() => record('tests done', {}), (error) => record('tests done', { error: String(error) }));
+                        } else {
+                            await resolveTests();
+                        }
+                    }
                     if (step.run) {
                         const profile = testController.profiles.get('Run');
                         if (step.refreshAfterMs !== undefined) { setTimeout(refreshTests, step.refreshAfterMs); }
@@ -806,6 +831,13 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                     const pattern = new RegExp(step.untilLog);
                     const deadline = Date.now() + (step.timeoutMs || 60000);
                     while (!events.slice(firstEvent).some((event) => event.type === 'log' && pattern.test(event.line)) && Date.now() < deadline) {
+                        await new Promise((resolve) => setTimeout(resolve, 100));
+                    }
+                }
+                if (step.untilLanguage) {
+                    // The same for an event of the stand-in's (`start held`, `stop held`): a held start logs nothing.
+                    const deadline = Date.now() + (step.timeoutMs || 60000);
+                    while (!events.slice(firstEvent).some((event) => event.type === 'language' && event.what === step.untilLanguage) && Date.now() < deadline) {
                         await new Promise((resolve) => setTimeout(resolve, 100));
                     }
                 }

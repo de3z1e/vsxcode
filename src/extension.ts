@@ -192,6 +192,12 @@ let languageMode: LanguageMode = 'package';
 let packageWritesStopped = false;
 /** The in-memory support, running or starting, stopped on close; yields nothing after a failed start, undefined while none was begun. */
 let languageSupport: Promise<LanguageSupport | undefined> | undefined;
+/** Counts the starts of the language support and what ends them (a leave, the window's end): only the latest decides. */
+let supportGeneration = 0;
+/** Set once the window closes: no start begins after. */
+let windowClosing = false;
+/** The stop of a mode that was left, while it runs: the window's end waits for it too. */
+let stopping: Promise<void> | undefined;
 /** Not a subscription: VS Code disposes those without awaiting `deactivate()`, and a closed channel throws on every line. */
 let outputChannel: vscode.OutputChannel | undefined;
 /** Resolves once activation's setup has decided the language mode, or has ended without managing the workspace. */
@@ -1524,7 +1530,13 @@ export function activate(context: vscode.ExtensionContext): void {
             if (languageMode !== 'in-memory') {
                 return undefined;
             }
-            return (await languageSupport)?.workspaceTests();
+            const asked = languageSupport;
+            const support = await asked;
+            // Superseded while it waited (a restart begun meanwhile): asked again, it gets the newer start's answer.
+            if (asked !== languageSupport) {
+                return 'stopped';
+            }
+            return support?.workspaceTests();
         }
     });
 
@@ -2133,7 +2145,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 void takeBackServerOff('nothing is selected yet');
                 return;
             }
-            await followStart(start, 'could not start');
+            await followStart(start.start, 'could not start', start.generation);
             return;
         }
         // Over a kept manifest no settings pass runs, which would take out the entries an in-memory window wrote here.
@@ -2146,12 +2158,13 @@ export function activate(context: vscode.ExtensionContext): void {
         await generatePackageSwift(projectRoot, 'Debug', true, currentDestinationType(context.workspaceState), log, { onlyIf: () => workspaceManaged }).catch(() => {});
     })().finally(() => settleLanguageMode());
 
-    function beginLanguageSupport(toolchain: LanguageToolchain): Promise<LanguageSupport> {
-        const start = startInMemoryLanguageSupport(toolchain);
+    function beginLanguageSupport(toolchain: LanguageToolchain): { start: Promise<LanguageSupport>; generation: number } {
+        const generation = (supportGeneration += 1);
+        const start = startInMemoryLanguageSupport(toolchain, generation);
         // Kept from the first moment: a window closed during the start stops what the start brings up, and a refresh
         // asked for meanwhile runs once it resolves.
         languageSupport = start.catch(() => undefined);
-        return start;
+        return { start, generation };
     }
 
     beginLanguageSupportLater =(): void => {
@@ -2161,17 +2174,20 @@ export function activate(context: vscode.ExtensionContext): void {
             return;
         }
         laterStartArmed = false;
-        void followStart(beginLanguageSupport(toolchain), 'could not start');
+        const begun = beginLanguageSupport(toolchain);
+        void followStart(begun.start, 'could not start', begun.generation);
     };
 
     /** Keeps the Swift extension off the packages once a start succeeds, beside the start; tells the user of one that fails. */
-    async function followStart(start: Promise<LanguageSupport>, what: string): Promise<void> {
+    async function followStart(start: Promise<LanguageSupport>, what: string, generation: number): Promise<void> {
         let failure: { error: unknown } | undefined;
         try {
             await start;
         } catch (error) {
             failure = { error };
         }
+        // Superseded meanwhile (a newer start, a leave, the window's end): this start decides nothing and reports nothing.
+        if (generation !== supportGeneration) { return; }
         // The mode can have ended while the start was under way (a Generate command, Keep): what ended it stops what
         // the start brought up, and a start that failed then is nobody's to hear of.
         if (languageMode !== 'in-memory') { return; }
@@ -2214,10 +2230,20 @@ export function activate(context: vscode.ExtensionContext): void {
         });
     }
 
+    /** The client library gave up on SourceKit-LSP: as after a failed start, the Swift extension's server answers for the packages. */
+    function languageSupportGone(generation: number): void {
+        if (generation !== supportGeneration || languageMode !== 'in-memory') { return; }
+        ownClientRuns = false;
+        void removeSwiftExclusions("VSXcode's SourceKit-LSP stopped and is not started again");
+        log("[language] VSXcode's SourceKit-LSP stopped and the client library will not start it again: run VSXcode: Restart Language Server to start it");
+    }
+
     /** Ends the in-memory mode in the calling step; resolves, to whether the window was in it, once its processes are gone. */
     async function leaveInMemoryMode(why: string): Promise<boolean> {
         if (languageMode !== 'in-memory') { return false; }
         const running = languageSupport;
+        // A start under way, or a restart, decides nothing from here, and none begins.
+        supportGeneration += 1;
         languageMode = 'package';
         languageSupport = undefined;
         laterStartArmed = false;
@@ -2228,7 +2254,12 @@ export function activate(context: vscode.ExtensionContext): void {
         log(`[language] ${OWN_SERVER_SUPPORT} ends: ${why}`);
         // The tree becomes the scan's.
         testController.refresh();
-        await (await running)?.stop().catch((error) => log(`[language] stopping failed: ${(error as { message?: string }).message || String(error)}`));
+        // Kept while it runs: the window's end waits for it as for the support's own stop.
+        const stop = (async (): Promise<void> => {
+            await (await running)?.stop().catch((error) => log(`[language] stopping failed: ${(error as { message?: string }).message || String(error)}`));
+        })();
+        stopping = stop;
+        await stop;
         return true;
     }
 
@@ -2246,6 +2277,7 @@ export function activate(context: vscode.ExtensionContext): void {
             return;
         }
         let failure: { error: unknown } | undefined;
+        const generation = (supportGeneration += 1);
         const restarted = (async (): Promise<LanguageSupport> => {
             await (await previous)?.stop().catch((error) => log(`[language] stopping failed: ${(error as { message?: string }).message || String(error)}`));
             try {
@@ -2253,18 +2285,22 @@ export function activate(context: vscode.ExtensionContext): void {
             } catch (error) {
                 failure = { error };
             }
-            return startInMemoryLanguageSupport(toolchain);
+            return startInMemoryLanguageSupport(toolchain, generation);
         })();
         languageSupport = restarted.catch(() => undefined);
-        await followStart(restarted, 'could not start again');
+        await followStart(restarted, 'could not start again', generation);
         if (failure) {
             throw (failure as { error: unknown }).error;
         }
     }
 
     /** Starts VSXcode's own build server and SourceKit-LSP client for the stored selection; rejects when there is none or the start fails. */
-    async function startInMemoryLanguageSupport(toolchain: LanguageToolchain): Promise<LanguageSupport> {
+    async function startInMemoryLanguageSupport(toolchain: LanguageToolchain, generation: number): Promise<LanguageSupport> {
         const developerDir = (await toolchainAtActivation)?.developerDir;
+        // Checked before the start, never after it: a support that came up is stopped by whatever superseded it.
+        if (generation !== supportGeneration || windowClosing) {
+            throw new Error('superseded by a newer start of the language support');
+        }
         if (!developerDir) {
             throw new Error('no Xcode is selected');
         }
@@ -2302,7 +2338,8 @@ export function activate(context: vscode.ExtensionContext): void {
             },
             selectionChecked: checked && (() => checked),
             log,
-            testsChanged: () => testController.refresh()
+            testsChanged: () => testController.refresh(),
+            serverGone: () => languageSupportGone(generation)
         });
     }
 
@@ -4131,13 +4168,21 @@ export function deactivate(): Promise<void> {
         buildExecution.terminate();
         buildExecution = undefined;
     }
-    // VS Code waits for this, within the time it gives a closing window. A start still under way is waited for.
+    // VS Code waits for this, within the time it gives a closing window. A start still under way is waited for, and a
+    // stop of a mode that was left; from here no start begins, and none under way decides anything.
+    windowClosing = true;
+    supportGeneration += 1;
     const channel = outputChannel;
     const support = languageSupport;
     languageSupport = undefined;
-    return Promise.resolve(support?.then((running) => running?.stop()))
-        .catch((error: unknown) => {
-            channel?.appendLine(`[${new Date().toLocaleTimeString()}] [language] stopping the language support failed: ${error instanceof Error ? error.message : String(error)}`);
+    return Promise.allSettled([stopping, support?.then((running) => running?.stop())])
+        .then((results) => {
+            for (const result of results) {
+                if (result.status === 'rejected') {
+                    const error: unknown = result.reason;
+                    channel?.appendLine(`[${new Date().toLocaleTimeString()}] [language] stopping the language support failed: ${error instanceof Error ? error.message : String(error)}`);
+                }
+            }
         })
         .finally(() => {
             outputChannel = undefined;

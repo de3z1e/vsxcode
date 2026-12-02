@@ -132,8 +132,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   own arguments, the modules VSXcode makes, the scheme for the file in front, the entries beside the Swift extension, the commands that turn that extension's server
   off and on beside a root `Package.swift`, and the Testing view (when it asks SourceKit-LSP for the tests, through the
   stand-in, that a test run holds discovery, and a run whose command is answered by a recorded run's console lines and
-  result stream, read as it goes), and a window's close in VS Code's order (the subscriptions disposed at once while
-  `deactivate` runs, a disposed output channel throwing). Its removal of unused editor folders and its
+  result stream, read as it goes), a window's close in VS Code's order (the subscriptions disposed at once while
+  `deactivate` runs, a disposed output channel throwing), and that only the latest start decides (a restart, a Generate
+  command or the window's end while a stop is held: no start after, the end waiting for the stop). Its removal of unused editor folders and its
   Clean DerivedData cases run under the real home: it says at its end how many folders it removed there, and leaves
   the Clean DerivedData cases out when a folder of the fixture's scheme already exists under
   `~/Library/Developer/VSCode/DerivedData`. Past its first section it requires a full Xcode with Swift 6.4 or later. The

@@ -762,6 +762,37 @@ function swiftExtensionExclusions() {
     const order = results.flatMap((result) => typed(result, 'setting')).map((event) => event.key);
     report(exclusionsIn(workspace) === undefined && !storedKeys(workspace).includes(EXCLUSIONS_KEY) && order.includes(EXCLUDE),
         'a window in package mode takes out the entries an in-memory window wrote', order.join(', '));
+
+    // The client library gives up on VSXcode's server: the entries go, as after a start that failed, and the log says
+    // why; Restart Language Server brings the server and the entries back.
+    workspace = withPackages();
+    results = runSteps(workspace, [
+        STARTED,
+        { kind: 'client', giveUp: true, untilLog: 'will not start it again', timeoutMs: 10000 },
+        { kind: 'wait', ms: 500 },
+        { kind: 'command', id: 'vsxcode.restartLanguageServer', untilLog: KEPT_OFF, timeoutMs: 120000 }
+    ], options);
+    noCrash(results, 'the entries, the library gives up');
+    const takenOut = exclusionWrites(results.slice(1, 3)).some((event) => event.removed);
+    const writtenAgain = exclusionWrites([results[3]]).some((event) => event.value && event.value[KIT] === true);
+    report(takenOut && logLinesOf(results, 'the client library will not start it again').length === 1 && writtenAgain && same(exclusionsIn(workspace), { [KIT]: true, [OTHER]: true }),
+        "when the client library gives up on VSXcode's server the entries go and the log says why; Restart Language Server writes them again",
+        `${exclusionWrites(results).map((event) => (event.removed ? 'removed' : JSON.stringify(event.value))).join(', ')}`);
+
+    // A start held and failing, with a restart begun meanwhile: the superseded start warns of nothing, and the entries
+    // are written once the restart's start succeeds.
+    workspace = withPackages();
+    results = runSteps(workspace, [
+        { kind: 'activate', untilLanguage: 'start held', timeoutMs: 120000 },
+        { kind: 'command', id: 'vsxcode.restartLanguageServer', noWait: true },
+        { kind: 'client', release: 'start' },
+        { kind: 'wait', ms: 500, untilLog: KEPT_OFF, timeoutMs: 120000 }
+    ], { ...options, languageClient: { holdStart: 1, failStart: 1 } });
+    noCrash(results, 'the entries, a held start that fails, a restart meanwhile');
+    report(logLinesOf(results, 'could not start').length === 0 && same(exclusionsIn(workspace), { [KIT]: true, [OTHER]: true })
+        && results.flatMap((result) => events(result, 'started')).length === 1,
+    'a start that fails after a restart began warns of nothing, and the restart that succeeds writes the entries',
+    `${logLinesOf(results, 'could not start').join(' | ').slice(0, 200)} | ${JSON.stringify(exclusionsIn(workspace))}`);
 }
 
 // ── The Swift extension's own server, turned off on request beside a root Package.swift ──
@@ -1632,6 +1663,75 @@ function testingView() {
     noCrash([failed], 'the Testing view after a failed start');
     report(same(lastTree(failed), ['VSXcodeCheckTests | VSXcodeCheckTests']) && lines(/from a scan of the targets' folders/, failed).length === 1 && asked(failed).length === 0,
         "a start that fails gives the scan's tree", `${lastTree(failed).join(' ; ')} | ${lines(/\[tests\]/, failed).join(' | ')}`);
+
+    // The window's first discovery asked while a restart stops the running support, and a second restart begun before
+    // that stop ends: the first restart is superseded before it starts anything, and the discovery is asked again of
+    // the second start, which answers from SourceKit-LSP.
+    workspace = withTests();
+    const superseded = runSteps(workspace, [
+        STARTED,
+        { kind: 'command', id: 'vsxcode.restartLanguageServer', noWait: true, untilLanguage: 'stop held', timeoutMs: 30000 },
+        { kind: 'tests', resolve: true, noWait: true },
+        { kind: 'command', id: 'vsxcode.restartLanguageServer', noWait: true },
+        { kind: 'client', release: 'stop' },
+        { kind: 'wait', ms: 500, untilLog: LISTED, timeoutMs: 120000 }
+    ], tests({ holdStop: true }));
+    noCrash(superseded, 'the Testing view across a superseded restart');
+    report(lines(/from SourceKit-LSP/, ...superseded).length >= 1 && lines(/from a scan of the targets' folders/, ...superseded).length === 0,
+        "a discovery asked while a restart was superseded is asked again of the newer start, and answers from SourceKit-LSP", lines(/\[tests\]/, ...superseded).join(' | ').slice(0, 300));
+}
+
+// ── Only the latest start decides, and none begins after the end ──
+
+/**
+ * A restart or a Generate command that comes while a stop is held, and the window's end meanwhile: the stand-in holds
+ * every stop until a step releases it. No start may begin once a newer start, a leave or the window's end came, and
+ * the window's end waits for a stop of a mode that was left.
+ */
+function startsAndEnds() {
+    console.log('only the latest start decides, and none begins after the end');
+    const STARTED = { kind: 'activate', untilLog: "serves .* from VSXcode's build server", timeoutMs: 120000 };
+    const options = { languageClient: { holdStop: true } };
+    const order = (results) => results.flatMap((result) => (result && result.sequence) || []);
+    const starts = (results) => results.flatMap((result) => events(result, 'starting')).length;
+
+    let workspace = makeWorkspace();
+    let results = runSteps(workspace, [
+        STARTED,
+        { kind: 'command', id: 'vsxcode.restartLanguageServer', noWait: true, untilLanguage: 'stop held', timeoutMs: 30000 },
+        { kind: 'deactivate', noWait: true },
+        { kind: 'client', release: 'stop' },
+        { kind: 'wait', ms: 2000 }
+    ], options);
+    noCrash(results, 'a restart, then the window closes');
+    report(starts(results) === 1, "a restart whose stop is under way when the window closes starts nothing", order(results).filter((entry) => /language: (starting|stop)|deactivated|client/.test(entry)).join(' > '));
+
+    workspace = makeWorkspace();
+    results = runSteps(workspace, [
+        STARTED,
+        { kind: 'command', id: 'vsxcode.restartLanguageServer', noWait: true, untilLanguage: 'stop held', timeoutMs: 30000 },
+        { kind: 'command', id: 'vsxcode.createFromXcodeproj', noWait: true },
+        { kind: 'wait', ms: 500 },
+        { kind: 'client', release: 'stop' },
+        { kind: 'wait', ms: 2500 }
+    ], options);
+    noCrash(results, 'a restart, then a Generate command');
+    report(starts(results) === 1, 'a restart whose stop is under way when a Generate command ends the mode starts nothing', order(results).filter((entry) => /language: (starting|stop)|command done|client/.test(entry)).join(' > '));
+
+    workspace = makeWorkspace();
+    results = runSteps(workspace, [
+        STARTED,
+        { kind: 'command', id: 'vsxcode.createFromXcodeproj', noWait: true, untilLanguage: 'stop held', timeoutMs: 30000 },
+        { kind: 'deactivate', noWait: true },
+        { kind: 'wait', ms: 500 },
+        { kind: 'client', release: 'stop' },
+        { kind: 'wait', ms: 1500 }
+    ], options);
+    noCrash(results, 'a Generate command, then the window closes');
+    const ended = order(results);
+    const at = (entry) => ended.indexOf(entry);
+    report(at('deactivated') > at('client') && at('deactivated') > at('language: stopped') && at('language: stopped') >= 0,
+        "the window's end waits for the stop of a mode a Generate command left", ended.filter((entry) => /language: stop|deactivated|client/.test(entry)).join(' > '));
 }
 
 // ── A scheme that cannot be built for testing ──
@@ -2853,6 +2953,7 @@ function main() {
         cleanDerivedData();
         editorBuilds();
         windowClose();
+        startsAndEnds();
         schemeNotBuiltForTesting();
         generatedSources();
         modulesXcodeDidNotDeliver();

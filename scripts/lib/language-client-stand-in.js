@@ -4,7 +4,9 @@
  * what SourceKit-LSP does towards VSXcode's build server: it finds the server through the connection file under
  * XDG_DATA_HOME, starts the file's argv, asks for targets, sources and arguments, and asks again after every change
  * notice. Everything it is told is recorded as `language` events:
- *   starting, started, start failed, stop, kill   the client's life, with the number of the start
+ *   starting, started, start failed, stop,       the client's life, with the number of the start; a start or a
+ *   stopped, kill, start held, stop held,         stop held until a step releases it, and the library giving up
+ *   gave up
  *   view                                           each target's sources, tags and dependencies, and what its
  *                                                  arguments say (`fromXcode`: they name a working directory, which
  *                                                  only arguments read from Xcode's build output do); the targets
@@ -23,6 +25,13 @@
  * the answer's items whose file a target the build server tags `test` holds. `testsAnswerDelayMs` holds each answer
  * back; a stop rejects an answer under way, as the library does. Each request is recorded (`tests asked`), and each
  * refresh it sends (`tests refresh sent`).
+ *
+ * States, as the library's: `state` is Starting from a start's first moment, Running once it has `started`, StartFailed
+ * when it throws, Stopped at the end of a stop or once the library gives up; each change fires the `onDidChangeState`
+ * listeners with `{ oldState, newState }`. `holdStart: n` holds the start of that number after `starting` until a
+ * step releases it (`releaseStart`); `holdStop` holds every stop after `stop` until a step releases it (`releaseStop`).
+ * `giveUp()` does what the library does when it gives up on a crashed server: the error handler's `closed()` first,
+ * then the connection ended, the server process gone, and the state Stopped.
  *
  * Options: `startDelayMs` holds every start back, `failStart` makes the start of that number reject,
  * `processOutlivesStop` keeps the server process alive after a stop until it is killed, and `watch` names a path
@@ -49,6 +58,12 @@ module.exports = function standIn({ record, options, repo, root }) {
     let workspaceTestsAnswer = options.workspaceTests;
     /** The client that runs now: what a step of the harness asks to prepare. */
     let current;
+    /** The latest client made: a held start, a held stop and a give-up act on it. */
+    let latest;
+    /** What releases a held start, and each held stop, in order. */
+    let startRelease;
+    const stopReleases = [];
+    const States = { Stopped: 1, Running: 2, Starting: 3, StartFailed: 4 };
 
     /** A source as the checks name it: relative to the workspace, or `generated:<name>` for one outside it. */
     const named = (uri) => {
@@ -84,6 +99,9 @@ module.exports = function standIn({ record, options, repo, root }) {
             /** Counts the starts and stops: an answer whose server stopped meanwhile is rejected. */
             this.generation = 0;
             this.testsListed = false;
+            this.stateNow = States.Stopped;
+            this.stateListeners = [];
+            latest = this;
             // The library registers its features from this constructor, through the method a subclass overrides.
             for (const method of ['textDocument/hover', 'textDocument/formatting', 'textDocument/rangeFormatting', 'textDocument/onTypeFormatting']) {
                 this.registerFeature({ registrationType: { method } });
@@ -121,7 +139,17 @@ module.exports = function standIn({ record, options, repo, root }) {
                 .then(() => record('language', { what: 'prepare answered', ms: Date.now() - asked, names }),
                     (error) => record('language', { what: 'prepare failed', error: String(error) }));
         }
-        onDidChangeState() { return { dispose() {} }; }
+        onDidChangeState(listener) {
+            this.stateListeners.push(listener);
+            return { dispose: () => { this.stateListeners = this.stateListeners.filter((other) => other !== listener); } };
+        }
+        get state() { return this.stateNow; }
+        setState(next) {
+            const previous = this.stateNow;
+            if (previous === next) { return; }
+            this.stateNow = next;
+            for (const listener of this.stateListeners.slice()) { listener({ oldState: previous, newState: next }); }
+        }
         isRunning() { return this.running; }
         get serverProcess() { return this.process; }
 
@@ -168,6 +196,21 @@ module.exports = function standIn({ record, options, repo, root }) {
             const number = (starts += 1);
             notices = 0;
             record('language', { what: 'starting', number });
+            this.setState(States.Starting);
+            try {
+                await this.startUp(number);
+            } catch (error) {
+                this.setState(States.StartFailed);
+                throw error;
+            }
+            this.setState(States.Running);
+        }
+
+        async startUp(number) {
+            if (options.holdStart === number) {
+                record('language', { what: 'start held', number });
+                await new Promise((resolve) => { startRelease = resolve; });
+            }
             if (options.startDelayMs) { await sleep(options.startDelayMs); }
             if (options.failStart === number) {
                 record('language', { what: 'start failed', number });
@@ -245,6 +288,10 @@ module.exports = function standIn({ record, options, repo, root }) {
 
         async stop() {
             record('language', { what: 'stop' });
+            if (options.holdStop) {
+                record('language', { what: 'stop held' });
+                await new Promise((resolve) => { stopReleases.push(resolve); });
+            }
             this.running = false;
             this.generation += 1;
             this.testsListed = false;
@@ -255,6 +302,26 @@ module.exports = function standIn({ record, options, repo, root }) {
                 child.exitCode = 0;
                 setImmediate(() => child.emit('exit', 0, null));
             }
+            this.setState(States.Stopped);
+            record('language', { what: 'stopped' });
+        }
+
+        /** The library giving up on a crashed server, in its order: the error handler's `closed()`, then the state. */
+        giveUp() {
+            const handler = this.clientOptions && this.clientOptions.errorHandler;
+            if (handler && typeof handler.closed === 'function') { handler.closed(); }
+            this.running = false;
+            this.generation += 1;
+            this.testsListed = false;
+            if (this.connection) { this.connection.dispose(); }
+            if (this.pipe) { this.pipe.kill(); }
+            if (this.process && this.process.exitCode === null && this.process.signalCode === null) {
+                this.process.exitCode = 1;
+                const child = this.process;
+                setImmediate(() => child.emit('exit', 1, null));
+            }
+            this.setState(States.Stopped);
+            record('language', { what: 'gave up' });
         }
     }
 
@@ -277,7 +344,28 @@ module.exports = function standIn({ record, options, repo, root }) {
         RevealOutputChannelOn: { Never: 4 },
         ErrorAction: { Continue: 1, Shutdown: 2 },
         CloseAction: { DoNotRestart: 1, Restart: 2 },
-        State: { Stopped: 1, Running: 2, Starting: 3 },
+        State: States,
+        /** A held start goes on; false when none is held. */
+        releaseStart: () => {
+            if (!startRelease) { return false; }
+            const release = startRelease;
+            startRelease = undefined;
+            release();
+            return true;
+        },
+        /** The first held stop goes on; false when none is held. */
+        releaseStop: () => {
+            const release = stopReleases.shift();
+            if (!release) { return false; }
+            release();
+            return true;
+        },
+        /** The library gives up on the latest client's server; false when no client was made. */
+        giveUp: () => {
+            if (!latest) { return false; }
+            latest.giveUp();
+            return true;
+        },
         CancellationToken: { None: {} }
     };
 };
