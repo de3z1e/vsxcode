@@ -27,7 +27,7 @@ paths:
   - The tree is replaced when an answer arrives, never emptied first. Each discovery logs `[tests] the Testing view lists N test(s) in M class(es) of K target(s), from SourceKit-LSP` (or `from a scan of the targets' folders`).
 - **The server's readiness**:
   - A server that knows the client takes refreshes answers `workspace/tests` with nothing until it has listed the tests, which it says with its first `workspace/tests/refresh`. That came 2.4 s after the start on the check's fixture, and 6.2 to 14.1 s on the 2,080-test project, before its indexing ended. After that, answers take 20 to 45 ms there; undeclared, every answer takes about 0.6 s.
-  - So `workspaceTests()` waits for that first refresh, at most `TESTS_READY_CAP_MS` (30 s), and a server the library starts again lists anew.
+  - So `workspaceTests()` waits for that first refresh, at most `TESTS_READY_CAP_MS` (30 s), and a server the library starts again lists anew. When the library gives up on the server, a request answers undefined at once, and one that waits is released with that answer.
   - The source waits for the setup to settle the language mode (`languageModeSettled` in `extension.ts`): a resolve that comes as the window opens doesn't get the scan.
   - `'stopped'` (a restart cut the request) makes the controller ask again, which awaits the new start. An answer of undefined gives the scan unless the tree already came from SourceKit-LSP in this window: after a crash the restarted server refreshes once it has listed the tests.
 - **Runs' results**: with the gate, a run on a simulator or the Mac (both measured) passes `-resultStreamPath`, which xcodebuild refuses without `-resultBundlePath`. Run, Debug's `test-without-building` and Coverage all pass it.

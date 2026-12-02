@@ -214,7 +214,11 @@ src/
 │   │                              folder laid over the graph, package checkouts served too), the modules made
 │   │                              where Xcode's build delivered none (their folder first in the project
 │   │                              targets' search paths, the look after each prepare request, what each build
-│   │                              says), and a stop that ends the build's and the server's processes for certain
+│   │                              says), and a stop that ends the build's and the server's processes for certain,
+│   │                              the client in whatever state the library holds it (endClient), its errors then
+│   │                              logged without a popup; the client's own channel, handed over through a guard
+│   │                              that drops writes once closed (guardedChannel); the library giving up told once
+│   │                              (serverGone)
 │   ├── sidebarProvider.ts       — vscode.TreeDataProvider for sidebar UI + autoConfigureBuildTasks
 │   ├── swiftFormatProvider.ts   — DocumentFormattingEditProvider for swift-format (format-on-save,
 │   │                              binary detection, config file management, lint mode)

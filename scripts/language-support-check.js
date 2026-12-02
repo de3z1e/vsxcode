@@ -348,6 +348,70 @@ function noCrash(results, label) {
 
 const BASE_SOURCES = ['Extras/Helper.swift', 'SyncApp/ContentView.swift'];
 
+/**
+ * The client's life, with no Xcode: each scenario of scripts/lib/client-life.js runs in a child of its own (VSXcode's
+ * startLanguageSupport with the real client library, a stand-in for SourceKit-LSP, channels that throw once disposed),
+ * with HOME and the stand-in's control folder in temp folders. In every scenario nothing is written to a channel after
+ * its dispose and nothing is rejected unhandled.
+ */
+function clientLife() {
+    console.log("the language client's life (no Xcode)");
+    const run = (scenario) => {
+        const control = fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-client-life-control-'));
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-client-life-home-'));
+        fs.writeFileSync(path.join(control, 'pids'), '');
+        try {
+            const ran = spawnSync(process.execPath, [path.join(__dirname, 'lib', 'client-life.js'), scenario],
+                { encoding: 'utf8', timeout: 120000, env: { ...process.env, HOME: home, FAKE_LSP_CONTROL: control } });
+            const line = (ran.stdout || '').trim().split('\n').pop() || '';
+            try { return JSON.parse(line); } catch { return { scenario, failed: `no result: ${line.slice(0, 200) || (ran.stderr || '').trim().slice(-200)}` }; }
+        } finally {
+            fs.rmSync(control, { recursive: true, force: true });
+            fs.rmSync(home, { recursive: true, force: true });
+        }
+    };
+    const clean = (result) => result.failed === undefined && result.writesAfterDispose === 0 && result.unhandled === 0;
+    const shown = (result) => (result.failed ? result.failed : JSON.stringify({ ...result, scenario: undefined })).slice(0, 400);
+
+    const guard = run('guard');
+    report(guard.failed === undefined && Array.isArray(guard.guardedThrows) && guard.guardedThrows.length === 0 && guard.disposedThrows === true,
+        "the library's view of the channel drops every write once closed, where the disposed channel itself throws", shown(guard));
+
+    const plain = run('start-stop');
+    report(clean(plain) && plain.start === 'resolved' && plain.servers === 1 && plain.alive === 0 && plain.channels.created === 1 && plain.channels.disposed === 1,
+        'a start and a stop: one server, none left, one channel created and disposed', shown(plain));
+
+    const selection = run('selection-throws');
+    report(clean(selection) && selection.start === 'resolved' && selection.listenerErrors.length === 0 && selection.servers === 1 && selection.alive === 0,
+        'a selection that throws after the start (a bundle with both definition files) counts as none: the start resolves, an editor change throws nothing, one server', shown(selection));
+
+    const logThrows = run('log-throws');
+    report(clean(logThrows) && /^rejected/.test(logThrows.start) && logThrows.servers === 1 && logThrows.alive === 0 && logThrows.channels.created === 1 && logThrows.channels.disposed === 1,
+        'a start that fails once its client is up: it rejects, one server ever, none left, one channel created and disposed', shown(logThrows));
+
+    const exitAtOnce = run('exit-at-once');
+    report(clean(exitAtOnce) && /^rejected/.test(exitAtOnce.start) && exitAtOnce.alive === 0 && exitAtOnce.channels.created === 1 && exitAtOnce.channels.disposed === 1,
+        'a server that exits at once: the start rejects, one channel created and disposed', shown(exitAtOnce));
+
+    const gap = run('gap');
+    report(clean(gap) && gap.gap && gap.gap.starting === true && gap.gap.process === false && gap.stop === 'resolved' && gap.alive === 0 && gap.channels.disposed === 1,
+        "a stop in the library's restart, before its server is spawned: no server is left", shown(gap));
+
+    const slow = run('gap-slow');
+    report(clean(slow) && slow.gap && slow.gap.starting === true && slow.stop === 'resolved' && slow.alive === 0
+        && slow.channels.created === 1 && slow.channels.disposed === 1 && slow.popups.length === 0,
+    "a stop in a restart whose server answers initialize 10 s late: killed at the stop's deadline, nothing left, no popup", shown(slow));
+
+    const giveUp = run('give-up');
+    report(clean(giveUp) && giveUp.serverGone === 1 && giveUp.waiting === 'undefined' && giveUp.asked === 'undefined'
+        && giveUp.alive === 0 && giveUp.channels.created === 1 && giveUp.channels.disposed === 1,
+    'the library gives up after five crashes: the owner is told once, a request for the tests already waiting and a new one answer that nothing serves, and the stop disposes the channel', shown(giveUp));
+
+    const spawnFails = run('spawn-fails');
+    report(clean(spawnFails) && spawnFails.serverGone === 1 && spawnFails.alive === 0,
+        "the library's restart starts a server that exits at once: the owner is told once the library gives up", shown(spawnFails));
+}
+
 function activation() {
     console.log('activation');
     const workspace = makeWorkspace();
@@ -2775,6 +2839,7 @@ function unusedTrees() {
 
 function main() {
     try {
+        clientLife();
         activation();
         whileStarting();
         selection();

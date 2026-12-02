@@ -123,7 +123,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   the focus once, when it opens; leave it alone and keep the Mac awake: a run that was suspended says so at its end.
   Requires VS Code's `code` launcher, the Swift extension and LLDB DAP installed, and a full Xcode with Swift 6.4 or
   later. **Re-run after every Xcode or VS Code upgrade.** The full description is in `scripts/editor-check/run.js`.
-- `npm run test:language-support` — Check that the in-memory mode keeps the build server current: activation in plain
+- `npm run test:language-support` — First, with no Xcode, the language client's life: VSXcode's client with the real
+  library against a stand-in for SourceKit-LSP (`scripts/lib/client-life.js`), a stop in each state the library can
+  hold it in, a start that fails, the library giving up, and nothing written to a closed channel. Then check that the
+  in-memory mode keeps the build server current: activation in plain
   Node (the harness of `test:swiftpm-project`) with a stand-in for the client library, on temp copies of fixtures,
   with real `xcodebuild` runs for the editor's builds (also in Release, for a simulator, a device and the Mac), Xcode's
   own arguments, the modules VSXcode makes, the scheme for the file in front, the entries beside the Swift extension, the commands that turn that extension's server
@@ -133,8 +136,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   `deactivate` runs, a disposed output channel throwing). Its removal of unused editor folders and its
   Clean DerivedData cases run under the real home: it says at its end how many folders it removed there, and leaves
   the Clean DerivedData cases out when a folder of the fixture's scheme already exists under
-  `~/Library/Developer/VSCode/DerivedData`. Requires a full Xcode with Swift 6.4 or later. The full description is in
-  `scripts/language-support-check.js`.
+  `~/Library/Developer/VSCode/DerivedData`. Past its first section it requires a full Xcode with Swift 6.4 or later. The
+  full description is in `scripts/language-support-check.js`.
 - `npm run test:testing-view` — Check the Testing view's tree (`src/utils/testTree.ts`) and a run's results
   (`src/utils/testResultStream.ts`). With no Xcode: the trees of SourceKit-LSP's recorded answers
   (`scripts/fixtures/testing-view/workspace-tests*.json`, Swift Testing and a nested suite among them), shared test

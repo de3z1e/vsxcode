@@ -117,6 +117,11 @@ export interface LanguageSupportOptions {
      * first diagnostics delays them.
      */
     testsChanged?: () => void;
+    /**
+     * The library gave up on SourceKit-LSP (it crashed too often, a restart failed, or its connection kept failing):
+     * nothing serves until the support is started again. Called once.
+     */
+    serverGone?: () => void;
 }
 
 export interface LanguageSupport {
@@ -435,6 +440,86 @@ function exited(child: ChildProcess | undefined): Promise<void> {
     });
 }
 
+/** The channel the library writes to, and the end of its writes. */
+export interface GuardedChannel {
+    channel: vscode.LogOutputChannel;
+    close(): void;
+}
+
+/**
+ * A view of `target` for the library, whose writes do nothing after `close()`. A disposed channel throws, and the
+ * library writes as its connection closes (an error, on a killed server), which can come after the process's exit.
+ */
+export function guardedChannel(target: vscode.LogOutputChannel): GuardedChannel {
+    let open = true;
+    const when = <A extends unknown[]>(write: (...args: A) => void) => (...args: A): void => {
+        if (open) {
+            write(...args);
+        }
+    };
+    const channel: vscode.LogOutputChannel = {
+        get name() { return target.name; },
+        get logLevel() { return target.logLevel; },
+        onDidChangeLogLevel: (listener, thisArgs, disposables) => target.onDidChangeLogLevel(listener, thisArgs, disposables),
+        trace: when((message: string, ...args: unknown[]) => target.trace(message, ...args)),
+        debug: when((message: string, ...args: unknown[]) => target.debug(message, ...args)),
+        info: when((message: string, ...args: unknown[]) => target.info(message, ...args)),
+        warn: when((message: string, ...args: unknown[]) => target.warn(message, ...args)),
+        error: when((error: string | Error, ...args: unknown[]) => target.error(error, ...args)),
+        append: when((value: string) => target.append(value)),
+        appendLine: when((value: string) => target.appendLine(value)),
+        replace: when((value: string) => target.replace(value)),
+        clear: when(() => target.clear()),
+        show: when((...args: unknown[]) => (target.show as (...shown: unknown[]) => void)(...args)),
+        hide: () => target.hide(),
+        dispose: () => target.dispose()
+    };
+    return { channel, close: () => { open = false; } };
+}
+
+/** What `endClient` needs of a client: the library's own, with VSXcode's switch for its popups. */
+type EndableClient = LanguageClient & { ending?: boolean };
+
+/**
+ * Ends a client in whatever state the library holds it, by `deadline`, and then its channel. A restart under way is
+ * waited for until it settles (the library's `stop()` throws while Starting, and a kill then fails its `initialize`);
+ * what came up is stopped, anything else killed. From the start, the library's errors go to the log without a popup.
+ * `starting` is the library's `State.Starting`: the library is loaded only where a client runs.
+ */
+async function endClient(client: EndableClient, starting: number, output: vscode.LogOutputChannel, guard: GuardedChannel, deadline: number, log: (message: string) => void): Promise<void> {
+    client.ending = true;
+    try {
+        if (client.state === starting) {
+            await new Promise<void>((resolve) => {
+                const done = (): void => {
+                    clearTimeout(timer);
+                    listener.dispose();
+                    resolve();
+                };
+                const timer = setTimeout(done, Math.max(0, deadline - Date.now()));
+                const listener = client.onDidChangeState((event) => {
+                    if (event.newState !== starting) {
+                        done();
+                    }
+                });
+            });
+        }
+        // Taken now: the library drops its own handle in the stop.
+        const serverProcess = client.serverProcess;
+        if (client.isRunning()) {
+            await client.stop(Math.max(1, deadline - Date.now())).then(undefined, (error) => log(`[language] stopping SourceKit-LSP: ${messageOf(error)}`));
+        } else {
+            // Still starting at the deadline, or ended by the library: whatever process it left is killed.
+            serverProcess?.kill();
+        }
+        // A stop that timed out mid-index leaves the process alive; the caller may delete its index next.
+        await exited(serverProcess);
+    } finally {
+        guard.close();
+        output.dispose();
+    }
+}
+
 /** One form for comparing paths the file system holds case-insensitively and in either Unicode form. */
 function pathKey(file: string): string {
     return file.normalize('NFC').toLowerCase();
@@ -555,6 +640,14 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     let sharedFiles = false;
     /** The test targets with every file they hold, as of the last model: the Testing view places a shared file under each. */
     let heldTestTargets: TestTargetSources[] = [];
+    /** The stored selection, none where reading it throws (a bundle with both definition files or neither); the start's own reads keep the throw. */
+    const selectionIfAny = (): LanguageSelection | undefined => {
+        try {
+            return options.selection();
+        } catch {
+            return undefined;
+        }
+    };
     /** Whether the server process running now has sent its first `workspace/tests/refresh`, and who waits for it. */
     let testsListed = false;
     let testsListedWaiters: Array<() => void> = [];
@@ -603,18 +696,18 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             return { exitCode: result.exitCode, output: Buffer.concat(chunks).toString('utf8'), stopped: result.stopped };
         },
         mayList: () => {
-            const selection = options.selection();
+            const selection = selectionIfAny();
             return !stopped && selection !== undefined && !preparing.building && !options.userActivity.active
                 && fs.existsSync(editorBuildStampPath(root, selection.schemeName, selection.destination, selection.configuration));
         },
         schemeFiles: () => {
-            const selection = options.selection();
+            const selection = selectionIfAny();
             schemeFiles ??= selection ? readSchemeFiles(path.dirname(selection.projectFilePath), userName()) : new Map();
             return schemeFiles;
         },
         dependencies: () => graphDependencies,
         learnt: (scheme) => {
-            const selection = options.selection();
+            const selection = selectionIfAny();
             if (selection && scheme === selection.schemeName && sharedFiles) {
                 // The selected scheme's targets come first among a file's holders: a keeper can move.
                 void refreshFor('[scheme]');
@@ -655,7 +748,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         if (stopped) {
             return;
         }
-        const selection = options.selection();
+        const selection = selectionIfAny();
         const stamped = selection !== undefined && fs.existsSync(editorBuildStampPath(root, selection.schemeName, selection.destination, selection.configuration));
         if (front && (!selection || !stamped || front.under !== selection.destination || front.underConfiguration !== selection.configuration)) {
             // Before anything else, whatever file is in front: the selected scheme is built for the destination first.
@@ -1056,9 +1149,34 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         logger: log
     });
 
-    let client: LanguageClient | undefined;
+    let client: EndableClient | undefined;
     // The library's crash handling holds only while this is set: from the first start that succeeded until the stop.
     let serving = false;
+    // VSXcode's own channel for this start and the library's restarts in it, written through a guard; the library never disposes it.
+    let output: vscode.LogOutputChannel | undefined;
+    let guard: GuardedChannel | undefined;
+    // The library's `State.Starting`, once the library is loaded.
+    let starting: number | undefined;
+    // The library gave up on the server: nothing serves until the support is started again.
+    let gone = false;
+    const markGone = (): void => {
+        if (gone) {
+            return;
+        }
+        gone = true;
+        // Called from a microtask: nothing it calls may throw out of it.
+        try {
+            log('[language] SourceKit-LSP has stopped and will not be started again by the library: language support returns when VSXcode starts it again');
+        } catch {
+            // A log that is closed.
+        }
+        testsListedWaiters.slice().forEach((waiter) => waiter());
+        try {
+            options.serverGone?.();
+        } catch {
+            // The owner's to handle.
+        }
+    };
     // Before SourceKit-LSP starts and can ask to prepare: from here a build of the user's finds a background build to stop.
     const stopListening = options.userActivity.listen({
         starting: () => Promise.all([preparing.userStarting(), standIns.yield(), schemes.yield()]).then(() => undefined),
@@ -1073,10 +1191,18 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
     try {
         // Loaded here, so a window in package mode never loads the library.
         const library = require('vscode-languageclient/node') as typeof import('vscode-languageclient/node');
+        starting = library.State.Starting;
 
         // The base constructor calls this override, so it may use nothing of the subclass's own instance.
         const leftOut: string[] = [];
         class Client extends library.LanguageClient {
+            /** Set once VSXcode ends the client: what fails from then on is its own doing, logged without a popup. */
+            declare ending: boolean | undefined;
+
+            override error(message: string, data?: unknown, showNotification?: boolean | 'force'): void {
+                super.error(message, data, this.ending ? false : showNotification);
+            }
+
             override registerFeature(feature: StaticFeature | DynamicFeature<unknown>): void {
                 const method = (feature as Partial<DynamicFeature<unknown>>).registrationType?.method;
                 if (method !== undefined && FORMATTING_METHODS.has(method)) {
@@ -1119,6 +1245,10 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             const named = new Set(selector.map((filter) => (typeof filter === 'string' ? filter : filter.language)));
             return documentSelector.filter((own) => named.has(undefined) || named.has(own.language));
         };
+        const ownOutput = vscode.window.createOutputChannel('VSXcode SourceKit-LSP', { log: true });
+        const ownGuard = guardedChannel(ownOutput);
+        output = ownOutput;
+        guard = ownGuard;
         const clientOptions: LanguageClientOptions = {
             documentSelector,
             middleware: {
@@ -1140,7 +1270,8 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             // A second attempt would do nothing the first didn't.
             initializationFailedHandler: () => false,
             errorHandler,
-            uriConverters
+            uriConverters,
+            outputChannel: ownGuard.channel
         };
 
         const started = new Client('vsxcode.sourcekit-lsp', 'VSXcode SourceKit-LSP', serverOptions, clientOptions);
@@ -1162,6 +1293,15 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             if (event.newState !== library.State.Running) {
                 // A server the library starts again lists the tests anew, and answers nothing until it has.
                 testsListed = false;
+            }
+            if (event.newState === library.State.Stopped || event.newState === library.State.StartFailed) {
+                // A restart passes through Stopped and reads Starting a microtask later; a client the library gave up
+                // on stays. VSXcode's own stop unsets `serving` first.
+                queueMicrotask(() => {
+                    if (serving && (started.state === library.State.Stopped || started.state === library.State.StartFailed)) {
+                        markGone();
+                    }
+                });
             }
         });
 
@@ -1400,7 +1540,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                 if (stopped) {
                     return 'stopped';
                 }
-                if (!serving) {
+                if (!serving || gone) {
                     return undefined;
                 }
                 const offered = (started.initializeResult?.capabilities.experimental as Record<string, unknown> | undefined)?.['workspace/tests'];
@@ -1420,6 +1560,10 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                     });
                     if (stopped) {
                         return 'stopped';
+                    }
+                    // Released because the library gave up: nothing serves.
+                    if (gone) {
+                        return undefined;
                     }
                 }
                 // Taken before the request: the answer is placed by the files the targets held when it was asked.
@@ -1471,21 +1615,15 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                 // A refresh under way finishes first, momc included: nothing then writes while the caller deletes.
                 // Each part is settled whatever it comes to, so a part that fails can't skip the server's end below.
                 const [refreshed] = await Promise.allSettled([refreshing]);
-                // Taken now: the library drops its own handle in the stop.
-                const serverProcess = started.serverProcess;
                 // Together, so the build server's folder goes at once.
                 const parts = await Promise.allSettled([
-                    started.isRunning()
-                        ? started.stop(STOP_TIMEOUT_MS).then(undefined, (error) => log(`[language] stopping SourceKit-LSP: ${messageOf(error)}`))
-                        : undefined,
+                    endClient(started, library.State.Starting, ownOutput, ownGuard, Date.now() + STOP_TIMEOUT_MS, log),
                     server.dispose(),
                     built,
                     written,
                     emits,
                     listed
                 ]);
-                // A stop that timed out mid-index leaves the process alive; the caller may delete its index next.
-                await exited(serverProcess);
                 const failed = [refreshed, ...parts].find((part): part is PromiseRejectedResult => part.status === 'rejected');
                 if (failed) {
                     throw failed.reason;
@@ -1494,11 +1632,15 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         };
     } catch (error) {
         stopped = true;
-        // `serving` is unset, so the connection that closes with the process restarts nothing.
-        client?.serverProcess?.kill();
+        // Unset, so the connection that closes with the process restarts nothing.
+        serving = false;
+        // The client ends as a stop ends it, whatever state the failure left it in; without one, its channel goes.
+        const ended = client && output && guard && starting !== undefined
+            ? endClient(client, starting, output, guard, Date.now() + STOP_TIMEOUT_MS, log)
+            : Promise.resolve().then(() => { guard?.close(); output?.dispose(); });
         // The listener goes last: a build of the user's that starts meanwhile still waits for a build being stopped.
         // Settled whatever each part comes to, so the error thrown is the start's own.
-        await Promise.allSettled([server.dispose(), preparing.dispose().finally(stopListening), recorded.stop(), standIns.stop(), schemes.stop()]);
+        await Promise.allSettled([ended, server.dispose(), preparing.dispose().finally(stopListening), recorded.stop(), standIns.stop(), schemes.stop()]);
         throw error;
     }
 }
