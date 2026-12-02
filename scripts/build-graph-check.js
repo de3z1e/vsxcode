@@ -9,7 +9,9 @@
  *  - Builds. The fixtures are built for testing with signing off, each into its own DerivedData: the build-graph
  *    fixture (scripts/fixtures/build-graph/: an app, four frameworks, unit tests and a local package) for a
  *    simulator, for a generic iOS device and, through its multi-platform framework, for My Mac; the SwiftUI
- *    fixture for a simulator and for My Mac; the flag-parity fixture at Swift 6.0 and 5.0. For every target of
+ *    fixture, laid out under `SwiftUI Sample` with list items Xcode splits into words (a two-word Swift flag, a
+ *    folder with a space referenced bare and quoted), for a simulator and for My Mac; the flag-parity fixture at
+ *    Swift 6.0 and 5.0. For every target of
  *    the project Xcode compiled, its Swift driver line and file list must agree with the graph on the module
  *    name, the source set, the semantic flags, the SDK, the triple and every search path. The fixture's recursive
  *    header search path gets more folders under it than the 1,024 Xcode takes from one.
@@ -26,8 +28,13 @@
  *  - Module names. Xcode's `c99extidentifier`, asked for a list of product names and for the edges of every range
  *    of the character table (src/utils/c99Identifier.ts), must equal the module's.
  *  - Package.swift's settings. `generateTargetSettings`' Swift and C entries and log lines for every fixture target,
- *    and for a derived project that holds definitions with values, must equal
+ *    and for derived projects that hold definitions with values and list items of several words, must equal
  *    scripts/fixtures/build-graph/swift-settings.json.
+ *  - List settings as Xcode splits them (no Xcode). The graph's header search paths and Swift flags for a project
+ *    whose target, project and configuration names hold spaces, laid out under `List Items/`, must be Xcode 27.2's
+ *    recorded answers: words split at spaces outside quotes, quotes and backslashes read, a referenced setting's
+ *    words spliced (its `$(inherited)` the level below), a name Xcode sets one word, `**`, `dir/**` and `dir/**\/`
+ *    walked, a missing base listed.
  *  - Local projects, when asked for. With VSXCODE_BUILD_GRAPH_CORPUS naming a file whose lines each hold a project
  *    bundle's absolute path, a tab and a scheme (blank and `#` lines skipped), each project is copied without `.git`
  *    into the check's temp folder, so that what the build and the generation write stays out of the project (a link
@@ -51,7 +58,8 @@
 // module name, Swift sources and compiler arguments Xcode itself uses. It builds for testing, with signing off: the
 // fixture in `scripts/fixtures/build-graph/` (an app, four frameworks, unit tests and a local package, in the JSON
 // format) for a simulator, for a generic iOS device and, through its multi-platform framework, for My Mac; the SwiftUI
-// fixture for a simulator and for My Mac; the flag-parity fixture at Swift 6.0 and 5.0. For every target of the project
+// fixture, laid out under `SwiftUI Sample` with list items Xcode splits into words, for a simulator and for My Mac; the
+// flag-parity fixture at Swift 6.0 and 5.0. For every target of the project
 // Xcode compiled, its Swift driver line and file list must agree with the graph on the module name, the source set, the
 // semantic flags (flag parity's families plus `-parse-as-library` and `-enable-testing`), the SDK, the triple and every
 // search path, and `swiftc -typecheck` must pass with the graph's arguments; the fixture's files don't compile when a
@@ -77,7 +85,10 @@
 // lines for every fixture target, for Debug and Release at three tools versions, with a fixed project, target and SDK
 // folder, must equal `scripts/fixtures/build-graph/swift-settings.json`; so must those of a derived project, the
 // SwiftUI fixture's with definitions that have values (plain, with an equals sign, with a quote, with a backslash, with
-// a nested reference), which no fixture holds. `npm run test:build-graph -- --update` rewrites that file and stops —
+// a nested reference), which no fixture holds, and the same with list items of several words. With no Xcode, the
+// graph's header search paths and Swift flags for list items must be Xcode 27.2's recorded answers (quotes, backslashes,
+// spliced settings, names Xcode sets, `**`, a missing base) under a folder, target, project and configuration whose
+// names hold spaces. `npm run test:build-graph -- --update` rewrites that file and stops —
 // review that diff. Setting `VSXCODE_BUILD_GRAPH_CORPUS=<file>`, whose lines each name a project bundle's absolute
 // path, a tab and a scheme, also compares the graph with Xcode on those local projects: each is copied without `.git`
 // into the temp folder and built there for testing (with `build` where xcodebuild refuses the scheme for testing),
@@ -193,6 +204,24 @@ function withDefinitions(text) {
 }
 
 /**
+ * The SwiftUI fixture's project with list items Xcode splits into words, in both of the target's configurations: a
+ * Swift flag of two words, and a folder with a space referenced bare (two words: `<root>/a`, `b`) and quoted (one).
+ * Measured with Xcode 27.2 on 2026-12-02, which builds it.
+ */
+function withListItems(text) {
+    const line = 'PRODUCT_NAME = "$(TARGET_NAME)";';
+    if (text.split(line).length !== 3) { throw new Error("the SwiftUI fixture does not hold its target's PRODUCT_NAME twice"); }
+    const T = '\t\t\t\t';
+    const list = (key, items) => `${key} = (\n${items.map((item) => `${T}\t${JSON.stringify(item)},\n`).join('')}${T});`;
+    return text.split(line).join([
+        `MY_DIR = ${JSON.stringify('$(SRCROOT)/a b')};`,
+        list('HEADER_SEARCH_PATHS', ['$(inherited)', '$(MY_DIR)', '"$(MY_DIR)"']),
+        list('OTHER_SWIFT_FLAGS', ['$(inherited)', '-Xfrontend -warn-long-function-bodies=100']),
+        line
+    ].join(`\n${T}`));
+}
+
+/**
  * `generateTargetSettings`' Swift and C entries and log lines for every target of every fixture, by case, with fixed
  * folders so that the record is the same on every Mac. A case holds `cSettings` only when there are some.
  */
@@ -210,6 +239,7 @@ function swiftSettingsCases() {
         texts.push([`pbxproj/${name}`, fs.readFileSync(path.join(FIXTURES, 'pbxproj', name), 'utf8')]);
     }
     texts.push(['derived: definitions', withDefinitions(fs.readFileSync(path.join(FIXTURES, 'pbxproj', 'xcode27-swiftui.txt'), 'utf8'))]);
+    texts.push(['derived: list items', withListItems(fs.readFileSync(path.join(FIXTURES, 'pbxproj', 'xcode27-swiftui.txt'), 'utf8'))]);
 
     const cases = {};
     for (const [label, text] of texts) {
@@ -246,6 +276,129 @@ function checkSwiftSettings() {
     if (differing.length > 0) {
         console.log(`        recorded: ${JSON.stringify(recorded[differing[0]])}`);
         console.log(`        now:      ${JSON.stringify(cases[differing[0]])}`);
+    }
+}
+
+// ── List settings as Xcode splits them ───────────────────────────────────────────────
+
+/**
+ * The SwiftUI fixture's project with the target's settings `settings` (both configurations) and the project's
+ * `projectSettings`, the target renamed `My App`, and a third configuration, `My Debug`, a copy of Debug: names with
+ * spaces for `$(TARGET_NAME)` and `$(CONFIGURATION)`.
+ */
+function asMyApp(text, settings, projectSettings = []) {
+    const T = '\t\t\t\t';
+    const each = (source, from, to, times) => {
+        if (source.split(from).length - 1 !== times) { throw new Error(`the SwiftUI fixture does not hold ${JSON.stringify(from)} ${times} time(s)`); }
+        return source.split(from).join(to);
+    };
+    const line = 'PRODUCT_NAME = "$(TARGET_NAME)";';
+    let out = each(text, line, [...settings, line].join(`\n${T}`), 2);
+    if (projectSettings.length > 0) {
+        out = each(out, `${T}GCC_NO_COMMON_BLOCKS = YES;\n`, `${T}GCC_NO_COMMON_BLOCKS = YES;\n${projectSettings.map((entry) => `${T}${entry}\n`).join('')}`, 2);
+    }
+    out = each(out, 'name = "SwiftUISample";', 'name = "My App";', 1);
+    // The project's and the target's Debug, each copied under a new id and listed after the original.
+    for (const [id, copyId] of [['000000000000000011000000', '000000000000000013000000'], ['000000000000000111000000', '000000000000000113000000']]) {
+        const start = out.indexOf(`\t\t${id} /* Debug configuration`);
+        const end = out.indexOf('\n\t\t};\n', start);
+        const listed = out.indexOf(`\t\t\t\t${id} /* Debug configuration`);
+        if (start < 0 || end < 0 || listed < 0) { throw new Error(`the SwiftUI fixture has no Debug configuration ${id}`); }
+        const block = out.slice(start, end + '\n\t\t};\n'.length);
+        const copy = each(each(block, id, copyId, 1), 'name = Debug;', 'name = "My Debug";', 1);
+        const lineEnd = out.indexOf('\n', listed) + 1;
+        out = `${out.slice(0, lineEnd)}\t\t\t\t${copyId} /* My Debug configuration */,\n${out.slice(lineEnd)}`;
+        const at = out.indexOf(block) + block.length;
+        out = `${out.slice(0, at)}${copy}${out.slice(at)}`;
+    }
+    return out;
+}
+
+/** A pbxproj setting line: the value quoted as the project file quotes it. */
+const settingLine = (key, value) => (Array.isArray(value)
+    ? `${key} = (\n${value.map((item) => `\t\t\t\t\t${JSON.stringify(item)},\n`).join('')}\t\t\t\t);`
+    : `${key} = ${JSON.stringify(value)};`);
+
+/**
+ * The graph's search paths and flags for list items, against Xcode 27.2's answers (2026-12-01 and 2026-12-02), with
+ * no Xcode: the SwiftUI fixture's project as `My App` in `My Debug`, laid out under `List Items/` (the space is the
+ * point), its products root outside, so that `**` walks only the laid-out tree. Xcode passes the folders relative to
+ * the project's folder; the graph passes them absolute.
+ */
+function checkListItems() {
+    console.log('list settings as Xcode splits them');
+    const { buildGraph } = compiled('buildServer/buildGraph.js');
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-list-items-')));
+    try {
+        const productsRoot = path.join(base, 'Products');
+        const graphOf = (root, contents) => buildGraph({
+            contents, projectDir: root, projectName: 'My Project', configurationName: 'My Debug', destination: 'simulator',
+            developerDir: path.join(base, 'NoXcode'), productsRoot, moduleCachePath: path.join(base, 'ModuleCache'),
+            toolchainSwiftVersion: '6.4', hostArchitecture: 'arm64'
+        });
+        const argumentsOf = (graph) => (Array.isArray(graph) ? (graph.find((target) => target.name === 'My App') || {}).compilerArguments || [] : []);
+        const swiftUI = swiftUIFixture().text;
+
+        const contents = asMyApp(swiftUI, [
+            settingLine('MY_DIR', '$(SRCROOT)/a b'),
+            settingLine('MY_WORDS', 'one two'),
+            settingLine('MY_FLAGS', '-DALPHA -DBETA'),
+            settingLine('MY_LIST', ['$(SRCROOT)/x y', 'z']),
+            settingLine('MY_Q', '"q r"'),
+            settingLine('MY_INH', '$(inherited) -DX'),
+            settingLine('HEADER_SEARCH_PATHS', [
+                '"$(MY_WORDS)"', '"$(MY_DIR)"', '$(MY_DIR)', '$(PROJECT_DIR)', '**', 'Vendor/**/', 'Lib/**', 'AFile.h/**',
+                'Missing/**', '$(MY_WORDS)', '$(TARGET_NAME)', '$(PROJECT_NAME)', '$(CONFIGURATION)', '$(BUILT_PRODUCTS_DIR)',
+                "'$(MY_DIR)'", 'a\\ b', 'a"b c"d', '$(MY_LIST)', '$(MY_Q)'
+            ]),
+            settingLine('OTHER_SWIFT_FLAGS', ['$(inherited)', '-Xfrontend -warn-long-function-bodies=100', '$(MY_FLAGS)', '$(MY_INH)'])
+        ], [settingLine('MY_INH', '-DY')]);
+        const root = layOut(base, 'List Items', { bundle: 'My Project.xcodeproj', file: 'project.pbxproj', text: contents, files: SWIFTUI_FILES });
+        for (const folder of ['a b', 'one', 'Lib/m', 'Vendor/x/y', 'x y', 'z', 'q r']) {
+            fs.mkdirSync(path.join(root, folder), { recursive: true });
+        }
+        fs.writeFileSync(path.join(root, 'AFile.h'), '');
+
+        const args = argumentsOf(graphOf(root, contents));
+        const folders = [];
+        for (let index = 0; index < args.length - 1; index += 1) {
+            if (args[index] === '-Xcc' && args[index + 1].startsWith('-I')) { folders.push(args[index + 1].slice(2)); }
+        }
+        const at = (relative) => (relative === '' ? root : path.join(root, relative));
+        const products = path.join(productsRoot, 'My Debug-iphonesimulator');
+        const expected = [
+            at('one two'), at('a b'), at('a'), at('b'), at(''),
+            // `**`: the folder, then level by level in code-point order, the project bundle left out (`*.xcode*`).
+            at(''), at('Lib'), at('SwiftUISample'), at('Vendor'), at('a b'), at('one'), at('q r'), at('x y'), at('z'),
+            at('Lib/m'), at('Vendor/x'), at('Vendor/x/y'),
+            at('Vendor'), at('Vendor/x'), at('Vendor/x/y'),
+            at('Lib'), at('Lib/m'),
+            at('AFile.h'), at('Missing'), at('one'), at('two'),
+            at('My App'), at('My Project'), at('My Debug'), products,
+            at('a b'), at('a b'), at('ab cd'), at('x'), at('y'), at('z'), at('q r')
+        ];
+        const shown = (list) => list.map((folder) => (folder.startsWith(base) ? `<tmp>${folder.slice(base.length)}` : folder)).join(' | ');
+        report(folders[0] === path.join(products, 'include') && JSON.stringify(folders.slice(1)) === JSON.stringify(expected),
+            'header search paths: words, quotes, backslashes, known names, a spliced list, `**`, `dir/**/` and a missing base as Xcode has them',
+            JSON.stringify(folders.slice(1)) === JSON.stringify(expected) ? undefined : `graph ${shown(folders.slice(1))}`);
+        const xfrontend = args.indexOf('-Xfrontend');
+        report(xfrontend >= 0 && args[xfrontend + 1] === '-warn-long-function-bodies=100'
+            && ['-DALPHA', '-DBETA', '-DY', '-DX'].every((flag) => args.includes(flag)) && !args.some((word) => /["']/.test(word)),
+        'Swift flags: a two-word item is two arguments, a referenced list splices its words, `$(inherited)` in it is the level below, no quote is left',
+        args.filter((word) => /-Xfrontend|warn-long|-D|["']/.test(word)).join(' '));
+
+        const quotedFlags = asMyApp(swiftUI, [
+            settingLine('OTHER_SWIFT_FLAGS', '$(inherited) "-D" "SAMPLE_FLAG"'),
+            settingLine('SWIFT_ACTIVE_COMPILATION_CONDITIONS', '$(inherited) "COND_A" COND_B')
+        ]);
+        const quoted = argumentsOf(graphOf(root, quotedFlags));
+        const dash = quoted.indexOf('-D');
+        report(dash >= 0 && quoted[dash + 1] === 'SAMPLE_FLAG' && quoted.includes('-DCOND_A') && quoted.includes('-DCOND_B')
+            && !quoted.some((word) => /["']/.test(word)),
+        'quoted words in the string form of OTHER_SWIFT_FLAGS and SWIFT_ACTIVE_COMPILATION_CONDITIONS lose their quotes',
+        quoted.filter((word) => /-D|SAMPLE|COND|["']/.test(word)).join(' '));
+    } finally {
+        fs.rmSync(base, { recursive: true, force: true });
     }
 }
 
@@ -1011,6 +1164,7 @@ async function main() {
     }
 
     checkSwiftSettings();
+    checkListItems();
 
     const environment = environmentOrExit();
     try {
@@ -1028,8 +1182,10 @@ async function main() {
         await checkBuild('build-graph fixture, My Mac', environment,
             { work: graphWork, fixture: graph, scheme: 'Both', destination: `-destination 'platform=macOS'`, graphDestination: 'mac' });
 
+        // Its target's list items are split as Xcode splits them, under a project folder with a space.
         const swiftUI = swiftUIFixture();
-        const swiftUIWork = layOut(environment.root, 'SwiftUISample', swiftUI);
+        swiftUI.text = withListItems(swiftUI.text);
+        const swiftUIWork = layOut(environment.root, 'SwiftUI Sample', swiftUI);
         await checkBuild('SwiftUI fixture, simulator', environment,
             { work: swiftUIWork, fixture: swiftUI, scheme: 'SwiftUISample', destination: simulator, graphDestination: 'simulator' });
         await checkBuild('SwiftUI fixture, My Mac', environment,

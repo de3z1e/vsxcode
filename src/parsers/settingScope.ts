@@ -1,6 +1,6 @@
 // No vscode import: the build graph and the product name's resolution load this in plain Node.
 import type { BuildSettings } from '../types/interfaces';
-import { settingsFromRaw } from './buildSettings';
+import { LIST_SETTINGS, settingsFromRaw } from './buildSettings';
 import { c99ExtIdentifier } from '../utils/c99Identifier';
 
 /** Kept in this spelling through an evaluation, for the list merge that follows. */
@@ -50,6 +50,54 @@ export function referenceEnd(text: string, start: number): number {
         }
     }
     return -1;
+}
+
+/**
+ * The words of a list value as Xcode splits them (measured with Xcode 27.2): at whitespace outside quotes and
+ * references, as a shell splits words. Quotes and backslashes stay in the words for `expandWord` to read; a reference,
+ * nested ones included, is one piece of its word, and an unclosed one takes the rest of the value.
+ */
+export function splitWords(text: string): string[] {
+    const words: string[] = [];
+    let current = '';
+    let started = false;
+    let quote: '"' | "'" | undefined;
+    for (let index = 0; index < text.length; index++) {
+        const character = text[index];
+        if (character === '$' && (text[index + 1] === '(' || text[index + 1] === '{')) {
+            const end = referenceEnd(text, index);
+            const stop = end < 0 ? text.length : end + 1;
+            current += text.slice(index, stop);
+            started = true;
+            index = stop - 1;
+        } else if (character === '\\' && quote !== "'" && index + 1 < text.length) {
+            current += text.slice(index, index + 2);
+            started = true;
+            index += 1;
+        } else if (quote !== undefined) {
+            current += character;
+            if (character === quote) {
+                quote = undefined;
+            }
+        } else if (character === '"' || character === "'") {
+            current += character;
+            quote = character;
+            started = true;
+        } else if (/\s/.test(character)) {
+            if (started) {
+                words.push(current);
+                current = '';
+                started = false;
+            }
+        } else {
+            current += character;
+            started = true;
+        }
+    }
+    if (started) {
+        words.push(current);
+    }
+    return words;
 }
 
 /**
@@ -152,16 +200,90 @@ export class SettingScope {
         return { text: out, complete };
     }
 
-    /** One item of a list setting: the words of its value when it is exactly one reference, else the item evaluated. */
-    listItem(item: string, seen: readonly string[] = []): { items: string[]; complete: boolean } {
-        const whole = WHOLE_REFERENCE.exec(item.trim());
+    /**
+     * One word of a list value as Xcode 27.2 expands it: a lone unquoted reference to a project setting splices that
+     * setting's words, a name Xcode sets stays one word, spaces and all. Incomplete when a name is defined nowhere.
+     */
+    expandWord(word: string, seen: readonly string[] = []): { items: string[]; complete: boolean } {
+        const whole = WHOLE_REFERENCE.exec(word);
         const name = whole?.[1] ?? whole?.[2];
-        if (name !== undefined && name !== 'inherited') {
-            const value = this.lookup(name, seen);
-            return { items: (value?.text ?? '').split(/\s+/).filter((word) => word.length > 0), complete: value?.complete ?? false };
+        if (name === 'inherited') {
+            return { items: [INHERITED], complete: true };
         }
-        const evaluated = this.evaluate(item, seen);
-        return { items: [evaluated.text], complete: evaluated.complete };
+        if (name !== undefined) {
+            const known = this.known.get(name);
+            if (known !== undefined) {
+                return { items: [known], complete: true };
+            }
+            return seen.includes(name) ? { items: [], complete: false } : this.settingWords(name, [...seen, name], 0);
+        }
+        const value = this.wordValue(word, seen);
+        return { items: [value.text], complete: value.complete };
+    }
+
+    /** A list value's items as Xcode expands them: its words (each array element split too), each expanded. */
+    listWords(value: string | readonly string[], seen: readonly string[] = []): { items: string[]; complete: boolean } {
+        let complete = true;
+        const items: string[] = [];
+        for (const word of (typeof value === 'string' ? [value] : value).flatMap(splitWords)) {
+            const expanded = this.expandWord(word, seen);
+            complete &&= expanded.complete;
+            items.push(...expanded.items);
+        }
+        return { items, complete };
+    }
+
+    /**
+     * A project setting's own words from the level `from` on, each expanded, `$(inherited)` among them the next level's.
+     * Below the last level that is Xcode's default, empty; a setting no level sets is defined nowhere.
+     */
+    private settingWords(name: string, seen: readonly string[], from: number): { items: string[]; complete: boolean } {
+        const found = this.given(name, from);
+        if (!found) {
+            return { items: [], complete: from > 0 };
+        }
+        let complete = true;
+        const items: string[] = [];
+        for (const word of (typeof found.value === 'string' ? [found.value] : found.value).flatMap(splitWords)) {
+            const whole = WHOLE_REFERENCE.exec(word);
+            const expanded = (whole?.[1] ?? whole?.[2]) === 'inherited'
+                ? this.settingWords(name, seen, found.level + 1)
+                : this.expandWord(word, seen);
+            complete &&= expanded.complete;
+            items.push(...expanded.items);
+        }
+        return { items, complete };
+    }
+
+    /** A word evaluated as one: references followed, quotes removed, backslashes read with POSIX shell rules. */
+    private wordValue(word: string, seen: readonly string[]): Evaluated {
+        let complete = true;
+        let out = '';
+        let quote: '"' | "'" | undefined;
+        for (let index = 0; index < word.length; index++) {
+            const character = word[index];
+            if (character === '$' && (word[index + 1] === '(' || word[index + 1] === '{')) {
+                const end = referenceEnd(word, index);
+                if (end < 0) {
+                    break;
+                }
+                const value = this.evaluate(word.slice(index, end + 1), seen);
+                complete &&= value.complete;
+                out += value.text;
+                index = end;
+            } else if (character === '\\' && index + 1 < word.length
+                && (quote === undefined || (quote === '"' && '"\\$`'.includes(word[index + 1])))) {
+                out += word[index + 1];
+                index += 1;
+            } else if (quote !== undefined && character === quote) {
+                quote = undefined;
+            } else if (quote === undefined && (character === '"' || character === "'")) {
+                quote = character;
+            } else {
+                out += character;
+            }
+        }
+        return { text: out, complete };
     }
 
     /** The settings with every value evaluated, their typed fields rebuilt: what the shared flag computation gets. */
@@ -174,9 +296,9 @@ export class SettingScope {
             if (inheritsOnly(value)) {
                 continue;
             }
-            raw[key] = typeof value === 'string'
-                ? this.evaluate(value, [key]).text
-                : value.flatMap((item) => this.listItem(item, [key]).items);
+            raw[key] = typeof value !== 'string' || LIST_SETTINGS.has(key)
+                ? this.listWords(value, [key]).items
+                : this.evaluate(value, [key]).text;
         }
         return { ...settingsFromRaw(raw, settings.configurationName), targetId: settings.targetId };
     }

@@ -775,7 +775,7 @@
   "settings": [
    ".swiftLanguageMode(.v5)",
    ".define(\"DEBUG\", .when(configuration: .debug))",
-   ".unsafeFlags([\"\\\"-D\\\"\", \"\\\"SAMPLE_FLAG\"])",
+   ".unsafeFlags([\"-D\", \"SAMPLE_FLAG\"])",
    ".unsafeFlags([\"-strict-concurrency=targeted\"])",
    ".unsafeFlags([\"-enable-bare-slash-regex\"])",
    ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
@@ -789,7 +789,7 @@
   "settings": [
    ".swiftLanguageMode(.v5)",
    ".define(\"DEBUG\", .when(configuration: .debug))",
-   ".unsafeFlags([\"\\\"-D\\\"\", \"\\\"SAMPLE_FLAG\"])",
+   ".unsafeFlags([\"-D\", \"SAMPLE_FLAG\"])",
    ".unsafeFlags([\"-strict-concurrency=targeted\"])",
    ".unsafeFlags([\"-enable-bare-slash-regex\"])",
    ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
@@ -803,7 +803,7 @@
   "settings": [
    ".swiftLanguageMode(.v5)",
    ".define(\"DEBUG\", .when(configuration: .debug))",
-   ".unsafeFlags([\"\\\"-D\\\"\", \"\\\"SAMPLE_FLAG\"])",
+   ".unsafeFlags([\"-D\", \"SAMPLE_FLAG\"])",
    ".unsafeFlags([\"-strict-concurrency=targeted\"])",
    ".unsafeFlags([\"-enable-bare-slash-regex\"])",
    ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
@@ -816,7 +816,7 @@
  "pbxproj/explicit-app.txt / SampleApp / Release / tools 5.9": {
   "settings": [
    ".swiftLanguageMode(.v5)",
-   ".unsafeFlags([\"\\\"-D\\\"\", \"\\\"SAMPLE_FLAG\"])",
+   ".unsafeFlags([\"-D\", \"SAMPLE_FLAG\"])",
    ".unsafeFlags([\"-enable-bare-slash-regex\"])",
    ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
   ],
@@ -828,7 +828,7 @@
  "pbxproj/explicit-app.txt / SampleApp / Release / tools 6.2": {
   "settings": [
    ".swiftLanguageMode(.v5)",
-   ".unsafeFlags([\"\\\"-D\\\"\", \"\\\"SAMPLE_FLAG\"])",
+   ".unsafeFlags([\"-D\", \"SAMPLE_FLAG\"])",
    ".unsafeFlags([\"-enable-bare-slash-regex\"])",
    ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
   ],
@@ -840,7 +840,7 @@
  "pbxproj/explicit-app.txt / SampleApp / Release / tools 6.4": {
   "settings": [
    ".swiftLanguageMode(.v5)",
-   ".unsafeFlags([\"\\\"-D\\\"\", \"\\\"SAMPLE_FLAG\"])",
+   ".unsafeFlags([\"-D\", \"SAMPLE_FLAG\"])",
    ".unsafeFlags([\"-enable-bare-slash-regex\"])",
    ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
   ],
@@ -1476,11 +1476,11 @@
   "cSettings": [
    ".define(\"LEVEL\", to: \"3\")",
    ".define(\"PAIR\", to: \"A=B\")",
+   ".define(\"QUOTED\", to: \"x\")",
    ".define(\"NESTED\", to: \"\")",
    ".define(\"FOLLOWED\", to: \"9\")"
   ],
   "log": [
-   "[cSettings] the definition of QUOTED is left out: its value holds a quote or a backslash, which SwiftPM does not pass on whole",
    "[cSettings] the definition of ESCAPED is left out: its value holds a quote or a backslash, which SwiftPM does not pass on whole"
   ]
  },
@@ -1502,11 +1502,11 @@
   "cSettings": [
    ".define(\"LEVEL\", to: \"3\")",
    ".define(\"PAIR\", to: \"A=B\")",
+   ".define(\"QUOTED\", to: \"x\")",
    ".define(\"NESTED\", to: \"\")",
    ".define(\"FOLLOWED\", to: \"9\")"
   ],
   "log": [
-   "[cSettings] the definition of QUOTED is left out: its value holds a quote or a backslash, which SwiftPM does not pass on whole",
    "[cSettings] the definition of ESCAPED is left out: its value holds a quote or a backslash, which SwiftPM does not pass on whole"
   ]
  },
@@ -1528,11 +1528,11 @@
   "cSettings": [
    ".define(\"LEVEL\", to: \"3\")",
    ".define(\"PAIR\", to: \"A=B\")",
+   ".define(\"QUOTED\", to: \"x\")",
    ".define(\"NESTED\", to: \"\")",
    ".define(\"FOLLOWED\", to: \"9\")"
   ],
   "log": [
-   "[cSettings] the definition of QUOTED is left out: its value holds a quote or a backslash, which SwiftPM does not pass on whole",
    "[cSettings] the definition of ESCAPED is left out: its value holds a quote or a backslash, which SwiftPM does not pass on whole"
   ]
  },
@@ -1578,6 +1578,135 @@
    ".enableUpcomingFeature(\"InferIsolatedConformances\")",
    ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
    ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "log": []
+ },
+ "derived: list items / SwiftUISample / Debug / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-Xfrontend\", \"-warn-long-function-bodies=100\"])",
+   ".unsafeFlags([\"-default-isolation=MainActor\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "cSettings": [
+   ".headerSearchPath(\"../a\")",
+   ".headerSearchPath(\"b\")",
+   ".headerSearchPath(\"../a b\")"
+  ],
+  "log": []
+ },
+ "derived: list items / SwiftUISample / Debug / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-Xfrontend\", \"-warn-long-function-bodies=100\"])",
+   ".defaultIsolation(MainActor.self)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "cSettings": [
+   ".headerSearchPath(\"../a\")",
+   ".headerSearchPath(\"b\")",
+   ".headerSearchPath(\"../a b\")"
+  ],
+  "log": []
+ },
+ "derived: list items / SwiftUISample / Debug / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".define(\"DEBUG\", .when(configuration: .debug))",
+   ".unsafeFlags([\"-Xfrontend\", \"-warn-long-function-bodies=100\"])",
+   ".defaultIsolation(MainActor.self)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "cSettings": [
+   ".headerSearchPath(\"../a\")",
+   ".headerSearchPath(\"b\")",
+   ".headerSearchPath(\"../a b\")"
+  ],
+  "log": []
+ },
+ "derived: list items / SwiftUISample / Release / tools 5.9": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-Xfrontend\", \"-warn-long-function-bodies=100\"])",
+   ".unsafeFlags([\"-default-isolation=MainActor\"])",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "cSettings": [
+   ".headerSearchPath(\"../a\")",
+   ".headerSearchPath(\"b\")",
+   ".headerSearchPath(\"../a b\")"
+  ],
+  "log": []
+ },
+ "derived: list items / SwiftUISample / Release / tools 6.2": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-Xfrontend\", \"-warn-long-function-bodies=100\"])",
+   ".defaultIsolation(MainActor.self)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "cSettings": [
+   ".headerSearchPath(\"../a\")",
+   ".headerSearchPath(\"b\")",
+   ".headerSearchPath(\"../a b\")"
+  ],
+  "log": []
+ },
+ "derived: list items / SwiftUISample / Release / tools 6.4": {
+  "settings": [
+   ".swiftLanguageMode(.v5)",
+   ".unsafeFlags([\"-Xfrontend\", \"-warn-long-function-bodies=100\"])",
+   ".defaultIsolation(MainActor.self)",
+   ".unsafeFlags([\"-enable-bare-slash-regex\"])",
+   ".enableUpcomingFeature(\"DisableOutwardActorInference\")",
+   ".enableUpcomingFeature(\"InferSendableFromCaptures\")",
+   ".enableUpcomingFeature(\"GlobalActorIsolatedTypesUsability\")",
+   ".enableUpcomingFeature(\"MemberImportVisibility\")",
+   ".enableUpcomingFeature(\"InferIsolatedConformances\")",
+   ".enableUpcomingFeature(\"NonisolatedNonsendingByDefault\")",
+   ".enableExperimentalFeature(\"DebugDescriptionMacro\")"
+  ],
+  "cSettings": [
+   ".headerSearchPath(\"../a\")",
+   ".headerSearchPath(\"b\")",
+   ".headerSearchPath(\"../a b\")"
   ],
   "log": []
  }

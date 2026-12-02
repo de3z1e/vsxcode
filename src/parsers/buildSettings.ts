@@ -18,6 +18,9 @@ const TYPED_FIELDS: ReadonlyArray<[keyof BuildSettings, string, 'scalar' | 'list
     ['macosxDeploymentTarget', 'MACOSX_DEPLOYMENT_TARGET', 'scalar']
 ];
 
+/** The list settings whose string form Xcode's editor writes as one line of words, which an evaluation splits too. */
+export const LIST_SETTINGS: ReadonlySet<string> = new Set(TYPED_FIELDS.filter(([, , kind]) => kind === 'list').map(([, key]) => key));
+
 /** `raw` keys are sorted to restore the order Xcode writes them in, which plutil's JSON doesn't keep. */
 function settingsOf(object: ProjectObject, configurationName: string): BuildSettings {
     const raw: Record<string, string | string[]> = {};

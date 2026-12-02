@@ -82,7 +82,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `npm run test:build-graph` — Check that the build graph (`src/buildServer/buildGraph.ts`) gives each target the
   module name, Swift sources, dependencies, Core Data models and compiler arguments Xcode uses, by building fixtures
   for a simulator, a device and the Mac and comparing Xcode's own driver lines; also both project formats, the folder
-  types, the module names, and Package.swift's settings against `scripts/fixtures/build-graph/swift-settings.json`.
+  types, the module names, and Package.swift's settings against `scripts/fixtures/build-graph/swift-settings.json`;
+  and, with no Xcode, the graph's header search paths and Swift flags for list items against Xcode 27.2's recorded
+  answers (words, quotes, backslashes, spliced settings, `**`), under names that hold spaces.
   `npm run test:build-graph -- --update` rewrites that file and stops — review that diff. Setting
   `VSXCODE_BUILD_GRAPH_CORPUS=<file>`, whose lines each name a project bundle's absolute path, a tab and a scheme,
   also compares the graph with Xcode on those local projects, each built in a copy in the temp folder, and checks that

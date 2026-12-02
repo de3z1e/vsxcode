@@ -8,7 +8,7 @@ import {
 } from '../types/swiftSettingFlags';
 import { mergeWithInherited } from '../parsers/buildSettings';
 import { parseListValue } from '../parsers/base';
-import { INHERITED, SettingScope } from '../parsers/settingScope';
+import { INHERITED, SettingScope, splitWords } from '../parsers/settingScope';
 import { compareVersions } from '../utils/version';
 
 /** SWIFT_VERSION as Xcode resolves it: the target's, else the project's. */
@@ -291,14 +291,13 @@ function headerSearchPathSettings(
     logger: ((message: string) => void) | undefined
 ): string[] {
     const paths: string[] = [];
-    for (const entry of targetSettings?.headerSearchPaths ?? []) {
-        const expanded = scope.listItem(entry.replace(/^"(.*)"$/, '$1'), ['HEADER_SEARCH_PATHS']);
+    for (const entry of (targetSettings?.headerSearchPaths ?? []).flatMap(splitWords)) {
+        const expanded = scope.expandWord(entry, ['HEADER_SEARCH_PATHS']);
         if (!expanded.complete) {
             logger?.(`[cSettings] header search path "${entry}" names a setting the project file doesn't define; left out`);
             continue;
         }
-        for (const item of expanded.items) {
-            const text = item.replace(/^"(.*)"$/, '$1');
+        for (const text of expanded.items) {
             if (text.length === 0 || text === INHERITED) {
                 continue;
             }

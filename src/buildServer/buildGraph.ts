@@ -3,7 +3,6 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 import type { BuildSettings, DestinationType, PlatformName } from '../types/interfaces';
-import { parseListValue } from '../parsers/base';
 import { getBuildSettingsForTarget, getProjectBuildSettings, mergeWithInherited, platformsSupported } from '../parsers/buildSettings';
 import { readProject, resolvedPath, stringList, stringValue } from '../parsers/projectIndex';
 import type { ProjectIndex, ProjectObject, ProjectReadError } from '../parsers/projectIndex';
@@ -11,7 +10,7 @@ import { isTestTarget } from '../parsers/targets';
 import { swiftFlagModel } from '../generators/swiftSettings';
 import { c99ExtIdentifier } from '../utils/c99Identifier';
 import { productNameGuess } from '../utils/productName';
-import { INHERITED, SettingScope, own } from '../parsers/settingScope';
+import { INHERITED, SettingScope, own, splitWords } from '../parsers/settingScope';
 
 const DEFAULT_MODULE_NAME = '$(PRODUCT_NAME:c99extidentifier)';
 
@@ -364,6 +363,10 @@ function foldersUnder(folder: string): string[] {
             try {
                 real = fs.realpathSync(current);
             } catch {
+                // Xcode lists the path's own folder even where it is missing (`Missing/**` gives `-IMissing`), and walks nothing.
+                if (current === folder) {
+                    found.push(current);
+                }
                 continue;
             }
             if (visited.has(real)) {
@@ -390,10 +393,21 @@ function foldersUnder(folder: string): string[] {
     return found;
 }
 
-/** A list setting's items as the project file spells them, with `${inherited}` in the spelling the merge knows. */
+/** A list setting's words as the project file spells them (each array element split too), `${inherited}` spelled as the merge knows it. */
 function rawList(settings: BuildSettings | null, key: string): string[] | undefined {
     const raw = own(settings?.raw, key);
-    return raw === undefined ? undefined : parseListValue(raw).map((item) => item.replace('${inherited}', INHERITED));
+    return raw === undefined
+        ? undefined
+        : (typeof raw === 'string' ? [raw] : raw).flatMap(splitWords).map((word) => word.replace('${inherited}', INHERITED));
+}
+
+/** The folder a recursive search path walks (`**` the project's folder, `dir/**` and `dir/**\/` the folder), else undefined. */
+function recursiveBase(text: string): string | undefined {
+    const spelled = text.endsWith('/**/') ? text.slice(0, -1) : text;
+    if (spelled === '**') {
+        return '.';
+    }
+    return spelled.endsWith('/**') ? spelled.slice(0, -3) || '/' : undefined;
 }
 
 /**
@@ -412,18 +426,18 @@ function headerSearchPaths(
     const entries = mergeWithInherited(rawList(project, 'HEADER_SEARCH_PATHS'), rawList(target, 'HEADER_SEARCH_PATHS'))
         .filter((entry) => !entry.includes(INHERITED));
     for (const entry of entries) {
-        const expanded = scope.listItem(entry.replace(/^"(.*)"$/, '$1'), ['HEADER_SEARCH_PATHS']);
+        const expanded = scope.expandWord(entry, ['HEADER_SEARCH_PATHS']);
         if (!expanded.complete) {
             logger?.(`[buildGraph] header search path "${entry}" names a setting the project file doesn't define; left out`);
             continue;
         }
-        for (const item of expanded.items) {
-            const text = item.replace(/^"(.*)"$/, '$1');
+        for (const text of expanded.items) {
             if (text.length === 0) {
                 continue;
             }
-            if (text.endsWith('/**')) {
-                folders.push(...expansion(path.resolve(projectDir, text.slice(0, -3))));
+            const base = recursiveBase(text);
+            if (base !== undefined) {
+                folders.push(...expansion(path.resolve(projectDir, base)));
             } else {
                 folders.push(path.resolve(projectDir, text));
             }
