@@ -83,7 +83,8 @@ export function testPlanTargets(text: string, bundleName: string): string[] {
 
 /**
  * The project's scheme files that xcodebuild reads, the shared ones and the given user's own, each by its scheme's
- * name with the targets it names directly or through a test plan. A file that cannot be read names nothing; a
+ * name with the targets it names directly or through a test plan. A file that cannot be read names nothing, nor does
+ * one that is not a regular file of at most 1 MiB once opened (links followed: a device, a FIFO, a larger file); a
  * shared scheme and a user's of the same name are one, as for xcodebuild.
  */
 export function readSchemeFiles(bundle: string, user: string): Map<string, Set<string>> {
@@ -101,6 +102,49 @@ export function readPackageSchemeFiles(packageFolder: string, user: string): Map
     return readSchemes([path.join(xcode, 'xcshareddata', 'xcschemes'), path.join(xcode, 'xcuserdata', `${user}.xcuserdatad`, 'xcschemes')], '', packageFolder);
 }
 
+/** The most a scheme file or test plan is read to: the largest measured was 10 KB, a test plan 6.5 KB. */
+const MAX_SCHEME_FILE_BYTES = 1024 * 1024;
+
+/**
+ * A file's text where, once opened (links followed), it is a regular file of at most `MAX_SCHEME_FILE_BYTES`; else
+ * undefined, as where it can't be read. Opened without blocking, so a FIFO never holds the open, and judged on the file
+ * actually read: what it reads, a file grown meanwhile included, never passes the limit.
+ */
+function readRegularFile(file: string): string | undefined {
+    let fd: number;
+    try {
+        fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    } catch {
+        return undefined;
+    }
+    try {
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile() || stat.size > MAX_SCHEME_FILE_BYTES) {
+            return undefined;
+        }
+        const chunks: Buffer[] = [];
+        const chunk = Buffer.alloc(64 * 1024);
+        let total = 0;
+        // A read can give fewer bytes than asked: until the end, or past the limit.
+        for (;;) {
+            const read = fs.readSync(fd, chunk, 0, chunk.length, null);
+            if (read === 0) {
+                break;
+            }
+            total += read;
+            if (total > MAX_SCHEME_FILE_BYTES) {
+                return undefined;
+            }
+            chunks.push(Buffer.from(chunk.subarray(0, read)));
+        }
+        return Buffer.concat(chunks, total).toString('utf8');
+    } catch {
+        return undefined;
+    } finally {
+        fs.closeSync(fd);
+    }
+}
+
 /** The scheme files in the given folders, the targets of one container each names, and the test plans' under a folder. */
 function readSchemes(folders: readonly string[], bundleName: string, planRoot: string): Map<string, Set<string>> {
     const schemes = new Map<string, Set<string>>();
@@ -112,10 +156,8 @@ function readSchemes(folders: readonly string[], bundleName: string, planRoot: s
             continue;
         }
         for (const name of names.filter((entry) => entry.endsWith('.xcscheme')).sort()) {
-            let text: string;
-            try {
-                text = fs.readFileSync(path.join(folder, name), 'utf8');
-            } catch {
+            const text = readRegularFile(path.join(folder, name));
+            if (text === undefined) {
                 continue;
             }
             const named = schemeFileNames(text, bundleName);
@@ -124,12 +166,16 @@ function readSchemes(folders: readonly string[], bundleName: string, planRoot: s
                 targets.add(target);
             }
             for (const plan of named.testPlans) {
+                const planText = readRegularFile(path.join(planRoot, plan));
+                if (planText === undefined) {
+                    continue;
+                }
                 try {
-                    for (const target of testPlanTargets(fs.readFileSync(path.join(planRoot, plan), 'utf8'), bundleName)) {
+                    for (const target of testPlanTargets(planText, bundleName)) {
                         targets.add(target);
                     }
                 } catch {
-                    // A plan that is not there names nothing.
+                    // A plan that does not parse names nothing.
                 }
             }
             schemes.set(name.slice(0, -'.xcscheme'.length), targets);

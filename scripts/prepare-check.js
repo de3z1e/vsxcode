@@ -1591,6 +1591,39 @@ async function checkFrontScheme() {
             const files = readSchemeFiles(bundle, 'me');
             report(same([...files.keys()].sort(), ['Mine', 'Shared']) && same([...files.get('Shared')].sort(), ['My & App', 'Tests', 'UITests']),
                 "the shared scheme files and the user's own are read, another user's are not, and a test plan's targets join its scheme's", JSON.stringify([...files].map(([name, targets]) => [name, [...targets].sort()])));
+
+            // Only a regular file of at most 1 MiB is read, links followed: a scheme linked to one is read as before.
+            const reference = (name) => `<BuildableReference BuildableIdentifier = "primary" BlueprintName = "${name}" ReferencedContainer = "container:My.xcodeproj"></BuildableReference>`;
+            write('Elsewhere/Real.xcscheme', `<Scheme>${reference('Linked')}</Scheme>`);
+            fs.symlinkSync(path.join(root, 'Elsewhere', 'Real.xcscheme'), path.join(bundle, 'xcshareddata', 'xcschemes', 'Linked.xcscheme'));
+            report(same([...(readSchemeFiles(bundle, 'me').get('Linked') || [])], ['Linked']), 'a scheme file linked to a regular file is read');
+            // Each read in a child that is killed after 2 s: on a device or a FIFO the read would never end.
+            const readInChild = (folder) => {
+                const ran = spawnSync(process.execPath, ['-e', `const { readSchemeFiles } = require(${JSON.stringify(path.join(OUT, 'parsers', 'schemes.js'))});`
+                    + "console.log(JSON.stringify([...readSchemeFiles(process.argv[1], 'me')].map(([name, targets]) => [name, [...targets].sort()])));", folder],
+                    { encoding: 'utf8', timeout: 2000, killSignal: 'SIGKILL' });
+                let read;
+                try { read = new Map(JSON.parse(ran.stdout.trim())); } catch { read = undefined; }
+                return { killed: ran.signal === 'SIGKILL', read };
+            };
+            const odd = (name, make) => {
+                const other = path.join(root, name, 'My.xcodeproj');
+                const schemes = path.join(other, 'xcshareddata', 'xcschemes');
+                fs.mkdirSync(schemes, { recursive: true });
+                make(schemes);
+                return readInChild(other);
+            };
+            const zero = odd('Zero', (schemes) => fs.symlinkSync('/dev/zero', path.join(schemes, 'Zero.xcscheme')));
+            const fifo = odd('Fifo', (schemes) => spawnSync('mkfifo', [path.join(schemes, 'Fifo.xcscheme')]));
+            const planZero = odd('PlanZero', (schemes) => fs.writeFileSync(path.join(schemes, 'PlanZero.xcscheme'),
+                `<Scheme>${reference('PlanZeroTarget')}<TestPlanReference reference = "container:${'../'.repeat(40)}dev/zero" default = "YES"></TestPlanReference></Scheme>`));
+            const huge = odd('Huge', (schemes) => fs.writeFileSync(path.join(schemes, 'Huge.xcscheme'), `<Scheme>${reference('Huge')}<!-- ${'x'.repeat(1024 * 1024)} --></Scheme>`));
+            const shown = (outcome) => (outcome.killed ? 'killed after 2 s' : JSON.stringify(outcome.read ? [...outcome.read] : 'no answer'));
+            report(!zero.killed && zero.read?.size === 0 && !fifo.killed && fifo.read?.size === 0,
+                'a scheme file linked to /dev/zero, and one that is a FIFO, name nothing, and the read ends at once', `${shown(zero)}; ${shown(fifo)}`);
+            report(!planZero.killed && same([...(planZero.read?.get('PlanZero') || [])], ['PlanZeroTarget']),
+                'a test plan whose path reaches /dev/zero names nothing, and its scheme names its own targets', shown(planZero));
+            report(!huge.killed && huge.read?.size === 0, 'a regular scheme file over 1 MiB names nothing', shown(huge));
         } finally {
             fs.rmSync(root, { recursive: true, force: true });
         }
