@@ -12,7 +12,7 @@ You are working in a workspace where the **VSXcode** VS Code extension is instal
 
 The extension activates on `workspaceContains:**/*.pbxproj`, `workspaceContains:**/project.xcproj` or `onDebug`. An Xcode project keeps its structure in one definition file inside the `.xcodeproj` bundle: `project.pbxproj`, or `project.xcproj` for a project in Xcode 27.2's JSON format (Xcode 27 or later opens it). Everything below applies to either; "the project file" means whichever one the bundle holds. Once active in a workspace that contains an Xcode project, the following happen automatically. **If you find yourself about to do any of these manually, stop — the extension already handles it.**
 
-> **Exception — SwiftPM-generated projects.** If the project was made by `swift package generate-xcodeproj` (object ids like `OBJ_12`), none of the automatic writes below start until the user answers VSXcode's prompt. If they chose **Keep it a SwiftPM package**, nothing below happens in that workspace (no Package.swift generation, settings or project-file sync), and `Package.swift` is the package's own manifest: edit it as normal. If they chose **Use VSXcode fully**, VSXcode first backed up the files it changes beside the originals (`Package.swift_backup`, `.vscode/settings.json_backup`, `.vscode/.swift-format_backup`, `project.pbxproj_backup` or `project.xcproj_backup`, with `-2`, `-3`… for later backups), and everything below applies. In such a workspace, a `Package.swift` without the "Managed by VSXcode" header is the package's own manifest.
+> **Exception — SwiftPM-generated projects.** If the project was made by `swift package generate-xcodeproj` (object ids like `OBJ_12`), none of the automatic writes below start until the user answers VSXcode's prompt. If they chose **Keep it a SwiftPM package**, nothing below happens in that workspace (no Package.swift generation, settings or project-file sync), and `Package.swift` is the package's own manifest: edit it as normal. If they chose **Use VSXcode fully**, VSXcode first backed up each file it changes that existed, beside the original (`.vscode/.swift-format_backup`, `project.pbxproj_backup` or `project.xcproj_backup`, with `-2`, `-3`… for later backups; the workspace settings file, `.vscode/settings.json` or the open `.code-workspace`, only where the Swift extension is installed; with file-based language support also `Package.swift_backup` and the settings file), and everything below applies. When the folder opens with Xcode 27 or later, `Package.swift` is not backed up: it stays the package's own. A Generate command asks the same question for file-based language support, whatever the Xcode, and then backs `Package.swift` up before replacing it. In such a workspace, a `Package.swift` without the "Managed by VSXcode" header is the package's own manifest.
 
 ### Language support
 - **How it works** (Xcode 27 or later, Swift 6.4): VSXcode runs Xcode's SourceKit-LSP itself ("VSXcode's own server" below) and tells it each file's target and compiler arguments from the project file. Code completion, diagnostics, hover and go-to-definition work with **no `Package.swift`, no SourceKit-LSP settings and no `.build` folder** in the workspace, and without the Swift extension.
@@ -115,6 +115,10 @@ User-facing commands (palette and programmatic):
 | `vsxcode.createFromXcodeprojWithOptions` | Generate Package.swift with QuickPick config selection; the same holds |
 | `vsxcode.restartLanguageServer` | Restart the language server that serves the workspace (VSXcode's own, or with file-based language support the Swift extension's) |
 | `vsxcode.generateBuildTasks` | Interactive build-task configuration wizard |
+| `vsxcode.syncProjectFiles` | Catch the project file up with Swift files and Core Data models added, removed, renamed or moved while no window watched; adds what the project doesn't list (activation repairs but adds nothing) |
+| `vsxcode.removeGeneratedPackageFiles` | Move a workspace off file-based language support: delete the generated `Package.swift` and VSXcode's settings block, then reload (refuses beside a project generated from a Swift package, with unsaved files, on an older toolchain) |
+| `vsxcode.turnOffSwiftExtensionServer` | Where a root `Package.swift` of the user's own makes the Swift extension answer beside VSXcode: turn that extension's server off in this workspace, after a question |
+| `vsxcode.turnOnSwiftExtensionServer` | Undo `vsxcode.turnOffSwiftExtensionServer` |
 | `vsxcode.sidebar.changeProject` | Select a different `.xcodeproj` |
 | `vsxcode.sidebar.changeTarget` | Select a different target within current project |
 | `vsxcode.sidebar.changeScheme` | Select a different scheme |
@@ -183,7 +187,7 @@ A project in Xcode 27.2's JSON format keeps its structure in `<project>.xcodepro
 1. Run `xcrun xcprojformatter --update <project>.xcodeproj` to put the file back in Xcode's canonical layout. The formatter checks only the file's shape: it succeeds on a file Xcode refuses to open, such as one with a reference that names nothing.
 2. Run `xcodebuild -list -project <project>.xcodeproj` and read its message, not just its exit code. `Unable to read project` means the edit broke the file — fix it before going on. `Could not resolve package dependencies` is about the project's packages, not the edit.
 
-Don't check an edit with `xcodebuild -convert-project`: it converts the project to the other format in place. VSXcode picks up a saved edit like any other project-file change — the generated `Package.swift` is regenerated and the sidebar refreshes.
+Don't check an edit with `xcodebuild -convert-project`: it converts the project to the other format in place. VSXcode picks up a saved edit like any other project-file change — the language support's build graph and the sidebar refresh, and with file-based language support the generated `Package.swift` is regenerated too.
 
 Never leave both `project.pbxproj` and `project.xcproj` in the bundle: Xcode refuses to open it ("has multiple project definition files"). Switch formats in Xcode, which replaces one file with the other, rather than writing the other file by hand.
 
@@ -201,7 +205,7 @@ Before doing one of these manually, check the table:
 | Run tests | Use the Testing sidebar (or task `xcode-build` / `test`) |
 | Switch simulator/device | Run command `vsxcode.sidebar.selectSimulator` |
 | Switch scheme | Run command `vsxcode.sidebar.changeScheme` |
-| Update Package.swift to reflect a project-file change | Do nothing — the watcher regenerates the generated manifest automatically (one without the header is the user's own, and VSXcode never changes it unasked) |
+| Update Package.swift to reflect a project-file change | Do nothing — with file-based language support the watcher regenerates the generated manifest automatically (one without the header is the user's own, and VSXcode never changes it unasked); otherwise there is no generated manifest, and the build graph refreshes by itself |
 | Add a Swift file to a target | Just create the file in the right directory — the project file is updated automatically |
 | Add or remove a Core Data model | Just create or delete the `.xcdatamodeld` bundle — the project file (all five pbxproj structures, or the JSON `version-group`) is updated automatically |
 | Check an edit to `project.xcproj` | `xcrun xcprojformatter --update <project>.xcodeproj`, then `xcodebuild -list -project <project>.xcodeproj` (see [Editing the project file](#editing-the-project-file)) |
