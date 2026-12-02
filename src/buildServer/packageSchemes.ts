@@ -1,7 +1,6 @@
 // No vscode import: scripts/prepare-check.js runs this in plain Node.
 import * as path from 'path';
 import { readPackageSchemeFiles } from '../parsers/schemes';
-import { REFUSED_SCHEME } from './prepare';
 
 /**
  * Which of a local package's own schemes the editor builds for a file of the package that nothing serves (its tests,
@@ -79,22 +78,16 @@ export function packageSchemeCandidates(schemes: ReadonlyMap<string, ReadonlySet
 /** What a completed build of a package's scheme said: it built, xcodebuild refused the scheme, or it failed otherwise. */
 export type PackageBuildVerdict = 'built' | 'refused' | 'failed';
 
-/** xcodebuild's lines for a scheme it refuses before building: not configured for the action, no such scheme. */
-const REFUSALS: readonly RegExp[] = [
-    /^xcodebuild: error: Scheme .* is not currently configured for the .* action/,
-    /^xcodebuild: error: The (?:project|workspace) named .* does not contain a scheme named /,
-    REFUSED_SCHEME
-];
-
 /**
- * What a completed build said, from its exit code, whether a compiler ran and its output's lines. Refused only where
- * no compiler ran and xcodebuild said one of its refusals: exit 65 is also how a build with a compile error ends.
+ * What a completed build said, from its last try (`BuildOutcome`): its exit code, whether a compiler ran, and whether
+ * xcodebuild refused the scheme (`REFUSALS` in `prepare.ts`). Refused only where no compiler ran and xcodebuild said
+ * one of its refusals: exit 65 is also how a build with a compile error ends.
  */
-export function packageBuildVerdict(outcome: { exitCode: number | null; compiled: boolean }, lines: readonly string[]): PackageBuildVerdict {
+export function packageBuildVerdict(outcome: { exitCode: number | null; compiled: boolean; refused: boolean }): PackageBuildVerdict {
     if (outcome.exitCode === 0) {
         return 'built';
     }
-    if (!outcome.compiled && outcome.exitCode !== null && lines.some((line) => REFUSALS.some((refusal) => refusal.test(line.trim())))) {
+    if (!outcome.compiled && outcome.exitCode !== null && outcome.refused) {
         return 'refused';
     }
     return 'failed';

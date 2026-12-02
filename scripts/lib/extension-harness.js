@@ -67,6 +67,9 @@
  * `streamSteps` steps over the same time, to the file the command names after `-resultStreamPath`, as xcodebuild writes
  * its stream; each step is recorded (`stream step`), and the answered process's exit (`answered exit`). An item added to
  * the tree during a run is recorded (`test item added`), and a failure's messages with the line each is placed at.
+ * With `languageClient.editorBuildOutput: [{ lines, exitCode }, …]`, each of the editor's builds (a command line holding
+ * `VSXCODE_EDITOR_BUILD=YES`) prints the next answer's lines and ends with its exit code instead of running, in turn;
+ * one past the last answer prints a line that says so and ends with exit 1.
  *
  * Settings: `getConfiguration(…).get` gives the value the fixture's `.vscode/settings.json` holds, else the fallback;
  * an `update` is recorded with its value, or as a removal, with its target (`workspace`, `user` or `folder`), with
@@ -584,6 +587,7 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
     const childProcess = require('child_process');
     const spawnProcess = childProcess.spawn;
     const answeredTestRun = languageClient && languageClient.testRunOutput;
+    const editorBuildAnswers = languageClient && Array.isArray(languageClient.editorBuildOutput) ? [...languageClient.editorBuildOutput] : undefined;
     childProcess.spawn = function (command, args, ...rest) {
         // `-c` anywhere among the options: VSXcode's own background commands run `zsh -f -c`, the tasks `zsh -c`.
         const at = command === '/bin/zsh' && Array.isArray(args) ? args.indexOf('-c') : -1;
@@ -592,6 +596,12 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
             // With the Xcode it is to run under, when its environment names one.
             const environment = rest[0] && typeof rest[0] === 'object' ? rest[0].env : undefined;
             record('shell', { commandLine: line, developerDir: environment ? environment.DEVELOPER_DIR : undefined });
+            if (editorBuildAnswers && /\bVSXCODE_EDITOR_BUILD=YES\b/.test(line)) {
+                // An editor build answered by the check: its lines, then its exit code; nothing is built.
+                const answer = editorBuildAnswers.shift() || { lines: ['xcodebuild: error: the check gave this build no answer'], exitCode: 1 };
+                const script = [...answer.lines.map((text) => `printf '%s\\n' '${text.replace(/'/g, "'\\''")}'`), `exit ${answer.exitCode}`].join('; ');
+                return spawnProcess.call(this, '/bin/sh', ['-c', script], ...rest);
+            }
             if (answeredTestRun && /\bxcodebuild\b/.test(line) && /\s(test|test-without-building)(\s|$)/.test(line)) {
                 // A test run answered by recorded console lines over the given time: nothing boots, builds or opens a window.
                 // The console's lines over `linesMs` (all the run's time unless given), and the process lives the run's whole time.

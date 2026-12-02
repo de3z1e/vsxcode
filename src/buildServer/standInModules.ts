@@ -100,7 +100,10 @@ export interface StandIns {
     prepare(asked: readonly string[], targets: () => readonly StandInTarget[]): Promise<boolean>;
     /** Something of the user's begins: an emit under way is stopped; resolves once its process is gone. */
     yield(): Promise<void>;
-    /** Something of the user's ended: whether SourceKit-LSP is to be asked to prepare again, for what a look left. */
+    /**
+     * Something of the user's ended: whether SourceKit-LSP is to be asked to prepare again, for what a look left unmade
+     * (skipped, or its emit stopped by a build's start) and no look has made since. Answers true once for that.
+     */
     userEnded(): boolean;
     /** Ends an emit under way and resolves once its process is gone; nothing is made afterwards. */
     stop(): Promise<void>;
@@ -145,11 +148,14 @@ function isRunning(processId: number): boolean {
 }
 
 /**
- * One argument as a line of a compiler response file: a backslash before every character but letters, digits and
- * `/._-=:@+,`. In double quotes instead a single quote in a path is lost.
+ * One argument as a line of a compiler response file: a backslash before each ASCII character but letters, digits and
+ * `/._-=:@+,`, and before each separator and control character, all taken as whole code points; every other character
+ * as it is. The reader goes by characters as Swift counts them, so a backslash before a combining mark would join it
+ * and keep it from its letter (measured: a decomposed `Ü` then names no file). In double quotes instead a single quote
+ * in a path is lost.
  */
 export function responseFileArgument(argument: string): string {
-    return argument.length === 0 ? '""' : argument.replace(/([^A-Za-z0-9/._\-=:@+,])/g, '\\$1');
+    return argument.length === 0 ? '""' : argument.replace(/([^A-Za-z0-9/._\-=:@+,\u{80}-\u{10FFFF}]|[\p{Z}\p{Cc}])/gu, '\\$1');
 }
 
 function entriesOf(folder: string): string[] {
@@ -287,7 +293,11 @@ export function createStandIns(options: StandInOptions): StandIns {
     let epoch = 0;
     /** Emits that gave no module, by folder and target, with what they were made from: not run again while that holds. */
     const inVain = new Map<string, string>();
-    let leftUnmade = false;
+    /**
+     * Targets a look left unmade, by folder and target: skipped because nothing could be made then, or their emit stopped
+     * by a build's start. Each goes once a look makes it, finds it current or needing none, or gives it up.
+     */
+    const leftUnmade = new Set<string>();
     let stopped = false;
     let emitting: { controller: AbortController; done: Promise<void> } | undefined;
     let looks: Promise<unknown> = Promise.resolve();
@@ -392,7 +402,8 @@ export function createStandIns(options: StandInOptions): StandIns {
             .then((result) => ({ ...result, error: output.split('\n').find((line) => /\berror: /.test(line))?.trim() }));
     });
 
-    const make = async (target: StandInTarget, from: string, reason: string): Promise<void> => {
+    /** Makes a target's module: made, stopped by a build's start or the end of the support, or none. */
+    const make = async (target: StandInTarget, from: string, reason: string): Promise<'made' | 'stopped' | 'none'> => {
         const folder = folderFor(target.productsFolder);
         let staging: string;
         try {
@@ -402,8 +413,9 @@ export function createStandIns(options: StandInOptions): StandIns {
         } catch (error) {
             options.log(`[stand-in] no module for ${target.name}: ${(error as { message?: string }).message || String(error)}`);
             inVain.set(keyOf(target), from);
-            return;
+            return 'none';
         }
+        let outcome: 'made' | 'stopped' | 'none' = 'none';
         const modulePath = path.join(staging, `${target.moduleName}${MODULE_SUFFIX}`);
         const responseFile = path.join(staging, 'arguments.resp');
         const controller = new AbortController();
@@ -434,8 +446,9 @@ export function createStandIns(options: StandInOptions): StandIns {
                 inVain.set(keyOf(target), from);
                 options.log(`[stand-in] no module for ${target.name}: the emit was stopped after ${took}`);
             } else if (controller.signal.aborted || stopped) {
-                // Not remembered: the look after the build runs it.
+                // Not remembered: the look after the build runs it, and after a build of the user's SourceKit-LSP is asked again.
                 options.log(`[stand-in] the module for ${target.name} was not finished after ${took}: ${stopped ? 'the language support stopped' : 'a build started'}`);
+                outcome = 'stopped';
             } else if (result.exitCode === 0 && fs.existsSync(modulePath)) {
                 fs.rmSync(responseFile, { force: true });
                 // What the module in place was made from goes before anything is moved, and what this one was made from
@@ -451,6 +464,7 @@ export function createStandIns(options: StandInOptions): StandIns {
                 fs.writeFileSync(madeFromOf(target), from);
                 inVain.delete(keyOf(target));
                 options.log(`[stand-in] made a module for ${target.name} in ${took}`);
+                outcome = 'made';
             } else {
                 inVain.set(keyOf(target), from);
                 options.log(`[stand-in] no module for ${target.name}: the compiler ended with exit ${result.exitCode ?? 'unknown'} after ${took}${result.error ? `: ${result.error}` : ''}`);
@@ -464,12 +478,13 @@ export function createStandIns(options: StandInOptions): StandIns {
                 // Left for the start of a later window, which removes the staging folders of processes that are gone.
             }
         }
+        return outcome;
     };
 
     const look = async (asked: readonly string[], targets: () => readonly StandInTarget[]): Promise<boolean> => {
         // From what the window holds: after a build that delivered its modules nothing is waited for or looked up.
         if (stopped || (!compilesNothing() && !anyMissing())) {
-            leftUnmade = false;
+            leftUnmade.clear();
             return false;
         }
         try {
@@ -544,6 +559,9 @@ export function createStandIns(options: StandInOptions): StandIns {
                 return;
             }
             const needed = needs(target);
+            if (!needed) {
+                leftUnmade.delete(keyOf(target));
+            }
             for (const dependency of needed ? dependenciesOf(target) : target.dependencies) {
                 walk(dependency);
             }
@@ -562,19 +580,26 @@ export function createStandIns(options: StandInOptions): StandIns {
             if (stopped) {
                 break;
             }
+            const key = keyOf(target);
             const from = madeFrom(target, dependenciesOf(target), byName, listings);
-            if (isCurrent(target, from) || inVain.get(keyOf(target)) === from) {
+            if (isCurrent(target, from) || inVain.get(key) === from) {
+                leftUnmade.delete(key);
                 continue;
             }
             if (!options.mayMake()) {
                 left = true;
+                leftUnmade.add(key);
                 continue;
             }
-            await make(target, from, isMissing(target.productsFolder, target.name)
+            const outcome = await make(target, from, isMissing(target.productsFolder, target.name)
                 ? 'the build tried the target and delivered no module'
                 : 'builds compile nothing, and the products folder holds no module of it');
+            if (outcome === 'stopped') {
+                leftUnmade.add(key);
+            } else {
+                leftUnmade.delete(key);
+            }
         }
-        leftUnmade = left;
         return left;
     };
 
@@ -700,7 +725,12 @@ export function createStandIns(options: StandInOptions): StandIns {
         },
         yield: yieldEmit,
         userEnded(): boolean {
-            return leftUnmade && !stopped && options.mayMake();
+            if (leftUnmade.size === 0 || stopped || !options.mayMake()) {
+                return false;
+            }
+            // Asked once: a target no later look walks is not asked for at every end of the user's builds.
+            leftUnmade.clear();
+            return true;
         },
         stop(): Promise<void> {
             stopped = true;

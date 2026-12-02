@@ -714,6 +714,8 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             }
             lookAtFront();
         },
+        // A change made a listing's answer stale: the next listing starts at the look its end brings.
+        abandoned: () => lookAtFront(),
         log
     });
     const packageSchemes = createPackageSchemes({ user: userName, key: pathKey, log });
@@ -1025,14 +1027,15 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         owedRefresh = reason;
         return Promise.resolve();
     };
-    // Set with the look-again messages: what a look left unmade while a build of the user's ran is asked for again.
+    // Set with the look-again messages: what a look left unmade, and no look has made since, is asked for again.
     let prepareAgain: (line: string) => void = () => undefined;
     /**
      * Reads one build's output for the Swift driver's lines. When the build has ended they are filed with what VSXcode
      * translated for each target when the build began, and a record they changed is served with the next refresh.
      */
     const buildOutput = (command: BackgroundBuild): BuildOutput => {
-        const reader = createDriverReader();
+        // Each try of the build is read on its own: the lines filed and the errors said are its last try's.
+        let reader = createDriverReader();
         const fingerprints = new Map(translated.map((target) => [target.name, translationFingerprint(target)]));
         const selection = options.selection();
         const targetsAtStart = standInTargets;
@@ -1043,20 +1046,19 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         // A module of VSXcode's is never made beside a build: one being made is stopped. The selection's number tells
         // at the end whether another scheme was selected meanwhile.
         const epoch = standIns.buildStarting();
-        // A package's scheme: the start of what it printed, where xcodebuild says that it refuses the scheme.
+        // A package's scheme: judged at the end by what its last try said.
         const forPackage = forBuild?.file !== undefined;
-        let head = '';
         return {
             write: (bytes) => {
                 reader.write(bytes);
-                if (forPackage && head.length < 65536) {
-                    head += bytes.toString('utf8');
-                }
+            },
+            nextTry: () => {
+                reader = createDriverReader();
             },
             ended: (outcome: BuildOutcome) => {
                 if (forPackage && !outcome.stopped) {
                     // Before the look queued below: it judges the scheme by this.
-                    verdicts.set(command.commandLine, packageBuildVerdict(outcome, head.split('\n')));
+                    verdicts.set(command.commandLine, packageBuildVerdict(outcome));
                 }
                 if (!stopped && selection && reader.blocks.length > 0) {
                     // Kept: a look at what the build left waits for its lines to be filed and served.
@@ -1184,7 +1186,7 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             preparing.userEnded();
             lookAtFront();
             if (standIns.userEnded()) {
-                prepareAgain("[language] a module Xcode's build did not deliver was left unmade while a build of yours ran: SourceKit-LSP is asked to prepare again");
+                prepareAgain("[language] a module Xcode's build did not deliver is still to be made: SourceKit-LSP is asked to prepare again");
             }
         }
     });

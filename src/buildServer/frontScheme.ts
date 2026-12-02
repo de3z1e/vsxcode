@@ -32,6 +32,8 @@ export interface FrontSchemeOptions {
     dependencies(): ReadonlyMap<string, readonly string[]>;
     /** A listing answered: the scheme it was for. */
     learnt(scheme: string): void;
+    /** A listing whose answer a change made stale has ended, its process gone: the front is to be looked at again. */
+    abandoned?(): void;
     log(message: string): void;
 }
 
@@ -54,9 +56,16 @@ export interface FrontScheme {
     schemeFor(target: string, selected: string): string | undefined;
     /** Starts the selected scheme's listing where it is needed and may start. */
     want(selected: string): void;
-    /** Something changed that can change what the schemes list: everything is asked anew, the old answers deciding meanwhile. */
+    /**
+     * Something changed that can change what the schemes list: everything is asked anew, the old answers deciding
+     * meanwhile. A listing under way runs to its end, its answer dropped, and `abandoned` follows: such changes come
+     * in bursts (a checkout, a sync's writes), and a stop for each would start and kill one listing each.
+     */
     askAnew(): void;
-    /** Another scheme is selected: everything known is forgotten. */
+    /**
+     * Another scheme is selected: everything known is forgotten, and a listing under way is stopped; `abandoned`
+     * follows once its process is gone.
+     */
     forget(): void;
     /** A build of the editor's ended well: listings that failed may be asked again (packages that could not be fetched may be now). */
     buildSucceeded(): void;
@@ -174,10 +183,22 @@ export function createFrontScheme(options: FrontSchemeOptions): FrontScheme {
         const controller = new AbortController();
         const at = epoch;
         const began = Date.now();
+        /** A change made the answer stale: once the listing's process is gone, the next look asks anew. */
+        const abandoned = (): void => {
+            if (stopped || at === epoch) {
+                return;
+            }
+            try {
+                options.abandoned?.();
+            } catch {
+                // The owner's to handle: the listing's end is taken in all the same.
+            }
+        };
         const done = options.list(scheme, action, controller.signal).then((run) => {
             running = undefined;
             release();
             if (stopped || at !== epoch) {
+                abandoned();
                 return;
             }
             if (take(scheme, action, run)) {
@@ -190,6 +211,7 @@ export function createFrontScheme(options: FrontSchemeOptions): FrontScheme {
         }, () => {
             running = undefined;
             release();
+            abandoned();
         });
         running = { controller, done };
     };
@@ -270,6 +292,8 @@ export function createFrontScheme(options: FrontSchemeOptions): FrontScheme {
             epoch += 1;
             known.clear();
             droppedPairs.clear();
+            // What it lists is another scheme's: no answer is waited for.
+            running?.controller.abort();
         },
         buildSucceeded(): void {
             for (const state of known.values()) {

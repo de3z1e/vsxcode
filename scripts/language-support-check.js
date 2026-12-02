@@ -1758,6 +1758,28 @@ function schemeNotBuiltForTesting() {
     report(fromXcode.includes('VSXcodeCheckMain') && fromXcode.includes('VSXcodeCheckKit') && !fromXcode.includes('VSXcodeCheckTests'),
         "its modules come from that build: the targets it compiled have Xcode's arguments, the tests none", fromXcode.join(', '));
     report(fs.existsSync(editorBuildStampPath(root, FIXTURE_SCHEME, 'simulator')), 'and it leaves the stamp');
+
+    // A second window, its builds answered: refused for testing, then the packages unresolved twice. Each try is read
+    // on its own, so the end says the last try's error lines alone. Without the stamp the request brings a build.
+    fs.rmSync(editorBuildStampPath(root, FIXTURE_SCHEME, 'simulator'), { force: true });
+    const answers = [
+        { lines: [`xcodebuild: error: Failed to build project VSXcodeCheck with scheme ${FIXTURE_SCHEME}.: Scheme "${FIXTURE_SCHEME}" is not configured for testing.`], exitCode: 70 },
+        { lines: ['xcodebuild: error: Could not resolve package dependencies:', '  the second try: error: offline'], exitCode: 74 },
+        { lines: ['xcodebuild: error: Could not resolve package dependencies:', '  the third try: error: offline'], exitCode: 74 }
+    ];
+    const [retried] = runSteps(workspace, [{ kind: 'activate', untilLog: 'background build ended', timeoutMs: 300000 }],
+        { timeoutMs: 420000, languageClient: { prepareAtStart: 1, editorBuildOutput: answers } });
+    noCrash([retried], 'a build tried three times');
+    const tries = shells(retried).filter((line) => /\bVSXCODE_EDITOR_BUILD=YES\b/.test(line));
+    const said = retried.log || [];
+    report(tries.length === 3 && / build-for-testing 2>&1$/.test(tries[0]) && / build 2>&1$/.test(tries[1]) && !/-skipPackageUpdates/.test(tries[1])
+        && / -skipPackageUpdates build 2>&1$/.test(tries[2]),
+        'refused for testing, then the packages unresolved: build-for-testing, build, then build once more without updating them', tries.map((line) => line.split(' ').slice(-3).join(' ')).join(' | '));
+    report(said.filter((line) => /cannot be built for testing/.test(line)).length === 1 && said.filter((line) => /packages could not be fetched/.test(line)).length === 1,
+        'each second try is said once');
+    const ended = said.filter((line) => /background build ended/.test(line));
+    report(ended.length === 1 && /background build ended: exit 74 after [\d.]+ s: xcodebuild: error: Could not resolve package dependencies: \| the third try: error: offline$/.test(ended[0]),
+        "the end says exit 74 and the last try's error lines alone", (ended[0] || '').replace(/^.*\[language\] /, ''));
 }
 
 // ── The sources Xcode generates ──

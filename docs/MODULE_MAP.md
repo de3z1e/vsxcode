@@ -150,7 +150,8 @@ src/
 │   │                              while the output is current or when an earlier build left its stamp; a build
 │   │                              that runs to its end, also across a build of the user's, when nothing is
 │   │                              built yet), when a build is owed, the two second tries (`build` for a scheme
-│   │                              refused for testing, once more without updating the packages), the stamp,
+│   │                              refused for testing, once more without updating the packages), each try read
+│   │                              on its own (REFUSALS, xcodebuild's refusals; the reader's nextTry), the stamp,
 │   │                              the bound for builds that change the workspace themselves, the wait before
 │   │                              the first build for the stored selection to be checked, and the command the
 │   │                              output was built by;
@@ -158,8 +159,9 @@ src/
 │   │                              task is stopped (or with the
 │   │                              signal its caller names), hands on what it prints and resolves once its
 │   │                              process is gone; a failed build's first error
-│   │                              lines in the log; unregisterApps, which takes what a Mac build registered out
-│   │                              of the system's registry; a build's reader is told how the build ended, and
+│   │                              lines of its last try in the log; unregisterApps, which takes what a Mac build
+│   │                              registered out of the system's registry; a build's reader is told how the build
+│   │                              ended, its last try's exit code, compiler run and refusal included, and
 │   │                              `current` says that the output is current with no build running (no vscode
 │   │                              import)
 │   ├── sharedSources.ts         — a source file that several targets hold, listed under one of them in the
@@ -171,11 +173,13 @@ src/
 │   │                              minimum, SwiftPM's arguments for a manifest (no vscode import)
 │   ├── packageSchemes.ts        — a local package's own schemes for a file of it that nothing serves: the package a
 │   │                              file lies in, the candidates in order, what a build of one said (built, refused,
-│   │                              failed), the drops per file and the lines said once (no vscode import)
+│   │                              failed, from its last try's outcome), the drops per file and the lines said once
+│   │                              (no vscode import)
 │   ├── frontScheme.ts           — which scheme the editor builds for the file in front: the selected one, or one
 │   │                              that builds a target it does not, by xcodebuild's own listing of a scheme's
 │   │                              targets, asked one at a time and kept until something that can change it
-│   │                              changes; the dwell (no vscode import)
+│   │                              changes; a listing made stale brings the next look once it has ended (another
+│   │                              selected scheme stops it); the dwell (no vscode import)
 │   ├── standInModules.ts        — the modules VSXcode asks the compiler for where the products folder holds none
 │   │                              of a target: which targets a build tried and left without one, the look a
 │   │                              prepare request brings (the asked targets' dependencies, dependencies first),

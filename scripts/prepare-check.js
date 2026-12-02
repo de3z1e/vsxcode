@@ -212,10 +212,15 @@ function coordinator({ stamped = false, stamps = new Set(), lateReportMs = 0, re
         // that fails when it is asked for, `'failing at the end'` one that fails when told that the build has ended.
         output: reads ? () => {
             if (reads === 'failing') { throw new Error('no reader'); }
-            const read = { reader: createDriverReader(), ended: 0 };
+            const read = { reader: createDriverReader(), ended: 0, tries: 0 };
             state.readers.push(read);
             return {
                 write: (bytes) => read.reader.write(bytes),
+                // A second try begins: read on its own, as the language support's reader does.
+                nextTry: () => {
+                    read.tries += 1;
+                    read.reader = createDriverReader();
+                },
                 ended: (outcome) => {
                     read.ended += 1;
                     read.outcome = outcome;
@@ -1298,18 +1303,25 @@ async function checkCoordinator() {
 }
 
 /** The decision of which scheme the editor builds for the file in front (src/buildServer/frontScheme.ts), with a listing the check stands in for. */
-function frontFixture({ files = new Map(), dependencies = new Map() } = {}) {
-    const state = { calls: [], learnt: [], log: [], mayList: true };
+function frontFixture({ files = new Map(), dependencies = new Map(), holdAbort = false } = {}) {
+    const state = { calls: [], learnt: [], log: [], mayList: true, abandoned: 0 };
     const front = createFrontScheme({
         list: (scheme, action, signal) => new Promise((resolve) => {
             const call = { scheme, action, aborted: false, answer: (run) => resolve(run) };
-            signal.addEventListener('abort', () => { call.aborted = true; resolve({ exitCode: null, output: '', stopped: true }); });
+            // With `holdAbort` a stopped listing's process stays until the check answers for it.
+            signal.addEventListener('abort', () => {
+                call.aborted = true;
+                if (!holdAbort) {
+                    resolve({ exitCode: null, output: '', stopped: true });
+                }
+            });
             state.calls.push(call);
         }),
         mayList: () => state.mayList,
         schemeFiles: () => files,
         dependencies: () => dependencies,
         learnt: (scheme) => state.learnt.push(scheme),
+        abandoned: () => { state.abandoned += 1; },
         log: (message) => state.log.push(message)
     });
     const asked = () => state.calls.map((call) => `${call.scheme} ${call.action}`);
@@ -1442,6 +1454,55 @@ async function checkFrontScheme() {
         front.want('Main');
         front.schemeFor('Far', 'Main');
         report(state.calls.length === 2, 'and nothing is listed after it');
+    }
+    {
+        // Changes of the schemes while a listing runs: they come in bursts, so it runs to its end, which brings the next look.
+        const { state, front } = frontFixture({ dependencies });
+        front.want('Main');
+        front.askAnew();
+        front.askAnew();
+        front.askAnew();
+        front.want('Main');
+        report(state.calls.length === 1 && !state.calls[0].aborted && front.listing && state.abandoned === 0,
+            'changes of the schemes while a listing runs: it is not stopped, and no second listing starts beside it');
+        state.calls[0].answer(listingOf(['Main']));
+        await ticks();
+        report(state.abandoned === 1 && state.learnt.length === 0 && front.selectedTargets('Main') === undefined,
+            'its answer, made stale, is not taken, and its end brings one look however many changes came', `${state.abandoned} look(s)`);
+        front.want('Main');
+        state.calls[1]?.answer(listingOf(['Main']));
+        await ticks();
+        report(state.calls.length === 2 && state.abandoned === 1 && same([...(front.selectedTargets('Main') || [])].sort(), ['Kit', 'Main']),
+            'that look starts the next listing, whose answer is taken', `${state.calls.length} listing(s)`);
+        await front.stop();
+    }
+    {
+        // Another scheme selected while a listing runs: it is stopped, and the look follows once its process is gone.
+        const { state, front } = frontFixture({ dependencies, holdAbort: true });
+        front.want('Main');
+        front.forget();
+        await ticks();
+        report(state.calls[0].aborted && front.listing && state.abandoned === 0, 'another scheme selected while a listing runs: it is stopped, and nothing follows while its process is there');
+        state.calls[0].answer({ exitCode: null, output: '', stopped: true });
+        await ticks();
+        front.want('Other');
+        report(state.abandoned === 1 && state.learnt.length === 0 && state.calls.length === 2 && state.calls[1].scheme === 'Other',
+            "once it is gone one look follows, which starts the new scheme's listing", state.calls.map((call) => call.scheme).join(' | '));
+        const stopping = front.stop();
+        state.calls[1].answer({ exitCode: null, output: '', stopped: true });
+        await stopping;
+    }
+    {
+        // A stale listing that ends after the stop.
+        const { state, front } = frontFixture({ dependencies, holdAbort: true });
+        front.want('Main');
+        front.askAnew();
+        const stopping = watch(front.stop());
+        await ticks();
+        report(!stopping.done && state.calls[0].aborted, 'the stop ends a stale listing and waits for its process');
+        state.calls[0].answer({ exitCode: null, output: '', stopped: true });
+        await ticks();
+        report(stopping.done && state.abandoned === 0, 'and once it is gone nothing follows');
     }
     {
         // Candidates: the scheme of the target's name first, then the files' in the order of their names, the selected one never.
@@ -1900,6 +1961,61 @@ async function checkWhatABuildSays() {
         const told = state.readers[0].outcome;
         report(ready.done && told !== undefined && told.stopped === true, 'a stopped build: told that it was stopped', JSON.stringify(told));
     }
+    {
+        // Each try read on its own: refused for testing, then the packages unresolved twice.
+        const { state, prepare } = coordinator({ reads: true });
+        watch(prepare.prepare());
+        await ticks();
+        state.builds[0].print(REFUSED_FOR_TESTING);
+        state.builds[0].end(70);
+        await ticks();
+        state.builds[1].print('xcodebuild: error: Could not resolve package dependencies:\n  the second try: error: offline\n');
+        state.builds[1].end(74);
+        await ticks();
+        state.builds[2].print('xcodebuild: error: Could not resolve package dependencies:\n  the third try: error: offline\n');
+        state.builds[2].end(74);
+        await ticks();
+        const read = state.readers[0];
+        const ended = state.log.filter((line) => /background build ended/.test(line));
+        report(state.builds.length === 3 && read.tries === 2 && read.ended === 1 && same(Object.entries(read.outcome || {}).sort(), [['compiled', false], ['exitCode', 74], ['refused', false], ['stopped', false]]),
+            "before each second try the reader is told so; at the end, once, the last try's outcome: not refused, though the first try was", `${read.tries} try(ies), ${JSON.stringify(read.outcome)}`);
+        report(ended.length === 1 && / exit 74 after [\d.]+ s: xcodebuild: error: Could not resolve package dependencies: \| the third try: error: offline$/.test(ended[0]),
+            "the end says the last try's error lines alone", ended[0]);
+    }
+    {
+        // Refused for both actions: the last try is refused too.
+        const { state, prepare } = coordinator({ reads: true });
+        watch(prepare.prepare());
+        await ticks();
+        state.builds[0].print(NOTHING_TO_TEST);
+        state.builds[0].end(70);
+        await ticks();
+        state.builds[1].print(NOTHING_TO_TEST);
+        state.builds[1].end(70);
+        await ticks();
+        const read = state.readers[0];
+        report(state.builds.length === 2 && read.tries === 1 && read.outcome?.refused === true && read.outcome?.exitCode === 70,
+            'refused for both actions: the outcome says refused', JSON.stringify(read.outcome));
+    }
+    {
+        // Each of xcodebuild's refusals in a single try, a line ended or not; an error that is none.
+        const single = async (text, exitCode) => {
+            const { state, prepare } = coordinator({ reads: true });
+            watch(prepare.prepare());
+            await ticks();
+            state.builds[0].print(text);
+            state.builds[0].end(exitCode);
+            await ticks();
+            return { builds: state.builds.length, outcome: state.readers[0].outcome };
+        };
+        const notConfigured = await single('xcodebuild: error: Scheme Checks is not currently configured for the build-for-testing action.\n', 66);
+        const noScheme = await single('note: something\n  xcodebuild: error: The project named "App" does not contain a scheme named "Checks". The "-list" option can be used.\n', 65);
+        const unended = await single('xcodebuild: error: Scheme Checks is not currently configured for the build action.', 66);
+        const noDevice = await single('xcodebuild: error: Unable to find a device matching the provided destination specifier:\n', 70);
+        report(notConfigured.builds === 1 && notConfigured.outcome?.refused === true && noScheme.outcome?.refused === true && unended.outcome?.refused === true,
+            "not configured for the action, no such scheme (its line indented), and a last line without its end: each is xcodebuild's refusal", JSON.stringify([notConfigured.outcome, noScheme.outcome, unended.outcome]));
+        report(noDevice.builds === 1 && noDevice.outcome?.refused === false, 'a simulator that is no longer there is no refusal, and is not tried again', JSON.stringify(noDevice.outcome));
+    }
 }
 
 /**
@@ -1981,6 +2097,26 @@ function standInsFixture({ limitMs, auto = 'module' } = {}) {
 
 async function checkStandIns() {
     console.log("a module Xcode's build did not deliver");
+    {
+        // A response file's line: a backslash before each ASCII character outside the safe set and each separator and
+        // control character, taken as whole code points; every other character as it is.
+        const unescaped = (line) => line.replace(/\\([\s\S])/gu, '$1');
+        const survives = (line) => Buffer.from(line, 'utf8').toString('utf8') === line;
+        const cp = (...points) => String.fromCodePoint(...points);
+        const rocket = '/w/' + cp(0x1f680) + 'App/Foo.swift';
+        report(responseFileArgument(rocket) === rocket && survives(responseFileArgument(rocket)), 'a character outside the BMP stays whole: no lone surrogate, nothing in front of it', JSON.stringify(responseFileArgument(rocket)));
+        const decomposed = '/w/U' + cp(0x308) + 'ber/Foo.swift';
+        report(responseFileArgument(decomposed) === decomposed, 'a combining mark stays as it is: a backslash would join it and keep it from its letter', JSON.stringify(responseFileArgument(decomposed)));
+        const escapedOnes = [['a b', 'a\\ b'], ["it's", "it\\'s"], ['a\tb', 'a\\\tb'], ...[0xa0, 0x85, 0x2028, 0x3000].map((point) => ['a' + cp(point) + 'b', 'a\\' + cp(point) + 'b'])];
+        report(escapedOnes.every(([text, expected]) => responseFileArgument(text) === expected),
+            'a space, a quote, a tab, a no-break space, a next-line control, a line separator and an ideographic space are each escaped', escapedOnes.map(([text]) => JSON.stringify(responseFileArgument(text))).join(' '));
+        const kept = ['Zero' + cp(0x200b) + 'Width', 'Bom' + cp(0xfeff) + 'Mark'];
+        report(kept.every((text) => responseFileArgument(text) === text), 'format characters (U+200B, U+FEFF) stay as they are: the reader splits on whitespace alone');
+        const names = [cp(0x1f680) + 'App', 'U' + cp(0x308) + 'ber', 'No' + cp(0xa0) + 'Break', "it's dir", ...kept, 'Next' + cp(0x85) + 'Line', 'Line' + cp(0x2028) + 'Sep',
+            'Wide' + cp(0x3000) + 'Space', "x'" + cp(0x308) + 'y', 'x ' + cp(0x308) + 'y'].map((name) => `/w/${name}/Foo.swift`);
+        report(names.length === 11 && names.every((name) => survives(responseFileArgument(name)) && unescaped(responseFileArgument(name)) === name),
+            "the eleven folder names swiftc was measured to read this way come back as they were, a backslash taking the next character");
+    }
     const fixtures = [];
     const fixture = (options) => { const made = standInsFixture(options); fixtures.push(made); return made; };
     // How a build ended: one in which a compiler ran, one that failed before any did, one that ended well with nothing to compile.
@@ -2118,6 +2254,8 @@ async function checkStandIns() {
                 'once it is gone the yield resolves; its module is not moved into place and its staging folder is removed', f.made().join(', ') || 'nothing in the folder');
             f.state.holdStopped = false;
             f.state.may = true;
+            report(f.standIns.userEnded() === true && f.standIns.userEnded() === false,
+                "an emit the user's build stopped: at that build's end SourceKit-LSP is asked to prepare again, once");
             f.state.auto = 'module';
             await f.standIns.prepare(['Main'], () => all);
             report(same(f.made(), ['Kit']) && f.state.emits.length === 2, 'the next look makes what was left: an emit stopped for a build is run again', f.made().join(', '));
@@ -2130,6 +2268,22 @@ async function checkStandIns() {
             f.standIns.buildStarting();
             await ticks();
             report(f.state.emits.length === 3 && f.state.emits[2].stopAsked && second.done, "an editor build's start stops the emit under way");
+            // The build's targets stay missing (its exit was 65): only what the looks did decides.
+            f.state.auto = 'module';
+            await f.standIns.prepare(['Main'], () => all);
+            report(same(f.made(), ['Kit']) && f.state.emits.length === 4 && f.standIns.userEnded() === false,
+                "the look after that build makes it, and the user's end then asks for nothing", f.made().join(', '));
+            // A stopped emit whose target Xcode delivers since: the look that walks it finds it needs none.
+            f.saved(kit.sources[0]);
+            f.state.auto = null;
+            const third = watch(f.standIns.prepare(['Main'], () => all));
+            await ticks();
+            f.standIns.buildStarting();
+            await ticks();
+            f.deliver('Kit');
+            await f.standIns.prepare(['Main'], () => all);
+            report(third.done && f.state.emits.length === 5 && same(f.made(), []) && f.standIns.userEnded() === false,
+                "a stopped emit whose target Xcode then delivers: the look that walks it drops it, and the user's end asks for nothing", f.made().join(', ') || "none of VSXcode's");
         }
         {
             // One emit at a time, the wait for the build's lines, and the stop.
@@ -2611,14 +2765,13 @@ async function checkPackageSchemes() {
         report(same(packageSchemeCandidates(schemes, path.join('Sources', 'X.swift')), ['Alpha', 'Beta', 'Zed']), 'with no such folder, by name alone');
 
         // What a build said.
-        const verdict = (exitCode, compiled, line = '') => packageBuildVerdict({ exitCode, compiled }, ['note: something', line]);
-        report(verdict(0, true) === 'built' && verdict(0, false) === 'built', 'a build that ended well built');
-        report(verdict(66, false, 'xcodebuild: error: Scheme Checks is not currently configured for the build-for-testing action.') === 'refused'
-            && verdict(65, false, 'xcodebuild: error: The project named "App" does not contain a scheme named "Checks". The "-list" option can be used.') === 'refused'
-            && verdict(70, false, 'xcodebuild: error: Unable to find a destination matching the provided destination specifier:') === 'refused',
-            'refused: not configured for the action, no such scheme, no destination for it, with no compiler run');
-        report(verdict(65, true, 'xcodebuild: error: The project named "App" does not contain a scheme named "Checks".') === 'failed' && verdict(65, false) === 'failed'
-            && verdict(74, false) === 'failed' && verdict(null, false) === 'failed',
+        // Of the build's last try: which lines are refusals is the coordinator's reading (checkWhatABuildSays).
+        const verdict = (exitCode, compiled, refused = false) => packageBuildVerdict({ exitCode, compiled, refused });
+        report(verdict(0, true) === 'built' && verdict(0, false) === 'built' && verdict(0, false, true) === 'built', 'a build that ended well built');
+        report(verdict(66, false, true) === 'refused' && verdict(65, false, true) === 'refused' && verdict(70, false, true) === 'refused',
+            'refused: xcodebuild refused the scheme and no compiler ran');
+        report(verdict(65, true, true) === 'failed' && verdict(65, false) === 'failed' && verdict(74, false) === 'failed' && verdict(null, false) === 'failed'
+            && verdict(null, false, true) === 'failed',
             'failed: a compile error (exit 65 with a compiler run), a failure at planning, packages, a signal');
 
         // The decisions.

@@ -96,19 +96,26 @@ export function runBackgroundBuild(
     });
 }
 
-/** How a build ended: whether it was stopped, its exit code, and whether a compiler ran in it. */
+/**
+ * How a build ended: whether it was stopped, and of its last try (a build can have two more, below) the exit code,
+ * whether a compiler ran in it, and whether xcodebuild refused the scheme there.
+ */
 export interface BuildOutcome {
     stopped: boolean;
     exitCode: number | null;
     compiled: boolean;
+    /** The last try printed one of xcodebuild's refusals (`REFUSALS`). */
+    refused: boolean;
 }
 
 /** What reads one build's output. */
 export interface BuildOutput {
     write(bytes: Buffer): void;
+    /** A second try of the build begins: what is read from here on is that try's alone. */
+    nextTry?(): void;
     /**
-     * The build has ended, and how. Gives the first lines of its output that named an error, and how many driver
-     * lines it printed. What it does in this step is done before open files are asked to look again.
+     * The build has ended, and how. Gives the first lines of its last try's output that named an error, and how many
+     * driver lines it printed. What it does in this step is done before open files are asked to look again.
      */
     ended(outcome: BuildOutcome): { errors: readonly string[]; driverLines: number };
 }
@@ -266,25 +273,47 @@ export async function unregisterApps(recordFile: string): Promise<void> {
  * the scheme: the other action would wait xcodebuild's minute for it again.
  */
 export const REFUSED_SCHEME = /^xcodebuild: error: (?:Failed to build project .* with scheme |Unable to find a destination matching the provided destination specifier)/;
+/** xcodebuild's lines for a scheme it refuses before building: those above, not configured for the action, no such scheme. */
+export const REFUSALS: readonly RegExp[] = [
+    /^xcodebuild: error: Scheme .* is not currently configured for the .* action/,
+    /^xcodebuild: error: The (?:project|workspace) named .* does not contain a scheme named /,
+    REFUSED_SCHEME
+];
 /** A line that says a compiler ran. */
 const COMPILED = /^(SwiftDriver|SwiftEmitModule|SwiftCompile|CompileC) /;
 
-/** Reads a build's output for the two things the coordinator decides by. */
-function watchOutput(): { write(bytes: Buffer): void; compiled: boolean; refusedScheme: boolean } {
+/** Reads one try of a build for what the coordinator decides by, and whether xcodebuild refused the scheme. */
+function watchOutput(): { write(bytes: Buffer): void; end(): void; compiled: boolean; refusedScheme: boolean; refused: boolean } {
     let rest = '';
+    const look = (line: string): void => {
+        if (!seen.compiled && COMPILED.test(line)) {
+            seen.compiled = true;
+            return;
+        }
+        if (!seen.refusedScheme && REFUSED_SCHEME.test(line)) {
+            seen.refusedScheme = true;
+        }
+        if (!seen.refused && REFUSALS.some((refusal) => refusal.test(line.trim()))) {
+            seen.refused = true;
+        }
+    };
     const seen = {
         compiled: false,
         refusedScheme: false,
+        refused: false,
         write(bytes: Buffer): void {
-            // Both patterns are ASCII at a line's start, so a character cut in two changes nothing.
+            // The patterns are ASCII at a line's start, so a character cut in two changes nothing.
             const lines = (rest + bytes.toString('latin1')).split('\n');
             rest = lines.pop() ?? '';
             for (const line of lines) {
-                if (!seen.compiled && COMPILED.test(line)) {
-                    seen.compiled = true;
-                } else if (!seen.refusedScheme && REFUSED_SCHEME.test(line)) {
-                    seen.refusedScheme = true;
-                }
+                look(line);
+            }
+        },
+        /** The try has ended: a last line without its end counts too. */
+        end(): void {
+            if (rest.length > 0) {
+                look(rest);
+                rest = '';
             }
         }
     };
@@ -461,7 +490,7 @@ export function createPrepare(options: PrepareOptions): Prepare {
         } catch {
             environment = undefined;
         }
-        const once = async (commandLine: string): Promise<{ result: BackgroundBuildResult; compiled: boolean; refusedScheme: boolean }> => {
+        const once = async (commandLine: string): Promise<{ result: BackgroundBuildResult; compiled: boolean; refusedScheme: boolean; refused: boolean }> => {
             const seen = watchOutput();
             const take = (bytes: Buffer): void => {
                 seen.write(bytes);
@@ -474,13 +503,14 @@ export function createPrepare(options: PrepareOptions): Prepare {
                 options.log(`[language] background build could not run: ${(error as { message?: string }).message || String(error)}`);
                 result = { exitCode: null, stopped: false };
             }
-            return { result, compiled: seen.compiled, refusedScheme: seen.refusedScheme };
+            seen.end();
+            return { result, compiled: seen.compiled, refusedScheme: seen.refusedScheme, refused: seen.refused };
         };
         /**
          * The build, with its two second tries. A scheme xcodebuild refuses for testing before anything is compiled
          * is built by the Build button's action; where the packages could not be resolved, once more from the cache.
          */
-        const attempt = async (): Promise<{ result: BackgroundBuildResult; compiled: boolean }> => {
+        const attempt = async (): Promise<{ result: BackgroundBuildResult; compiled: boolean; refused: boolean }> => {
             let action: EditorBuildAction = buildOnly.has(command.scheme) ? 'build' : 'build-for-testing';
             let skipPackageUpdates = false;
             let switched = false;
@@ -496,15 +526,21 @@ export function createPrepare(options: PrepareOptions): Prepare {
                 } else {
                     break;
                 }
+                try {
+                    // Each try is read on its own: its error lines, and whether xcodebuild refused it.
+                    reader?.nextTry?.();
+                } catch {
+                    // What reads the output never keeps a build from going on.
+                }
                 last = await once(command.commandLineFor(action, skipPackageUpdates));
             }
             // Kept only once the other action got somewhere: a refusal of both says nothing about testing.
             if (switched && !last.result.stopped && (last.compiled || last.result.exitCode === 0)) {
                 buildOnly.add(command.scheme);
             }
-            return { result: last.result, compiled: last.compiled };
+            return { result: last.result, compiled: last.compiled, refused: last.refused };
         };
-        entry.done = Promise.resolve().then(attempt).then(async ({ result, compiled }) => {
+        entry.done = Promise.resolve().then(attempt).then(async ({ result, compiled, refused }) => {
             if (command.registeredApps) {
                 // Whether the build ran to its end or was stopped: what it registered is not to be the copy the system opens.
                 await takeOutRegistered(command.registeredApps);
@@ -515,7 +551,7 @@ export function createPrepare(options: PrepareOptions): Prepare {
             const took = seconds(Date.now() - startedAt);
             let read: ReturnType<BuildOutput['ended']> | undefined;
             try {
-                read = reader?.ended({ stopped: result.stopped, exitCode: result.exitCode, compiled });
+                read = reader?.ended({ stopped: result.stopped, exitCode: result.exitCode, compiled, refused });
             } catch {
                 read = undefined;
             }
