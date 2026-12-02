@@ -133,7 +133,8 @@ export interface LanguageSupport {
     diskChanged(path: string, kind: 'created' | 'changed' | 'deleted'): void;
     /**
      * Stops a background build, lets a running refresh finish, stops SourceKit-LSP and removes the build server's
-     * folder; resolves once the build's and the server's processes are gone, within the time a closing window gives.
+     * folder; settles once the build's and the server's processes are gone, within the time a closing window gives,
+     * whatever each part came to: a part that failed is rethrown only after the server's process is gone.
      */
     stop(): Promise<void>;
     /**
@@ -1465,13 +1466,14 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                 // From here nothing is filed or written, and a write under way is awaited: the caller may delete its DerivedData.
                 const written = recorded.stop();
                 const emits = standIns.stop();
-                const built = preparing.dispose().then(stopListening);
+                const built = preparing.dispose().finally(stopListening);
                 // A refresh under way finishes first, momc included: nothing then writes while the caller deletes.
-                await refreshing;
+                // Each part is settled whatever it comes to, so a part that fails can't skip the server's end below.
+                const [refreshed] = await Promise.allSettled([refreshing]);
                 // Taken now: the library drops its own handle in the stop.
                 const serverProcess = started.serverProcess;
                 // Together, so the build server's folder goes at once.
-                await Promise.all([
+                const parts = await Promise.allSettled([
                     started.isRunning()
                         ? started.stop(STOP_TIMEOUT_MS).then(undefined, (error) => log(`[language] stopping SourceKit-LSP: ${messageOf(error)}`))
                         : undefined,
@@ -1483,6 +1485,10 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
                 ]);
                 // A stop that timed out mid-index leaves the process alive; the caller may delete its index next.
                 await exited(serverProcess);
+                const failed = [refreshed, ...parts].find((part): part is PromiseRejectedResult => part.status === 'rejected');
+                if (failed) {
+                    throw failed.reason;
+                }
             }
         };
     } catch (error) {
@@ -1490,7 +1496,8 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
         // `serving` is unset, so the connection that closes with the process restarts nothing.
         client?.serverProcess?.kill();
         // The listener goes last: a build of the user's that starts meanwhile still waits for a build being stopped.
-        await Promise.all([server.dispose(), preparing.dispose().then(stopListening), recorded.stop(), standIns.stop(), schemes.stop()]);
+        // Settled whatever each part comes to, so the error thrown is the start's own.
+        await Promise.allSettled([server.dispose(), preparing.dispose().finally(stopListening), recorded.stop(), standIns.stop(), schemes.stop()]);
         throw error;
     }
 }

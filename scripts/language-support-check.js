@@ -1360,6 +1360,40 @@ function editorBuilds() {
     }
 }
 
+// ── A window's close, in VS Code's order ──
+
+/** VS Code disposes the subscriptions without awaiting `deactivate()`: the stop must still log, kill the server, then close the channel. */
+function windowClose() {
+    console.log("a window's close, in VS Code's order");
+    const { workspace, root, marker } = fixtureWorkspace();
+    const USES = 'Main/UsesKit.swift';
+    const named = ['xcodebuild.*Index', workspaceKey(root)];
+    // The build waits in its script phase while the marker exists, so it demonstrably runs when the window closes.
+    fs.writeFileSync(marker, '');
+    try {
+        const closing = runSteps(workspace, [
+            /* 0 */ { kind: 'activate', untilLog: 'background build started', timeoutMs: 180000 },
+            /* 1 */ { kind: 'processes', named },
+            /* 2 */ { kind: 'deactivate', asHost: true },
+            /* 3 */ { kind: 'processes', named }
+        ], { timeoutMs: 420000, languageClient: { activeDocument: USES, prepareAtStart: 1, processOutlivesStop: true } });
+        noCrash(closing, "a window's close");
+        const count = (index) => (((closing[index] || {}).events || []).find((event) => event.type === 'processes') || {}).count;
+        // The step's log lines and events in the one order they came in.
+        const sequence = (closing[2] || {}).sequence || [];
+        const stoppedAt = sequence.findIndex((entry) => /^log: .*background build stopped after [\d.]+ s: the language support stops/.test(entry));
+        const killedAt = sequence.indexOf('language: kill');
+        const closedAt = sequence.indexOf('channel closed');
+        const kill = events(closing[2] || {}, 'kill')[0];
+        report(count(1) > 0 && count(3) === 0 && stoppedAt !== -1 && kill !== undefined && kill.signal === 'SIGKILL' && closedAt > stoppedAt && closedAt > killedAt
+            && !sequence.includes('deactivate timeout'),
+            "a window's close, in VS Code's order: the running build is stopped and gone, the server's process is killed, and only then is the output channel closed",
+            `${count(1)} then ${count(3)} process(es); stopped at ${stoppedAt}, killed (${kill ? kill.signal : 'never'}) at ${killedAt}, channel closed at ${closedAt} of ${sequence.length}`);
+    } finally {
+        fs.rmSync(marker, { force: true });
+    }
+}
+
 // ── The Testing view ──
 
 const TESTING_VIEW = path.join(__dirname, 'fixtures', 'testing-view');
@@ -2753,6 +2787,7 @@ function main() {
         packageManifests();
         cleanDerivedData();
         editorBuilds();
+        windowClose();
         schemeNotBuiltForTesting();
         generatedSources();
         modulesXcodeDidNotDeliver();

@@ -14,7 +14,10 @@
  * the named files is newer than another),
  * count the processes whose command line holds a text (`processes`), make the stand-in ask the build server to
  * prepare as SourceKit-LSP does before it type-checks a file (`prepare`), let a time pass (`wait`) and run the
- * extension's `deactivate`; `untilLog` on a step waits for a log line before the step is taken for done, and
+ * extension's `deactivate` (with `asHost`, in VS Code's order: the subscriptions disposed at once without waiting for
+ * it, `rejection` or `deactivate timeout` recorded when it rejects or outlasts 5 s; a disposed output channel throws on
+ * every write, as VS Code's does, and records `channel closed`); `untilLog` on a step waits for a log line before the
+ * step is taken for done, and
  * `quietMs` is how long nothing must have happened for it to be done (two seconds unless given);
  * `languageClient.debugSession` starts with a debug session active,
  * `activeDocument` puts a Swift file of the workspace in front, and `watchGone` records when a path disappears.
@@ -285,7 +288,23 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
             onDidChangeConfiguration: () => disposable
         },
         window: {
-            createOutputChannel: () => ({ appendLine: (line) => record('log', { line: String(line) }), append() {}, show() {}, clear() {}, dispose() {} }),
+            // As VS Code's: a channel that was disposed throws on every write (extensionHostProcess.js, 1.145.2).
+            createOutputChannel: (name) => {
+                let closed = false;
+                const write = () => { if (closed) { throw new Error('Channel has been closed'); } };
+                return {
+                    appendLine: (line) => { write(); record('log', { line: String(line) }); },
+                    append: write,
+                    show() {},
+                    clear() {},
+                    dispose() {
+                        if (!closed) {
+                            closed = true;
+                            record('channel closed', { name: String(name) });
+                        }
+                    }
+                };
+            },
             showWarningMessage: async (message, ...rest) => {
                 const options = rest[0] && typeof rest[0] === 'object' && !Array.isArray(rest[0]) ? rest[0] : undefined;
                 if (!options || !options.modal) {
@@ -747,7 +766,25 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                         .map(Number).filter((id) => id !== process.pid && id !== process.ppid);
                     record('processes', { count: found.length });
                 } else if (step.kind === 'deactivate') {
-                    await extension.deactivate();
+                    if (step.asHost) {
+                        // VS Code's order (extensionHostProcess.js, 1.145.2): subscriptions disposed at once, deactivate() raced against 5 s.
+                        const deactivated = Promise.resolve(extension.deactivate());
+                        for (const subscription of context.subscriptions.splice(0)) {
+                            try { if (subscription && typeof subscription.dispose === 'function') { subscription.dispose(); } } catch { /* as VS Code: logged, not thrown */ }
+                        }
+                        let timer;
+                        const outcome = await Promise.race([
+                            deactivated.then(() => 'resolved', (error) => {
+                                record('rejection', { error: String((error && error.stack) || error) });
+                                return 'rejected';
+                            }),
+                            new Promise((resolve) => { timer = setTimeout(() => resolve('timeout'), 5000); })
+                        ]);
+                        clearTimeout(timer);
+                        if (outcome === 'timeout') { record('deactivate timeout', {}); }
+                    } else {
+                        await extension.deactivate();
+                    }
                 } else if (step.kind === 'wait') {
                     // For what the extension does by a timer of its own.
                     await new Promise((resolve) => setTimeout(resolve, step.ms));

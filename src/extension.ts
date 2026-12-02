@@ -192,6 +192,8 @@ let languageMode: LanguageMode = 'package';
 let packageWritesStopped = false;
 /** The in-memory support, running or starting, stopped on close; yields nothing after a failed start, undefined while none was begun. */
 let languageSupport: Promise<LanguageSupport | undefined> | undefined;
+/** Not a subscription: VS Code disposes those without awaiting `deactivate()`, and a closed channel throws on every line. */
+let outputChannel: vscode.OutputChannel | undefined;
 /** Resolves once activation's setup has decided the language mode, or has ended without managing the workspace. */
 let settleLanguageMode: () => void = () => undefined;
 const languageModeSettled = new Promise<void>((resolve) => { settleLanguageMode = resolve; });
@@ -1372,10 +1374,15 @@ async function offerSimulatorTwinUninstall(
 }
 
 export function activate(context: vscode.ExtensionContext): void {
-    const outputChannel = vscode.window.createOutputChannel('VSXcode');
+    const channel = vscode.window.createOutputChannel('VSXcode');
+    outputChannel = channel;
     const log = (message: string): void => {
+        // Closed by deactivate once everything has stopped: a line after that has nowhere to go.
+        if (outputChannel !== channel) {
+            return;
+        }
         const timestamp = new Date().toLocaleTimeString();
-        outputChannel.appendLine(`[${timestamp}] ${message}`);
+        channel.appendLine(`[${timestamp}] ${message}`);
     };
 
     // Prime the selected-Xcode description so task creation only pays the cheap `xcode-select -p` probe; a JSON project
@@ -1412,7 +1419,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
     const workspaceFolders = vscode.workspace.workspaceFolders;
     if (!workspaceFolders || workspaceFolders.length === 0) {
-        context.subscriptions.push(treeView, outputChannel);
+        context.subscriptions.push(treeView);
         return;
     }
     const workspaceFolder = workspaceFolders[0];
@@ -1436,7 +1443,7 @@ export function activate(context: vscode.ExtensionContext): void {
             vscode.commands.executeCommand('setContext', 'vsxcode.hasXcodeProject', true);
             setupFullExtension();
         });
-        context.subscriptions.push(treeView, outputChannel, xcodeprojWatcher, onXcodeprojCreated);
+        context.subscriptions.push(treeView, xcodeprojWatcher, onXcodeprojCreated);
         return;
     }
 
@@ -4131,8 +4138,7 @@ export function activate(context: vscode.ExtensionContext): void {
         toggleDevBundleIdCmd, enableDevBundleIdCmd, disableDevBundleIdCmd, uninstallStaleAppsCmd,
         selectSimulatorCmd, changeSwiftVersionCmd, changeStrictConcurrencyCmd, buildCmd, buildAndRunCmd, refreshCmd,
         cleanDerivedDataCmd, copyAgentPromptCmd,
-        ...projectWatchers, ...projectWatcherListeners, dyldTracker, onDebugStart, onDebugEnd, onTaskEnd,
-        outputChannel
+        ...projectWatchers, ...projectWatcherListeners, dyldTracker, onDebugStart, onDebugEnd, onTaskEnd
     );
 
     // One-time migration notice for users with old file-based build tasks
@@ -4148,7 +4154,7 @@ export function activate(context: vscode.ExtensionContext): void {
     } // end setupFullExtension
 }
 
-export function deactivate(): Promise<void> | void {
+export function deactivate(): Promise<void> {
     if (consoleExecution) {
         consoleExecution.terminate();
         consoleExecution = undefined;
@@ -4158,7 +4164,15 @@ export function deactivate(): Promise<void> | void {
         buildExecution = undefined;
     }
     // VS Code waits for this, within the time it gives a closing window. A start still under way is waited for.
+    const channel = outputChannel;
     const support = languageSupport;
     languageSupport = undefined;
-    return support?.then((running) => running?.stop());
+    return Promise.resolve(support?.then((running) => running?.stop()))
+        .catch((error: unknown) => {
+            channel?.appendLine(`[${new Date().toLocaleTimeString()}] [language] stopping the language support failed: ${error instanceof Error ? error.message : String(error)}`);
+        })
+        .finally(() => {
+            outputChannel = undefined;
+            channel?.dispose();
+        });
 }
