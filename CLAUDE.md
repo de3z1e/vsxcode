@@ -182,10 +182,11 @@ VS Code extension that parses Xcode `.xcodeproj` files and gives the editor Swif
 
 ### Entry Point
 
-`src/extension.ts` — Orchestrator that registers all commands, providers, and watchers. Contains two main workflows:
+`src/extension.ts` — Orchestrator that registers all commands, providers, and watchers. Contains three main workflows:
 
-1. **generatePackageSwift** — Parses the project file, builds Package.swift, configures SourceKit-LSP for the selected destination's SDK (package mode, and the Generate commands)
-2. **configureBuildTasks** — Interactive setup of project/target/scheme/simulator, stores `BuildTaskConfig` to workspace state
+1. **In-memory language support** (`beginLanguageSupport`, `restartLanguageSupport`, `leaveInMemoryMode`) — Starts and stops VSXcode's own build server and SourceKit-LSP client, manages Swift extension exclusions and server-off settings, and cleans up on `deactivate()`
+2. **generatePackageSwift** — Parses the project file, builds Package.swift, configures SourceKit-LSP for the selected destination's SDK (package mode, and the Generate commands)
+3. **configureBuildTasks** — Interactive setup of project/target/scheme/simulator, stores `BuildTaskConfig` to workspace state
 
 Also contains inline helpers: `formatProductType`, `printToSharedPanel`, `cancelActiveRun`, `executeTaskAndWait`.
 
@@ -223,7 +224,7 @@ Each subsystem's design note (its rules, measurements, known limits and the chec
 - **Resource classification**: Files classified as `.process` (compilable: xcassets, storyboard, xib, strings, xcdatamodeld) or `.copy` (everything else)
 - **Filesystem scanning**: After project-file parsing, `scanForUnhandledFiles` walks target directories to auto-exclude Xcode-specific files (Info.plist, .entitlements, .pch) and auto-include bundle-like resource directories (.xcdatamodeld, .xcassets, .lproj, etc.) that SPM can't auto-categorize
 - **Auto-sync (project file → Package.swift)**: FileSystemWatchers on `*.pbxproj` and `*.xcproj` trigger silent Package.swift regeneration in package mode (not over a kept manifest, below), and a refresh of the build graph in in-memory mode
-- **Task chaining**: build-install completion triggers run-and-debug; debug session end kills debugserver
+- **Build & Run flow**: `vsxcode.sidebar.buildAndRun` orchestrates build, install, console launch (the `run-and-debug` task on simulator/device) and lldb-dap attach (direct launch on macOS); debug session end terminates the console task and simulator app
 - **swift-format**: Auto-detects binary, discovers workspace/project config files, format-on-save via DocumentFormattingEditProvider, webview UI for rule configuration in sidebar
 - **XCTest and Swift Testing integration**: the Testing view lists every test SourceKit-LSP finds in the test targets (in-memory mode; Swift Testing with Xcode 27.2+; package mode scans the targets' folders), under target nodes whose ids `-only-testing:` takes; runs via xcodebuild, reads each test's result as it ends from xcodebuild's result stream (simulator and Mac, Xcode 27.2+) beside XCTest's console lines, xccov code coverage
 - **Diff view**: Shows current vs generated Package.swift before overwriting

@@ -15,7 +15,8 @@ src/
 │   │                              writes it)
 │   ├── buildSettings.ts         — XCBuildConfiguration settings from the project index: typed fields plus every
 │   │                              string or list setting in `raw` (keys in code-point order, values as plutil
-│   │                              unquotes them), configuration lists, project/target settings, mergeWithInherited;
+│   │                              unquotes them), configuration lists, project/target settings, targetPlatforms,
+│   │                              mergeWithInherited;
 │   │                              settingsFromRaw (the typed fields rebuilt from a `raw` whose values were evaluated);
 │   │                              LIST_SETTINGS (the list settings whose string form is split into words too);
 │   │                              projectConfigurationNames (the project's build configurations, which the sidebar offers)
@@ -51,9 +52,9 @@ src/
 │   │                              command line, the target's settings, then the project's, with `c99extidentifier`;
 │   │                              nested references, `$()`, an unclosed reference (referenceEnd), and a scalar's
 │   │                              `$(inherited)` as the next level's value (scalar); a list's words as Xcode splits
-│   │                              them (splitWords, expandWord, listWords: quotes, backslashes, a referenced setting's
-│   │                              own words); used by the build graph, the manifest's settings and the product name
-│   │                              (no vscode import)
+│   │                              them (splitWords, expandWord, listWords: quotes, backslashes, nested and plain
+│   │                              referenced settings' own words and `$(inherited)`); used by the build graph, the
+│   │                              manifest's settings and the product name (no vscode import)
 │   ├── xcprojIndex.ts           — lowers a JSON project file into the PBX objects Xcode's own conversion to pbxproj
 │   │                              gives: isa names, fields and orders VSXcode reads, stable synthetic ids, each
 │   │                              object's JSON pointer; or the reason Xcode would refuse the file; isXcprojText,
