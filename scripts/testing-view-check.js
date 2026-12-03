@@ -528,6 +528,27 @@ function checkRuns() {
     const alone = new RunResults([`${T}/A/x()`]);
     const lost = alone.stream({ kind: 'issue', name: 'Nowhere/y()', message: 'lost', file: undefined, line: undefined });
     report(lost.length === 1 && lost[0].kind === 'output', 'an issue with no test of its own is written to the output when it arrives', JSON.stringify(lost));
+
+    // An issue emitted before testFinished after an earlier passing argument or iteration stays with its test's failure.
+    const earlyParam = new RunResults([`${T}/S/param(value:)`]);
+    earlyParam.stream({ kind: 'started', identifier: 'S/param(value:)' });
+    earlyParam.stream({ kind: 'finished', target: T, path: 'S/param(value:)', status: 'Success', durationMs: 1, args: 'arg1', iteration: 1, repeating: false });
+    const paramIssue = earlyParam.stream({ kind: 'issue', name: 'S/param(value:)', message: 'arg 2 failed', file: '/check/Probe/Tests.swift', line: 10 });
+    const paramFailed = earlyParam.stream({ kind: 'finished', target: T, path: 'S/param(value:)', status: 'Failure', durationMs: 2, args: 'arg2', iteration: 1, repeating: false });
+    const paramEnd = earlyParam.end([`${T}/S/param(value:)`], false);
+    const paramMessages = [...paramFailed, ...paramEnd].filter((decision) => decision.kind === 'failed').flatMap((decision) => decision.messages);
+    report(paramIssue.length === 0 && paramMessages.length === 1 && paramMessages[0].text === 'arg 2 failed' && paramMessages[0].line === 10,
+        'an issue before finish on a parameterized test after a passing argument keeps its message and line', JSON.stringify({ paramIssue, paramMessages }));
+
+    const earlyRepeat = new RunResults([`${T}/S/flaky()`]);
+    earlyRepeat.stream({ kind: 'started', identifier: 'S/flaky()' });
+    earlyRepeat.stream({ kind: 'finished', target: T, path: 'S/flaky()', status: 'Success', durationMs: 1, args: undefined, iteration: 1, repeating: true });
+    const repeatIssue = earlyRepeat.stream({ kind: 'issue', name: 'S/flaky()', message: 'iter 2 failed', file: '/check/Probe/Tests.swift', line: 20 });
+    const repeatFailed = earlyRepeat.stream({ kind: 'finished', target: T, path: 'S/flaky()', status: 'Failure', durationMs: 2, args: undefined, iteration: 2, repeating: true });
+    const repeatEnd = earlyRepeat.end([`${T}/S/flaky()`], false);
+    const repeatMessages = [...repeatFailed, ...repeatEnd].filter((decision) => decision.kind === 'failed').flatMap((decision) => decision.messages);
+    report(repeatIssue.length === 0 && repeatMessages.length === 1 && repeatMessages[0].text === 'iter 2 failed' && repeatMessages[0].line === 20,
+        'an issue before finish on a repeating test after a passing iteration keeps its message and line', JSON.stringify({ repeatIssue, repeatMessages }));
 }
 
 function checkScan() {

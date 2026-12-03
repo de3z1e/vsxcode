@@ -498,12 +498,23 @@ export class RunResults {
                         return this.show(id);
                     }
                 }
-                // Its test has started and not ended yet: the issue waits for that test's result.
+                // Its test has started and can still fail: no result yet, or another argument or iteration can still run.
+                let candidate: TestState | undefined;
                 for (const [id, test] of this.tests) {
-                    if (ends(id) && test.started && this.verdict(test, false) === undefined) {
+                    if (!ends(id) || !test.started) {
+                        continue;
+                    }
+                    if (this.verdict(test, false) === undefined) {
                         test.issueMessages.push(message);
                         return [];
                     }
+                    if (test.parameterized || this.repeating) {
+                        candidate = test;
+                    }
+                }
+                if (candidate) {
+                    candidate.issueMessages.push(message);
+                    return [];
                 }
                 return [{ kind: 'output', text: `${event.name}: ${event.message}` }];
             }
