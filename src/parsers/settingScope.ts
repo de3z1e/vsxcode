@@ -5,7 +5,6 @@ import { c99ExtIdentifier } from '../utils/c99Identifier';
 
 /** Kept in this spelling through an evaluation, for the list merge that follows. */
 export const INHERITED = '$(inherited)';
-const WHOLE_REFERENCE = /^(?:\$\(([^():]+)\)|\$\{([^{}:]+)\})$/;
 
 export interface Evaluated {
     text: string;
@@ -201,24 +200,12 @@ export class SettingScope {
     }
 
     /**
-     * One word of a list value as Xcode 27.2 expands it: a lone unquoted reference to a project setting splices that
-     * setting's words, a name Xcode sets stays one word, spaces and all. Incomplete when a name is defined nowhere.
+     * One word of a list value as Xcode 27.2 expands it: a lone unquoted reference (nested ones included) to a project
+     * setting splices that setting's words, a name Xcode sets stays one word, spaces and all. Incomplete when a name is
+     * defined nowhere.
      */
     expandWord(word: string, seen: readonly string[] = []): { items: string[]; complete: boolean } {
-        const whole = WHOLE_REFERENCE.exec(word);
-        const name = whole?.[1] ?? whole?.[2];
-        if (name === 'inherited') {
-            return { items: [INHERITED], complete: true };
-        }
-        if (name !== undefined) {
-            const known = this.known.get(name);
-            if (known !== undefined) {
-                return { items: [known], complete: true };
-            }
-            return seen.includes(name) ? { items: [], complete: false } : this.settingWords(name, [...seen, name], 0);
-        }
-        const value = this.wordValue(word, seen);
-        return { items: [value.text], complete: value.complete };
+        return this.expandOne(word, seen);
     }
 
     /** A list value's items as Xcode expands them: its words (each array element split too), each expanded. */
@@ -226,11 +213,50 @@ export class SettingScope {
         let complete = true;
         const items: string[] = [];
         for (const word of (typeof value === 'string' ? [value] : value).flatMap(splitWords)) {
-            const expanded = this.expandWord(word, seen);
+            const expanded = this.expandOne(word, seen);
             complete &&= expanded.complete;
             items.push(...expanded.items);
         }
         return { items, complete };
+    }
+
+    /**
+     * Expands one word; inside a referenced setting (`settingWords`), `inheritedWords` gives a standalone `$(inherited)`
+     * the next level's words and `inheritedScalar` gives a compound word's `$(inherited)` the next level's text.
+     */
+    private expandOne(
+        word: string,
+        seen: readonly string[],
+        inheritedWords?: () => { items: string[]; complete: boolean },
+        inheritedScalar?: () => Evaluated
+    ): { items: string[]; complete: boolean } {
+        if ((word.startsWith('$(') || word.startsWith('${')) && referenceEnd(word, 0) === word.length - 1) {
+            const inner = this.evaluate(word.slice(2, -1), seen, inheritedScalar);
+            if (!inner.text.includes(':')) {
+                const name = inner.text;
+                if (name === 'inherited') {
+                    if (!inheritedWords) {
+                        return { items: [INHERITED], complete: inner.complete };
+                    }
+                    const next = inheritedWords();
+                    return { items: next.items, complete: inner.complete && next.complete };
+                }
+                if (name === '') {
+                    return { items: [], complete: inner.complete };
+                }
+                const known = this.known.get(name);
+                if (known !== undefined) {
+                    return { items: [known], complete: inner.complete };
+                }
+                if (seen.includes(name)) {
+                    return { items: [], complete: false };
+                }
+                const spliced = this.settingWords(name, [...seen, name], 0);
+                return { items: spliced.items, complete: inner.complete && spliced.complete };
+            }
+        }
+        const value = this.wordValue(word, seen, inheritedScalar);
+        return { items: [value.text], complete: value.complete };
     }
 
     /**
@@ -242,13 +268,12 @@ export class SettingScope {
         if (!found) {
             return { items: [], complete: from > 0 };
         }
+        const nextWords = (): { items: string[]; complete: boolean } => this.settingWords(name, seen, found.level + 1);
+        const nextScalar = (): Evaluated => this.scalar(name, undefined, seen, found.level + 1);
         let complete = true;
         const items: string[] = [];
         for (const word of (typeof found.value === 'string' ? [found.value] : found.value).flatMap(splitWords)) {
-            const whole = WHOLE_REFERENCE.exec(word);
-            const expanded = (whole?.[1] ?? whole?.[2]) === 'inherited'
-                ? this.settingWords(name, seen, found.level + 1)
-                : this.expandWord(word, seen);
+            const expanded = this.expandOne(word, seen, nextWords, nextScalar);
             complete &&= expanded.complete;
             items.push(...expanded.items);
         }
@@ -256,7 +281,7 @@ export class SettingScope {
     }
 
     /** A word evaluated as one: references followed, quotes removed, backslashes read with POSIX shell rules. */
-    private wordValue(word: string, seen: readonly string[]): Evaluated {
+    private wordValue(word: string, seen: readonly string[], inherited?: () => Evaluated): Evaluated {
         let complete = true;
         let out = '';
         let quote: '"' | "'" | undefined;
@@ -267,7 +292,7 @@ export class SettingScope {
                 if (end < 0) {
                     break;
                 }
-                const value = this.evaluate(word.slice(index, end + 1), seen);
+                const value = this.evaluate(word.slice(index, end + 1), seen, inherited);
                 complete &&= value.complete;
                 out += value.text;
                 index = end;

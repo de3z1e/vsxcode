@@ -397,6 +397,30 @@ function checkListItems() {
             && !quoted.some((word) => /["']/.test(word)),
         'quoted words in the string form of OTHER_SWIFT_FLAGS and SWIFT_ACTIVE_COMPILATION_CONDITIONS lose their quotes',
         quoted.filter((word) => /-D|SAMPLE|COND|["']/.test(word)).join(' '));
+
+        const nestedAndInherited = asMyApp(swiftUI, [
+            settingLine('WHICH', 'DEBUG'),
+            settingLine('EXTRA_FLAGS_DEBUG', ['-Xfrontend', '-warn-long-function-bodies=100']),
+            settingLine('EXTRA_HDR_DEBUG', ['$(SRCROOT)/a b', 'z']),
+            settingLine('OTHER_SWIFT_FLAGS', '$(inherited) $(EXTRA_FLAGS_$(WHICH))'),
+            settingLine('MY_SUB', '$(inherited)/sub'),
+            settingLine('MY_QUOTED_SUB', '"$(inherited)/sub"'),
+            settingLine('HEADER_SEARCH_PATHS', ['$(MY_SUB)', '$(MY_QUOTED_SUB)', '$(EXTRA_HDR_$(WHICH))'])
+        ], [
+            settingLine('MY_SUB', '/base/path'),
+            settingLine('MY_QUOTED_SUB', '/base with space')
+        ]);
+        const nestedArgs = argumentsOf(graphOf(root, nestedAndInherited));
+        const nestedXfrontend = nestedArgs.indexOf('-Xfrontend');
+        const nestedFolders = [];
+        for (let index = 0; index < nestedArgs.length - 1; index += 1) {
+            if (nestedArgs[index] === '-Xcc' && nestedArgs[index + 1].startsWith('-I')) { nestedFolders.push(nestedArgs[index + 1].slice(2)); }
+        }
+        const expectedNestedFolders = ['/base/path/sub', '/base with space/sub', at('a'), at('b'), at('z')];
+        report(nestedXfrontend >= 0 && nestedArgs[nestedXfrontend + 1] === '-warn-long-function-bodies=100'
+            && JSON.stringify(nestedFolders.slice(1)) === JSON.stringify(expectedNestedFolders),
+        'a nested whole reference splices its list words, and compound $(inherited) in a referenced setting resolves from the level below',
+        `flags: ${nestedArgs.filter((word) => /-Xfrontend|warn-long/.test(word)).join(' ')}; paths: ${shown(nestedFolders.slice(1))}`);
     } finally {
         fs.rmSync(base, { recursive: true, force: true });
     }
