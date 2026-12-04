@@ -61,6 +61,7 @@ import { describeXcprojProblem } from './parsers/xcprojIndex';
 import { classifyStop, pendingUserStopAfterRequest } from './utils/debugStops';
 import type { PendingUserStop, StoppedEventBody } from './utils/debugStops';
 import { agentGuidePrompt, agentGuideUrl } from './utils/agentGuide';
+import { formatFailureContext, readSelectedRunForContext } from './utils/failureContext';
 import { destinationBuildArguments, sameArguments, sourceKitLSPArguments, withoutDestinationArguments } from './utils/sourceKitLSP';
 import {
     derivedSourcesBasePath,
@@ -3925,6 +3926,23 @@ export function activate(context: vscode.ExtensionContext): void {
         }
     );
 
+    const copyFailureContextCmd = vscode.commands.registerCommand(
+        'vsxcode.copyFailureContext',
+        async () => {
+            const selected = await readSelectedRunForContext(projectRoot);
+            if (!selected) {
+                vscode.window.showInformationMessage('VSXcode: no build, test, or launch run recorded for this workspace yet.');
+                return;
+            }
+            const markdown = formatFailureContext(selected.record, { reason: selected.reason });
+            await vscode.env.clipboard.writeText(markdown);
+            const prefix = selected.reason === 'failure' ? 'failed' : 'latest';
+            vscode.window.showInformationMessage(
+                `VSXcode: copied ${prefix} ${selected.record.kind} context (${selected.record.schemeName}) to the clipboard.`
+            );
+        }
+    );
+
     const cleanDerivedDataCmd = vscode.commands.registerCommand(
         'vsxcode.sidebar.cleanDerivedData',
         async () => {
@@ -4424,7 +4442,7 @@ export function activate(context: vscode.ExtensionContext): void {
         changeProjectCmd, changeTargetCmd, changeSchemeCmd, changeBuildConfigurationCmd, changeBundleIdCmd,
         toggleDevBundleIdCmd, enableDevBundleIdCmd, disableDevBundleIdCmd, uninstallStaleAppsCmd,
         selectSimulatorCmd, changeSwiftVersionCmd, changeStrictConcurrencyCmd, buildCmd, buildAndRunCmd, refreshCmd,
-        cleanDerivedDataCmd, copyAgentPromptCmd,
+        cleanDerivedDataCmd, copyAgentPromptCmd, copyFailureContextCmd,
         ...projectWatchers, ...projectWatcherListeners, dyldTracker, macLaunchTracker, onDebugStart, onDebugEnd, onTaskEnd
     );
 

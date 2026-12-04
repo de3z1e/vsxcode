@@ -297,6 +297,11 @@ src/
     │                              protection), hybrid Swift 6.4 inline/cross-file note + `xcresulttool get build-results`
     │                              diagnostic parser (filtering XCTest assertion lines), transient `.xcresult` temp-dir
     │                              boundary helpers, and `createDapLaunchObserver` for macOS `lldb-dap` launches (no vscode import)
+    ├── failureContext.ts        — pure selector and Markdown formatter for `vsxcode.copyFailureContext`: picks the most
+    │                              actionable run from `latest.json` (`selectRunForContext`, `readSelectedRunForContext`)
+    │                              and formats bounded 8 KB UTF-8 failure/latest-run context across build, test (including
+    │                              compile-failing `buildErrors`), and launch records without splitting UTF-8 characters or
+    │                              leaving unclosed code fences (no vscode import)
     ├── debugStops.ts            — lldb-dap `stopped` classification for the attach tracker: launch artifacts
     │                              (SIGSTOP, negative-id breakpoints, no reason) are resumed; breakpoint, step,
     │                              pause (told apart from the launch SIGSTOP by the client's last request),

@@ -419,6 +419,11 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
             getExtension: (id) => (missing.has(id) ? undefined : universal(`extension ${id}`)),
             onDidChange: (listener) => { extensionListeners.push(listener); return disposable; }
         },
+        env: {
+            clipboard: {
+                writeText: async (text) => { record('clipboard', { text: String(text) }); }
+            }
+        },
         Uri: {
             file: (p) => ({ fsPath: p, path: p, scheme: 'file', toString: () => `file://${p}` }),
             parse: (s) => ({ fsPath: s, path: s, scheme: String(s).split(':')[0], toString: () => s })

@@ -164,6 +164,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   and live sibling `'running'` runs while pruning dead-`writerPid` orphans, non-fatal I/O & `xcresulttool` fallbacks,
   transient `.xcresult` boundary guards, `XcodeBuildTaskProvider` build/test/launch task recording (including `set -eo pipefail` propagation and cancellation), `XCTestController` Run and 2-phase Debug recording via `extension-harness.js`, live `lldb-dap` macOS launch capture (`createDapLaunchObserver`), and a live Xcode 27+ failing-Swift + linker-error probe (skipped on older Xcodes).
   The full description is in `scripts/run-records-check.js`.
+- `npm run test:failure-context` — Check the `vsxcode.copyFailureContext` selector and Markdown formatter (`src/utils/failureContext.ts`), `package.json` command/menu contributions, and end-to-end command execution via `scripts/lib/extension-harness.js` under isolated temp `HOME` directories (selection precedence, resolved-failure fallback, stale `recordPath` fallback, `build`/`test`/`launch` formatting including compile-failing test `buildErrors`, backtick fence safety, and UTF-8 8 KB truncation). Needs no Xcode. The full description is in `scripts/failure-context-check.js`.
 
 No test framework or linter is configured; the checks are plain Node scripts.
 

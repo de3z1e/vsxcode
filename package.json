@@ -189,6 +189,10 @@
                 "command": "vsxcode.sidebar.copyAgentPrompt",
                 "title": "Copy Prompt for AI Agent",
                 "icon": "$(sparkle)"
+            },
+            {
+                "command": "vsxcode.copyFailureContext",
+                "title": "VSXcode: Copy Failure Context for AI Agent"
             }
         ],
         "menus": {
@@ -222,6 +226,11 @@
                     "command": "vsxcode.sidebar.copyAgentPrompt",
                     "when": "view == vsxcode.sidebar",
                     "group": "navigation@6"
+                },
+                {
+                    "command": "vsxcode.copyFailureContext",
+                    "when": "view == vsxcode.sidebar",
+                    "group": "1_agent@1"
                 }
             ],
             "view/item/context": [
@@ -249,6 +258,10 @@
                 {
                     "command": "vsxcode.sidebar.disableDevBundleId",
                     "when": "false"
+                },
+                {
+                    "command": "vsxcode.copyFailureContext",
+                    "when": "vsxcode.hasXcodeProject"
                 }
             ]
         },
@@ -354,7 +367,8 @@
         "test:editor": "npm run compile && node scripts/editor-check/run.js",
         "test:language-support": "npm run compile && node scripts/language-support-check.js",
         "test:testing-view": "npm run compile && node scripts/testing-view-check.js",
-        "test:run-records": "npm run compile && node scripts/run-records-check.js"
+        "test:run-records": "npm run compile && node scripts/run-records-check.js",
+        "test:failure-context": "npm run compile && node scripts/failure-context-check.js"
     },
     "files": [
         "out",

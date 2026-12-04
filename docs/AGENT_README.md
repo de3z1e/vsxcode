@@ -78,7 +78,7 @@ The extension activates on `workspaceContains:**/*.pbxproj`, `workspaceContains:
 
 ### Build / run / debug
 
-The extension contributes a custom `xcode-build` task type with four subtasks. When the user wants to build, run, or debug, **suggest invoking these tasks or the `vsxcode.sidebar.buildAndRun` command (`Cmd+R` / `F5`)** rather than constructing raw `xcodebuild` shell commands. They handle scheme detection, DerivedData isolation per scheme, simulator boot, app install via `xcrun simctl` / `devicectl`, app console output (`print()` / stdout / stderr — see **Console output** below), and lldb-dap debug session lifecycle.
+The extension contributes a custom `xcode-build` task type with four subtasks. When the user wants to build, run, or debug, **suggest invoking these tasks or the `vsxcode.sidebar.buildAndRun` command (`Cmd+R` / `F5`)** rather than constructing raw `xcodebuild` shell commands. They handle scheme detection, workspace- and scheme-isolated DerivedData (`~/Library/Developer/VSCode/DerivedData/<workspaceKey>/<schemeFolder>`, safe across parallel git worktrees, swept after 30 days unused), structured Run Records (see **Run records** below), simulator boot, app install via `xcrun simctl` / `devicectl`, app console output (`print()` / stdout / stderr — see **Console output** below), and lldb-dap debug session lifecycle.
 
 | Task type | `task` value | What it does |
 |---|---|---|
@@ -133,7 +133,8 @@ User-facing commands (palette and programmatic):
 | `vsxcode.sidebar.build` | Build (same as `Cmd+Shift+B`) |
 | `vsxcode.sidebar.buildAndRun` | Build & run with debugger (same as `Cmd+R`) |
 | `vsxcode.sidebar.refresh` | Refresh sidebar UI |
-| `vsxcode.sidebar.cleanDerivedData` | Delete the current scheme's DerivedData tree, all schemes', or the editor's own build folder and index, whichever is picked, after confirmation; refuses while a build/test/debug is active |
+| `vsxcode.sidebar.cleanDerivedData` | Delete this workspace's current scheme DerivedData tree, all schemes' for this workspace, legacy shared DerivedData folders (if any), or the editor's own build folder and index, whichever is picked, after confirmation; refuses while a build/test/debug is active |
+| `vsxcode.copyFailureContext` | Copy structured Markdown context for the workspace's latest failure (or latest run if resolved) from Run Records to the clipboard — ready to paste into an AI agent chat |
 
 Invoke programmatically with:
 ```ts
@@ -172,7 +173,26 @@ When the user wants a Release build, or another configuration's, point them at t
   - **macOS** — the app runs directly under lldb-dap, so its output goes to the **Debug Console** instead of a task terminal.
 - For simulator and device runs the **Debug Console** carries only lldb messages — the app's own output is in the task terminal, not there.
 - Simulator and device lines are prefixed with a wall-clock timestamp, e.g. `[2:26:21 PM] Hello from print()`. Strip the `[h:mm:ss AM] ` prefix before comparing output against expected strings.
-- **Don't** run `log stream`, `xcrun simctl spawn <udid> log stream`, or a second `simctl launch --console` to see `print()` output — it is already in the terminal. Tell the user where to look: the Terminal panel for simulator/device runs, the Debug Console for macOS.
+- **Don't** run `log stream`, `xcrun simctl spawn <udid> log stream`, or a second `simctl launch --console` to see `print()` output — it is already in the terminal (or Debug Console on macOS) **and** captured automatically into the workspace's latest `launch` Run Record (see **Run records** below). Read the run record directly, or tell the user where to look.
+
+### Run records (build, test, and app launch output)
+
+Every build (`build`, `build-install`, `build-for-testing`), test run (Testing sidebar or `xcode-build` / `test`), and app launch (simulator, physical device, and macOS under `lldb-dap`) writes structured output under:
+
+`~/Library/Developer/VSCode/Runs/<workspaceKey>/`
+
+Nothing is written inside the repository. `<workspaceKey>` is `<folderName>-<first 12 hex chars of md5(path.resolve(workspaceRoot))>`; you can also find the workspace's folder by matching `"workspacePath"` inside `~/Library/Developer/VSCode/Runs/*/workspace.json`.
+
+- **`latest.json`** — Atomic summary index (`schemaVersion: 1`) with:
+  - `latest`: the most recent run summary (`id`, `kind`, `status`, `exitCode`, `schemeName`, `targetName`, `configuration`, `destination`, `bundleId`, `recordPath`, `logPath`, plus error/warning, pass/fail/skip, or line counts).
+  - `byKind`: latest summary per kind (`build`, `test`, `launch`).
+  - `lastFailure`: most recent run with `status: "failed"`. It is never cleared by later runs — check whether `byKind[lastFailure.kind]` has `status: "passed"` and `id > lastFailure.id` to tell if the failure was already resolved.
+- **`<runId>.json`** — Full structured record pointed to by `recordPath` (top-level metadata includes `projectFile`, `schemeName`, `targetName`, `configuration`, `destination`, `bundleId`, `devBundleId`, `xcodeVersion`, `status`, `exitCode`, `recordPath`, `logPath`, plus one kind-specific payload):
+  - `build`: `action`, `errorCount`, `warningCount`, and deduplicated `errors` / `warnings` (`file`, `line`, `column`, `targetName`, `message`, `notes`).
+  - `test`: `passed`, `failed`, `skipped`, failing test entries (`id`, `messages` with 1-based `file`/`line`), `tests`, plus `buildErrors` / `buildWarnings` when test compilation failed.
+  - `launch`: `pid`, `logLineCount`, and `tailLines` (the last 50 timestamp-stripped app console lines; updated live while running).
+- **`<runId>.log`** — Raw ANSI-stripped output stream pointed to by `logPath` (capped at 10 MB; `truncated: true` if exceeded). VSXcode keeps the 20 most recent runs per workspace and sweeps workspace trees unused for 30 days.
+- **One-click handoff:** The user can also run `vsxcode.copyFailureContext` (**VSXcode: Copy Failure Context for AI Agent**, in the Command Palette or the Xcode Build sidebar's `...` overflow menu) to copy a bounded (<= 8 KB) Markdown summary of the latest failure or run directly to the clipboard.
 
 ### Format-on-save
 
@@ -202,7 +222,8 @@ Before doing one of these manually, check the table:
 |---|---|
 | Build the app | Run task `xcode-build` / `build` (or `Cmd+Shift+B`) |
 | Build, install, and run | Run command `vsxcode.sidebar.buildAndRun` (or `Cmd+R` / `F5`) |
-| See the app's `print()` / stdout output | Nothing to set up — it streams into the shared task terminal after a build-and-run (Debug Console on macOS); don't run `log stream` or `simctl spawn … log` by hand |
+| See the app's `print()` / stdout output | Open `byKind.launch.recordPath` from `~/Library/Developer/VSCode/Runs/<workspaceKey>/latest.json` for `launch.tailLines` (or `byKind.launch.logPath` for the full stream), or tell the user to check the shared task terminal (Debug Console on macOS); don't run `log stream` or `simctl spawn … log` by hand |
+| Inspect the latest build or test failure | Read `~/Library/Developer/VSCode/Runs/<workspaceKey>/latest.json` and the `<runId>.json` it points to, or suggest the user run `vsxcode.copyFailureContext` |
 | Run tests | Use the Testing sidebar (or task `xcode-build` / `test`) |
 | Switch simulator/device | Run command `vsxcode.sidebar.selectSimulator` |
 | Switch scheme | Run command `vsxcode.sidebar.changeScheme` |
