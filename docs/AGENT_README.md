@@ -263,4 +263,4 @@ Before doing one of these manually, check the table:
 
 ## Version
 
-This document describes VSXcode v4.0.0. Behavior is stable across patch versions; if a fundamental capability changes, this file will be updated.
+This document describes VSXcode v4.1.0. Behavior is stable across patch versions; if a fundamental capability changes, this file will be updated.
