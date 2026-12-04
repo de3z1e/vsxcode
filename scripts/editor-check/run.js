@@ -598,9 +598,12 @@ function prepare(installed) {
         throw new Error(`unexpected build folder ${setup.derivedData}`);
     }
     setup.codegenRoot = require(path.join(REPO, 'out', 'utils', 'coreDataCodegen.js')).derivedSourcesPathForWorkspace(setup.workspace);
+    setup.runsRoot = require(path.join(REPO, 'out', 'utils', 'runRecords.js')).runsPathForWorkspace(setup.workspace);
     const developerFolder = path.join(os.homedir(), 'Library', 'Developer', 'VSCode');
-    if (path.dirname(setup.indexRoot) !== path.join(developerFolder, 'Index') || path.dirname(setup.codegenRoot) !== path.join(developerFolder, 'DerivedSources')) {
-        throw new Error(`unexpected folders ${setup.indexRoot}, ${setup.codegenRoot}`);
+    if (path.dirname(setup.indexRoot) !== path.join(developerFolder, 'Index')
+        || path.dirname(setup.codegenRoot) !== path.join(developerFolder, 'DerivedSources')
+        || path.dirname(setup.runsRoot) !== path.join(developerFolder, 'Runs')) {
+        throw new Error(`unexpected folders ${setup.indexRoot}, ${setup.codegenRoot}, ${setup.runsRoot}`);
     }
     return setup;
 }
@@ -1104,6 +1107,19 @@ async function checkInMemory(setup) {
         && fs.existsSync(path.join(setup.derivedDataWorkspace, 'workspace.json')),
         "the Build task ends with exit code 0, in the workspace's own build folder with its marker",
         buildTasks.map((task) => `${task.name}: exit ${task.exitCode}`).join(', ') || 'no task ended');
+    let latestRuns;
+    let latestBuildRecord;
+    try { latestRuns = JSON.parse(fs.readFileSync(path.join(setup.runsRoot, 'latest.json'), 'utf8')); } catch { latestRuns = undefined; }
+    try { latestBuildRecord = latestRuns?.latest?.recordPath ? JSON.parse(fs.readFileSync(latestRuns.latest.recordPath, 'utf8')) : undefined; } catch { latestBuildRecord = undefined; }
+    report(
+        latestRuns !== undefined && latestRuns.schemaVersion === 1
+            && latestRuns.latest?.kind === 'build' && latestRuns.latest?.status === 'passed' && latestRuns.latest?.exitCode === 0
+            && latestBuildRecord !== undefined && latestBuildRecord.kind === 'build' && latestBuildRecord.build?.errorCount === 0
+            && typeof latestRuns.latest.logPath === 'string' && fs.existsSync(latestRuns.latest.logPath)
+            && fs.existsSync(path.join(setup.runsRoot, 'workspace.json')),
+        'the Build task writes a valid workspace Run Record, log, marker, and latest.json under Runs/<workspaceKey>/',
+        latestRuns?.latest ? `${latestRuns.latest.kind}:${latestRuns.latest.status} exit=${latestRuns.latest.exitCode}` : 'latest.json missing'
+    );
     const afterBuild = result('afterBuild').counts || {};
     report(result('editorBuilt').found === true && afterBuild.started === 2 && afterBuild.built === 1 && fs.existsSync(path.join(editorsProducts, 'VSXcodeCheckMain.framework')),
         "after it the editor's build starts again and runs to its end, in the workspace's own folder beside its index, and no other follows",
@@ -1746,10 +1762,11 @@ async function main() {
         unpark(setup);
         // The marker goes first: a waiting script of a stopped build ends with it.
         fs.rmSync(setup.marker, { force: true });
-        // The index, generated classes, and DerivedData of a temp workspace are of no use to anyone.
+        // The index, generated classes, DerivedData, and Run Records of a temp workspace are of no use to anyone.
         fs.rmSync(setup.indexRoot, { recursive: true, force: true });
         fs.rmSync(setup.codegenRoot, { recursive: true, force: true });
         fs.rmSync(setup.derivedDataWorkspace, { recursive: true, force: true });
+        fs.rmSync(setup.runsRoot, { recursive: true, force: true });
     }
     if (suspendedMs > 0) {
         console.log(`\n  NOTE  the run was suspended for ${Math.round(suspendedMs / 1000)} s (the Mac slept): what failed may have failed because of that, so run the check again`);

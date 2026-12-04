@@ -335,7 +335,23 @@ function checkTaskLines() {
             ['Build for Testing, a simulator', tasks.buildForTestingCommandLine(configs.simulator, HOSTILE_WORKSPACE), [xcodebuild('simulator', 'build-for-testing', `-only-testing:${target}`)]],
             ['Test, a simulator', tasks.testCommandLine(configs.simulator, HOSTILE_WORKSPACE, NO_XCODE), [
                 ['xcrun', 'simctl', 'boot', simulatorName], xcodebuild('simulator', 'test', `-only-testing:${target}`)]],
-            ['Test, a device', tasks.testCommandLine(configs.device, HOSTILE_WORKSPACE, NO_XCODE), [xcodebuild('device', 'test', `-only-testing:${target}`)]]
+            ['Test, a device', tasks.testCommandLine(configs.device, HOSTILE_WORKSPACE, NO_XCODE), [xcodebuild('device', 'test', `-only-testing:${target}`)]],
+            // Optional transient resultBundlePath / resultStreamPath with hostile characters stay literal single-quoted words.
+            ['Build with resultBundlePath', tasks.buildCommandLine(configs.simulator, HOSTILE_WORKSPACE, { resultBundlePath: '/tmp/vsxcode $(touch MARKER) \'q\'/build.xcresult' }), [
+                xcodebuild('simulator', '-resultBundlePath', '/tmp/vsxcode $(touch MARKER) \'q\'/build.xcresult', 'build')]],
+            ['Build for Testing with resultBundlePath', tasks.buildForTestingCommandLine(configs.simulator, HOSTILE_WORKSPACE, { resultBundlePath: '/tmp/bft `x`/build.xcresult' }), [
+                xcodebuild('simulator', '-resultBundlePath', '/tmp/bft `x`/build.xcresult', 'build-for-testing', `-only-testing:${target}`)]],
+            ['Build and Install (simulator) with resultBundlePath', tasks.buildInstallCommandLine(configs.simulator, HOSTILE_WORKSPACE, NO_XCODE, { resultBundlePath: '/tmp/bi $(touch MARKER)/build.xcresult' }), [
+                xcodebuild('simulator', '-resultBundlePath', '/tmp/bi $(touch MARKER)/build.xcresult', 'build'), plist('simulator'),
+                ['xcrun', 'simctl', 'boot', simulatorName], ['xcrun', 'simctl', 'terminate', simulatorName, 'com.example.app'],
+                ['xcrun', 'simctl', 'install', simulatorName, app('simulator')]]],
+            ['Test with resultBundlePath and resultStreamPath', tasks.testCommandLine(configs.device, HOSTILE_WORKSPACE, NO_XCODE, {
+                resultBundlePath: '/tmp/t $(touch MARKER)/build.xcresult',
+                resultStreamPath: '/tmp/t $(touch MARKER)/results.stream'
+            }), [xcodebuild('device', '-resultBundlePath', '/tmp/t $(touch MARKER)/build.xcresult', '-resultStreamPath', '/tmp/t $(touch MARKER)/results.stream', 'test', `-only-testing:${target}`)]],
+            ['Testing view build-for-testing with resultBundlePath', tasks.testingViewCommandLine(configs.mac, HOSTILE_WORKSPACE, {
+                action: 'build-for-testing', include: [target], exclude: [], resultBundlePath: '/tmp/tv `x`/build.xcresult'
+            }, NO_XCODE), [xcodebuild('mac', '-resultBundlePath', '/tmp/tv `x`/build.xcresult', 'build-for-testing', `-only-testing:${target}`)]]
         ];
         for (const [label, line, wanted] of cases) {
             const ran = shell.run('/bin/zsh', ['-f', '-c'], line);
@@ -343,6 +359,20 @@ function checkTaskLines() {
             const same = JSON.stringify(ran.calls) === JSON.stringify(wanted);
             report(same && made.length === 0, `${label}: each tool gets each value as one word, and nothing else runs`,
                 same && made.length === 0 ? undefined : `got ${JSON.stringify(ran.calls).slice(0, 400)}; made ${JSON.stringify(made)}${ran.stderr ? `; ${ran.stderr.split('\n')[0]}` : ''}`);
+        }
+        // Console launch commands use `set -eo pipefail` so a failing `xcrun` is not masked to exit 0 by the perl pipe.
+        fs.writeFileSync(path.join(shell.bin, 'xcrun'), '#!/bin/sh\necho "launch error" >&2\nexit 42\n', { mode: 0o755 });
+        for (const [label, line] of [
+            ['Run and Debug (simulator) pipefail', tasks.runAndDebugCommandLine(configs.simulator, HOSTILE_WORKSPACE)],
+            ['Run and Debug (device) pipefail', tasks.runAndDebugCommandLine(configs.device, HOSTILE_WORKSPACE)],
+            ['Device console pipefail', tasks.debugConsoleCommandLine(configs.device, HOSTILE_WORKSPACE)]
+        ]) {
+            const res = spawnSync('/bin/zsh', ['-f', '-c', line], {
+                cwd: shell.cwd,
+                encoding: 'utf8',
+                env: { ...process.env, HOME: shell.home, PATH: `${shell.bin}:${process.env.PATH}` }
+            });
+            report(res.status === 42, `${label}: propagates non-zero xcrun exit past perl timestamp pipe`, `exit ${res.status}`);
         }
     } finally {
         shell.remove();

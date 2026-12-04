@@ -8,11 +8,12 @@ import type { BuildTaskConfig } from '../types/interfaces';
 import { parseNativeTargets, isTestTarget } from '../parsers/targets';
 import { determineTargetPath } from '../utils/path';
 import { resolveProjectFile } from '../utils/projectFile';
-import { derivedDataPathForScheme, derivedDataWorkspacePath, getDestinationType, testResultBundlePath } from '../utils/destination';
+import { DEFAULT_BUILD_CONFIGURATION, derivedDataPathForScheme, derivedDataWorkspacePath, getDestinationType, testResultBundlePath } from '../utils/destination';
 import { writeWorkspaceMarker } from '../utils/coreDataCodegen';
 import { lldbQuoted, testingViewCommandLine } from '../generators/buildTasks';
 import { listSimulatorAppProcesses, waitForNewSimulatorAppProcess } from '../utils/simulator';
 import { currentXcodeToolchain, resultStreamMeasured, revealSimulator } from '../utils/xcodeToolchain';
+import { formatXcodeVersion, readBuildResultBundle, removeTransientResultBundle, runDestinationFromConfig, startRun, tryCreateTransientResultBundlePath } from '../utils/runRecords';
 import type { UserActivity } from '../utils/userActivity';
 import { consoleTestId, countTree, DiscoveryQueue, scanTestFiles, testTreeFromSourceKit } from '../utils/testTree';
 import type { LanguageTests, TestNode } from '../utils/testTree';
@@ -48,6 +49,31 @@ interface ResultStreamFile {
 const STREAM_READ_MS = 250;
 let resultBundles = 0;
 
+function killChildAndWait(proc: cp.ChildProcess | undefined, timeoutMs = 1500): Promise<void> {
+    if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+        return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+        let done = false;
+        const settle = (): void => {
+            if (done) { return; }
+            done = true;
+            clearTimeout(timer);
+            resolve();
+        };
+        const timer = setTimeout(settle, timeoutMs);
+        timer.unref();
+        proc.once('close', settle);
+        proc.once('error', settle);
+        try { proc.kill('SIGTERM'); } catch { settle(); return; }
+        setTimeout(() => {
+            if (!done) {
+                try { proc.kill('SIGKILL'); } catch { /* already exited */ }
+            }
+        }, 500).unref();
+    });
+}
+
 interface XccovFunction {
     name: string;
     lineNumber: number;
@@ -75,6 +101,7 @@ export class XCTestController implements vscode.Disposable {
     private coverageReport: XccovReport | undefined;
     private coverageResultPath: string | undefined;
     private activeSpawns = 0;
+    private readonly activeRunCleanups = new Set<() => Promise<void>>();
     private source: LanguageTestsSource | undefined;
     private readonly queue = new DiscoveryQueue(() => this.discover(), () => this.source?.active() ?? false);
     /** Whether the tree has come from SourceKit-LSP in this window: an answer that fails then leaves it as it is. */
@@ -146,6 +173,12 @@ export class XCTestController implements vscode.Disposable {
     refresh(): void {
         const settled = this.source?.settled ?? Promise.resolve();
         void settled.then(() => this.queue.ask(false));
+    }
+
+    async cancelActiveRuns(): Promise<void> {
+        const cleanups = [...this.activeRunCleanups];
+        this.activeRunCleanups.clear();
+        await Promise.allSettled(cleanups.map((cleanup) => cleanup()));
     }
 
     dispose(): void {
@@ -342,39 +375,99 @@ export class XCTestController implements vscode.Disposable {
 
         await this.markDerivedDataWorkspace();
         const run = this.controller.createTestRun(request);
-        const itemsToRun = request.include || this.getAllTopLevelItems();
+        const toolchain = currentXcodeToolchain();
+        const session = startRun({
+            kind: 'test',
+            workspacePath: this.rootPath,
+            projectFile: config.projectFile,
+            schemeName: config.schemeName,
+            targetName: config.targetName,
+            configuration: DEFAULT_BUILD_CONFIGURATION,
+            destination: runDestinationFromConfig(config),
+            devBundleId: config.devBundleId === true,
+            xcodeVersion: formatXcodeVersion(toolchain),
+            log: this.log,
+        });
+        let activeProc: cp.ChildProcess | undefined;
+        const cleanup = async (): Promise<void> => {
+            await killChildAndWait(activeProc);
+            await session.finish({
+                status: 'cancelled',
+                exitCode: 0,
+                passed: 0,
+                failed: 0,
+                skipped: 0,
+                failures: [],
+                tests: [],
+            });
+        };
+        this.activeRunCleanups.add(cleanup);
+        try {
+            const itemsToRun = request.include || this.getAllTopLevelItems();
 
-        for (const item of itemsToRun) {
-            this.enqueueAll(run, item);
+            for (const item of itemsToRun) {
+                this.enqueueAll(run, item);
+            }
+
+            const includeFilters = itemsToRun.map(item => item.id);
+            const excludeFilters = request.exclude
+                ? request.exclude.map(item => item.id)
+                : [];
+
+            const leafItems = this.collectLeafItems(itemsToRun);
+            const coverageBundle = options?.coverage ? path.join(derivedDataPathForScheme(this.rootPath, config.schemeName), 'coverage.xcresult') : undefined;
+            if (coverageBundle !== undefined) {
+                this.coverageResultPath = coverageBundle;
+            }
+            const stream = this.resultStreamFor(config, run, coverageBundle !== undefined);
+            const commandLine = testingViewCommandLine(config, this.rootPath, {
+                action: 'test',
+                include: includeFilters,
+                exclude: excludeFilters,
+                coverageBundle,
+                resultStream: stream && { file: stream.file, bundle: stream.bundle },
+            }, toolchain);
+            const { results, exitCode } = await this.executeAndParse(run, commandLine, token, stream, (chunk) => session.appendLog(chunk), (proc) => { activeProc = proc; });
+
+            const cancelled = token.isCancellationRequested;
+            this.settle(run, results, leafItems, cancelled);
+
+            const summary = results.summary();
+            const includeBuildDiagnostics = !cancelled && exitCode !== 0 && summary.failed === 0;
+            let xcresult = undefined;
+            if (includeBuildDiagnostics) {
+                const bundle = coverageBundle ?? stream?.bundle;
+                if (bundle) {
+                    xcresult = await readBuildResultBundle(bundle, this.log);
+                }
+            }
+            const status = cancelled
+                ? 'cancelled'
+                : (exitCode === 0 && summary.failed === 0 ? 'passed' : 'failed');
+            await session.finish({
+                status,
+                exitCode,
+                ...summary,
+                includeBuildDiagnostics,
+                ...(xcresult !== undefined ? { xcresult } : {}),
+            });
+
+            if (options?.coverage) {
+                await this.loadCoverageResults(run);
+            }
+        } finally {
+            this.activeRunCleanups.delete(cleanup);
+            await session.finish({
+                status: token.isCancellationRequested ? 'cancelled' : 'failed',
+                exitCode: 1,
+                passed: 0,
+                failed: 0,
+                skipped: 0,
+                failures: [],
+                tests: [],
+            });
+            run.end();
         }
-
-        const includeFilters = itemsToRun.map(item => item.id);
-        const excludeFilters = request.exclude
-            ? request.exclude.map(item => item.id)
-            : [];
-
-        const leafItems = this.collectLeafItems(itemsToRun);
-        const coverageBundle = options?.coverage ? path.join(derivedDataPathForScheme(this.rootPath, config.schemeName), 'coverage.xcresult') : undefined;
-        if (coverageBundle !== undefined) {
-            this.coverageResultPath = coverageBundle;
-        }
-        const stream = this.resultStreamFor(config, run, coverageBundle !== undefined);
-        const commandLine = testingViewCommandLine(config, this.rootPath, {
-            action: 'test',
-            include: includeFilters,
-            exclude: excludeFilters,
-            coverageBundle,
-            resultStream: stream && { file: stream.file, bundle: stream.bundle },
-        }, currentXcodeToolchain());
-        const results = await this.executeAndParse(run, commandLine, token, stream);
-
-        this.settle(run, results, leafItems, token.isCancellationRequested);
-
-        if (options?.coverage) {
-            await this.loadCoverageResults(run);
-        }
-
-        run.end();
     }
 
     private async debugHandler(
@@ -389,162 +482,253 @@ export class XCTestController implements vscode.Disposable {
 
         await this.markDerivedDataWorkspace();
         const run = this.controller.createTestRun(request);
-        const itemsToRun = request.include || this.getAllTopLevelItems();
-
-        for (const item of itemsToRun) {
-            this.enqueueAll(run, item);
-        }
-
-        const includeFilters = itemsToRun.map(item => item.id);
-        const excludeFilters = request.exclude
-            ? request.exclude.map(item => item.id)
-            : [];
-
-        // 1. Build for testing
         const toolchain = currentXcodeToolchain();
-        const buildForTestingCmd = testingViewCommandLine(config, this.rootPath, { action: 'build-for-testing', include: includeFilters, exclude: excludeFilters }, toolchain);
-
-        run.appendOutput('Building for testing...\r\n');
-        this.activeSpawns++;
-        const buildExitCode = await new Promise<number>((resolve) => {
-            let settled = false;
-            const settle = (code: number) => {
-                if (settled) { return; }
-                settled = true;
-                this.activeSpawns--;
-                resolve(code);
-            };
-            const proc = cp.spawn('/bin/zsh', ['-c', buildForTestingCmd], {
-                cwd: this.rootPath,
-                env: process.env,
-            });
-            proc.stdout?.on('data', (data: Buffer) => {
-                run.appendOutput(data.toString().replace(/\r?\n/g, '\r\n'));
-            });
-            proc.stderr?.on('data', (data: Buffer) => {
-                run.appendOutput(data.toString().replace(/\r?\n/g, '\r\n'));
-            });
-            proc.on('close', (code) => settle(code ?? 1));
-            proc.on('error', () => settle(1));
-            const buildCancel = token.onCancellationRequested(() => {
-                try { proc.kill('SIGTERM'); } catch { /* already exited */ }
-            });
-            proc.on('close', () => buildCancel.dispose());
+        const session = startRun({
+            kind: 'test',
+            workspacePath: this.rootPath,
+            projectFile: config.projectFile,
+            schemeName: config.schemeName,
+            targetName: config.targetName,
+            configuration: DEFAULT_BUILD_CONFIGURATION,
+            destination: runDestinationFromConfig(config),
+            devBundleId: config.devBundleId === true,
+            xcodeVersion: formatXcodeVersion(toolchain),
+            log: this.log,
         });
+        let buildBundlePath: string | undefined;
+        let activeProc: cp.ChildProcess | undefined;
+        const cleanup = async (): Promise<void> => {
+            await killChildAndWait(activeProc);
+            const bundle = buildBundlePath;
+            buildBundlePath = undefined;
+            await session.finish({
+                status: 'cancelled',
+                exitCode: 0,
+                passed: 0,
+                failed: 0,
+                skipped: 0,
+                failures: [],
+                tests: [],
+                includeBuildDiagnostics: false,
+                resultBundlePath: bundle,
+            });
+        };
+        this.activeRunCleanups.add(cleanup);
+        try {
+            const itemsToRun = request.include || this.getAllTopLevelItems();
 
-        if (buildExitCode !== 0 || token.isCancellationRequested) {
-            run.appendOutput('\r\nBuild for testing failed.\r\n');
-            const leafItems = this.collectLeafItems(itemsToRun);
-            for (const item of leafItems) {
-                run.errored(item, new vscode.TestMessage('Build for testing failed'));
+            for (const item of itemsToRun) {
+                this.enqueueAll(run, item);
             }
-            run.end();
-            return;
-        }
 
-        // 2. Boot simulator
-        if (getDestinationType(config) === 'simulator') {
-            const udid = config.simulatorUdid || config.simulatorDevice;
-            try {
-                await execFile('xcrun', ['simctl', 'boot', udid]).catch(() => {});
-                await revealSimulator(udid);
-            } catch { /* already booted, or no simulator app to show */ }
-        }
+            const includeFilters = itemsToRun.map(item => item.id);
+            const excludeFilters = request.exclude
+                ? request.exclude.map(item => item.id)
+                : [];
 
-        // 3. Start test-without-building AND attach debugger simultaneously
-        const folder = vscode.workspace.workspaceFolders?.[0];
+            // 1. Build for testing
+            buildBundlePath = tryCreateTransientResultBundlePath(this.log);
+            const buildForTestingCmd = testingViewCommandLine(config, this.rootPath, {
+                action: 'build-for-testing',
+                include: includeFilters,
+                exclude: excludeFilters,
+                resultBundlePath: buildBundlePath,
+            }, toolchain);
 
-        // Attach by pid, scoped to the target device: a simulator app is an ordinary
-        // host process, so `--name` would match the same app on another booted simulator.
-        // Nothing suspends the test host (xcodebuild owns the launch), so poll for the
-        // new pid and rely on XCTest init idling long enough for the attach to land.
-        const attachAbort = new AbortController();
-        let attachDone: Promise<void> | undefined;
-        // Capture the session this run's attach starts, so the post-test stop can
-        // reap exactly that session — stopDebugging() with no argument stops ALL
-        // sessions, and a run whose attach never happened must not tear down
-        // unrelated debugging.
-        const testSessionName = `Debug Tests (${config.productName})`;
-        let testSession: vscode.DebugSession | undefined;
-        const sessionCapture = vscode.debug.onDidStartDebugSession((session) => {
-            if (!testSession && session.name === testSessionName) {
-                testSession = session;
-            }
-        });
-        if (folder && getDestinationType(config) === 'simulator') {
-            const udid = config.simulatorUdid || config.simulatorDevice;
-            const query = { udid, productName: config.productName };
-            const preLaunchPids = new Set(
-                (await listSimulatorAppProcesses(query)).map((p) => p.pid)
-            );
-            attachDone = (async () => {
-                // xcodebuild may stage for minutes before launching the host; the abort ends the poll as soon as tests finish.
-                const proc = await waitForNewSimulatorAppProcess(query, preLaunchPids, {
-                    timeoutMs: 600000,
-                    signal: attachAbort.signal,
+            run.appendOutput('Building for testing...\r\n');
+            this.activeSpawns++;
+            const buildExitCode = await new Promise<number>((resolve) => {
+                let settled = false;
+                const settle = (code: number) => {
+                    if (settled) { return; }
+                    settled = true;
+                    activeProc = undefined;
+                    this.activeSpawns--;
+                    resolve(code);
+                };
+                const proc = cp.spawn('/bin/zsh', ['-c', buildForTestingCmd], {
+                    cwd: this.rootPath,
+                    env: process.env,
                 });
-                if (!proc || token.isCancellationRequested) { return; }
+                activeProc = proc;
+                proc.stdout?.on('data', (data: Buffer) => {
+                    const raw = data.toString();
+                    session.appendLog(raw);
+                    run.appendOutput(raw.replace(/\r?\n/g, '\r\n'));
+                });
+                proc.stderr?.on('data', (data: Buffer) => {
+                    const raw = data.toString();
+                    session.appendLog(raw);
+                    run.appendOutput(raw.replace(/\r?\n/g, '\r\n'));
+                });
+                proc.on('close', (code) => settle(code ?? 1));
+                proc.on('error', () => settle(1));
+                const buildCancel = token.onCancellationRequested(() => {
+                    try { proc.kill('SIGTERM'); } catch { /* already exited */ }
+                });
+                proc.on('close', () => buildCancel.dispose());
+            });
+
+            if (buildExitCode !== 0 || token.isCancellationRequested) {
+                run.appendOutput('\r\nBuild for testing failed.\r\n');
+                const leafItems = this.collectLeafItems(itemsToRun);
+                for (const item of leafItems) {
+                    run.errored(item, new vscode.TestMessage('Build for testing failed'));
+                }
+                const cancelled = token.isCancellationRequested;
+                const failedBundle = buildBundlePath;
+                buildBundlePath = undefined;
+                await session.finish({
+                    status: cancelled ? 'cancelled' : 'failed',
+                    exitCode: buildExitCode,
+                    passed: 0,
+                    failed: 0,
+                    skipped: 0,
+                    failures: [],
+                    tests: [],
+                    includeBuildDiagnostics: !cancelled,
+                    resultBundlePath: failedBundle,
+                });
+                return;
+            }
+
+            if (buildBundlePath) {
+                const doneBundle = buildBundlePath;
+                buildBundlePath = undefined;
+                await removeTransientResultBundle(doneBundle, this.log);
+            }
+
+            // 2. Boot simulator
+            if (getDestinationType(config) === 'simulator') {
+                const udid = config.simulatorUdid || config.simulatorDevice;
+                try {
+                    await execFile('xcrun', ['simctl', 'boot', udid]).catch(() => {});
+                    await revealSimulator(udid);
+                } catch { /* already booted, or no simulator app to show */ }
+            }
+
+            // 3. Start test-without-building AND attach debugger simultaneously
+            const folder = vscode.workspace.workspaceFolders?.[0];
+
+            // Attach by pid, scoped to the target device: a simulator app is an ordinary
+            // host process, so `--name` would match the same app on another booted simulator.
+            // Nothing suspends the test host (xcodebuild owns the launch), so poll for the
+            // new pid and rely on XCTest init idling long enough for the attach to land.
+            const attachAbort = new AbortController();
+            let attachDone: Promise<void> | undefined;
+            // Capture the session this run's attach starts, so the post-test stop can
+            // reap exactly that session — stopDebugging() with no argument stops ALL
+            // sessions, and a run whose attach never happened must not tear down
+            // unrelated debugging.
+            const testSessionName = `Debug Tests (${config.productName})`;
+            let testSession: vscode.DebugSession | undefined;
+            const sessionCapture = vscode.debug.onDidStartDebugSession((started) => {
+                if (!testSession && started.name === testSessionName) {
+                    testSession = started;
+                }
+            });
+            if (folder && getDestinationType(config) === 'simulator') {
+                const udid = config.simulatorUdid || config.simulatorDevice;
+                const query = { udid, productName: config.productName };
+                const preLaunchPids = new Set(
+                    (await listSimulatorAppProcesses(query)).map((p) => p.pid)
+                );
+                attachDone = (async () => {
+                    // xcodebuild may stage for minutes before launching the host; the abort ends the poll as soon as tests finish.
+                    const proc = await waitForNewSimulatorAppProcess(query, preLaunchPids, {
+                        timeoutMs: 600000,
+                        signal: attachAbort.signal,
+                    });
+                    if (!proc || token.isCancellationRequested) { return; }
+                    const debugConfig: vscode.DebugConfiguration = {
+                        type: 'lldb-dap',
+                        request: 'attach',
+                        name: testSessionName,
+                        stopOnEntry: false,
+                        attachCommands: [
+                            `process attach --pid ${proc.pid}`,
+                        ]
+                    };
+                    try {
+                        await vscode.debug.startDebugging(folder, debugConfig);
+                    } catch { /* surfaced by VS Code; tests keep running undebugged */ }
+                })();
+            } else if (folder && getDestinationType(config) !== 'mac') {
+                // A host-side ps poll cannot see on-device processes, so devices keep the name+waitfor attach.
                 const debugConfig: vscode.DebugConfiguration = {
                     type: 'lldb-dap',
                     request: 'attach',
                     name: testSessionName,
                     stopOnEntry: false,
                     attachCommands: [
-                        `process attach --pid ${proc.pid}`,
+                        `process attach --name ${lldbQuoted(config.productName)} --waitfor --include-existing`,
                     ]
                 };
-                try {
-                    await vscode.debug.startDebugging(folder, debugConfig);
-                } catch { /* surfaced by VS Code; tests keep running undebugged */ }
-            })();
-        } else if (folder && getDestinationType(config) !== 'mac') {
-            // A host-side ps poll cannot see on-device processes, so devices keep the name+waitfor attach.
-            const debugConfig: vscode.DebugConfiguration = {
-                type: 'lldb-dap',
-                request: 'attach',
-                name: testSessionName,
-                stopOnEntry: false,
-                attachCommands: [
-                    `process attach --name ${lldbQuoted(config.productName)} --waitfor --include-existing`,
-                ]
-            };
-            vscode.debug.startDebugging(folder, debugConfig);
+                vscode.debug.startDebugging(folder, debugConfig);
+            }
+
+            // Run test-without-building (this launches the app, the attach catches it). The stream's file is made only now,
+            // so nothing awaited before the run can leave it behind.
+            const leafItems = this.collectLeafItems(itemsToRun);
+            const stream = this.resultStreamFor(config, run, false);
+            const testCmd = testingViewCommandLine(config, this.rootPath, {
+                action: 'test-without-building',
+                include: includeFilters,
+                exclude: excludeFilters,
+                resultStream: stream && { file: stream.file, bundle: stream.bundle },
+            }, toolchain);
+            const { results, exitCode } = await this.executeAndParse(run, testCmd, token, stream, (chunk) => session.appendLog(chunk), (proc) => { activeProc = proc; });
+
+            // Let an in-flight attach settle so the stop below sees a registered session.
+            attachAbort.abort();
+            if (attachDone) { await attachDone; }
+            sessionCapture.dispose();
+
+            const cancelled = token.isCancellationRequested;
+            this.settle(run, results, leafItems, cancelled);
+
+            // Stop exactly the session this run started, if any. mac runs (and runs
+            // whose attach never happened) capture nothing and stop nothing.
+            if (testSession) {
+                vscode.debug.stopDebugging(testSession);
+            }
+
+            const summary = results.summary();
+            const status = cancelled
+                ? 'cancelled'
+                : (exitCode === 0 && summary.failed === 0 ? 'passed' : 'failed');
+            await session.finish({
+                status,
+                exitCode,
+                ...summary,
+                includeBuildDiagnostics: false,
+            });
+        } finally {
+            this.activeRunCleanups.delete(cleanup);
+            if (buildBundlePath) {
+                await removeTransientResultBundle(buildBundlePath, this.log);
+            }
+            await session.finish({
+                status: token.isCancellationRequested ? 'cancelled' : 'failed',
+                exitCode: 1,
+                passed: 0,
+                failed: 0,
+                skipped: 0,
+                failures: [],
+                tests: [],
+            });
+            run.end();
         }
-
-        // Run test-without-building (this launches the app, the attach catches it). The stream's file is made only now,
-        // so nothing awaited before the run can leave it behind.
-        const leafItems = this.collectLeafItems(itemsToRun);
-        const stream = this.resultStreamFor(config, run, false);
-        const testCmd = testingViewCommandLine(config, this.rootPath, {
-            action: 'test-without-building',
-            include: includeFilters,
-            exclude: excludeFilters,
-            resultStream: stream && { file: stream.file, bundle: stream.bundle },
-        }, toolchain);
-        const results = await this.executeAndParse(run, testCmd, token, stream);
-
-        // Let an in-flight attach settle so the stop below sees a registered session.
-        attachAbort.abort();
-        if (attachDone) { await attachDone; }
-        sessionCapture.dispose();
-
-        this.settle(run, results, leafItems, token.isCancellationRequested);
-
-        // Stop exactly the session this run started, if any. mac runs (and runs
-        // whose attach never happened) capture nothing and stop nothing.
-        if (testSession) {
-            vscode.debug.stopDebugging(testSession);
-        }
-
-        run.end();
     }
 
     private executeAndParse(
         run: vscode.TestRun,
         commandLine: string,
         token: vscode.CancellationToken,
-        stream?: ResultStreamFile
-    ): Promise<RunResults> {
+        stream?: ResultStreamFile,
+        onOutput?: (rawChunk: string) => void,
+        onProcess?: (proc: cp.ChildProcess | undefined) => void
+    ): Promise<{ results: RunResults; exitCode: number }> {
         this.activeSpawns++;
         const results = new RunResults(this.index.keys());
         // The stream is read on from where the last read ended while the run goes, and once more when it has ended.
@@ -571,11 +755,12 @@ export class XCTestController implements vscode.Disposable {
             }
         };
         const streamTimer = stream ? setInterval(readStream, STREAM_READ_MS) : undefined;
-        return new Promise<RunResults>((resolve) => {
+        return new Promise<{ results: RunResults; exitCode: number }>((resolve) => {
             const proc = cp.spawn('/bin/zsh', ['-c', commandLine], {
                 cwd: this.rootPath,
                 env: process.env,
             });
+            onProcess?.(proc);
 
             const cancelListener = token.onCancellationRequested(() => {
                 try { proc.kill('SIGTERM'); } catch { /* already exited */ }
@@ -585,7 +770,9 @@ export class XCTestController implements vscode.Disposable {
             let buffer = '';
 
             const handleData = (data: Buffer) => {
-                buffer += data.toString();
+                const raw = data.toString();
+                onOutput?.(raw);
+                buffer += raw;
                 const lines = buffer.split('\n');
                 buffer = lines.pop() || '';
                 for (const line of lines) {
@@ -597,9 +784,10 @@ export class XCTestController implements vscode.Disposable {
             proc.stderr?.on('data', handleData);
 
             let finished = false;
-            const done = () => {
+            const done = (exitCode: number) => {
                 if (finished) { return; }
                 finished = true;
+                onProcess?.(undefined);
                 this.activeSpawns--;
                 cancelListener.dispose();
                 if (buffer.length > 0) {
@@ -608,11 +796,11 @@ export class XCTestController implements vscode.Disposable {
                 if (streamTimer) { clearInterval(streamTimer); }
                 readStream();
                 stream?.dispose();
-                resolve(results);
+                resolve({ results, exitCode });
             };
 
-            proc.on('close', done);
-            proc.on('error', done);
+            proc.on('close', (code, signal) => done(signal === 'SIGTERM' && token.isCancellationRequested ? 0 : (code ?? 1)));
+            proc.on('error', () => done(1));
         });
     }
 

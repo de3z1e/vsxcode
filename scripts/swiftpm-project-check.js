@@ -177,6 +177,7 @@ const OUT = path.join(__dirname, '..', 'out');
 const { derivedDataWorkspacePath, indexPathForWorkspace } = require(path.join(OUT, 'utils', 'destination.js'));
 const { bundleIdsInEveryConfiguration } = require(path.join(OUT, 'utils', 'bundleId.js'));
 const { derivedSourcesPathForWorkspace } = require(path.join(OUT, 'utils', 'coreDataCodegen.js'));
+const { runsPathForWorkspace } = require(path.join(OUT, 'utils', 'runRecords.js'));
 
 const FIXTURES = path.join(__dirname, 'fixtures');
 
@@ -362,6 +363,7 @@ function cleanUp(workspace) {
     fs.rmSync(indexPathForWorkspace(workspace.root), { recursive: true, force: true });
     fs.rmSync(derivedSourcesPathForWorkspace(workspace.root), { recursive: true, force: true });
     fs.rmSync(derivedDataWorkspacePath(workspace.root), { recursive: true, force: true });
+    fs.rmSync(runsPathForWorkspace(workspace.root), { recursive: true, force: true });
 }
 
 function makeWorkspace(kind) {

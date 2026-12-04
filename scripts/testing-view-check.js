@@ -549,6 +549,30 @@ function checkRuns() {
     const repeatMessages = [...repeatFailed, ...repeatEnd].filter((decision) => decision.kind === 'failed').flatMap((decision) => decision.messages);
     report(repeatIssue.length === 0 && repeatMessages.length === 1 && repeatMessages[0].text === 'iter 2 failed' && repeatMessages[0].line === 20,
         'an issue before finish on a repeating test after a passing iteration keeps its message and line', JSON.stringify({ repeatIssue, repeatMessages }));
+
+    // RunResults.summary(): final verdicts, 0-based -> 1-based line conversion, NSNotFound guard, and crash DID_NOT_FINISH fallback.
+    const sumResults = new RunResults([`${T}/S/pass()`, `${T}/S/fail()`, `${T}/S/crash()`, `${T}/S/unrun()`, `${T}/S/badLine()`]);
+    sumResults.stream({ kind: 'finished', target: T, path: 'S/pass()', status: 'Success', durationMs: 12, args: undefined, iteration: 1, repeating: false });
+    sumResults.stream({ kind: 'started', identifier: 'S/fail()' });
+    sumResults.stream({ kind: 'issue', name: 'S/fail()', message: 'expected 2', file: '/check/T.swift', line: 9 });
+    sumResults.stream({ kind: 'finished', target: T, path: 'S/fail()', status: 'Failure', durationMs: 25, args: undefined, iteration: 1, repeating: false });
+    sumResults.stream({ kind: 'started', identifier: 'S/badLine()' });
+    sumResults.stream({ kind: 'issue', name: 'S/badLine()', message: 'nsNotFound line', file: '/check/T.swift', line: 9223372036854775807 });
+    sumResults.stream({ kind: 'finished', target: T, path: 'S/badLine()', status: 'Failure', durationMs: 5, args: undefined, iteration: 1, repeating: false });
+    sumResults.stream({ kind: 'started', identifier: 'S/crash()' });
+    sumResults.end([`${T}/S/pass()`, `${T}/S/fail()`, `${T}/S/crash()`, `${T}/S/unrun()`, `${T}/S/badLine()`], false);
+    const summary = sumResults.summary();
+    const failEntry = summary.failures.find((f) => f.id === `${T}/S/fail()`);
+    const badLineEntry = summary.failures.find((f) => f.id === `${T}/S/badLine()`);
+    const crashEntry = summary.failures.find((f) => f.id === `${T}/S/crash()`);
+    report(
+        summary.passed === 1 && summary.failed === 3 && summary.skipped === 1 && summary.tests.length === 5
+            && failEntry?.messages.length === 1 && failEntry.messages[0].line === 10 && failEntry.messages[0].file === '/check/T.swift'
+            && badLineEntry?.messages.length === 1 && badLineEntry.messages[0].line === undefined
+            && crashEntry?.messages.length === 1 && /did not finish/.test(crashEntry.messages[0].text),
+        'RunResults.summary() returns counts, 1-based failure lines, NSNotFound guard, and crash fallback',
+        JSON.stringify({ passed: summary.passed, failed: summary.failed, skipped: summary.skipped, failLine: failEntry?.messages[0]?.line, badLine: badLineEntry?.messages[0]?.line })
+    );
 }
 
 function checkScan() {

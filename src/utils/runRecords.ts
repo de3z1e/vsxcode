@@ -7,8 +7,10 @@ import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { promisify } from 'util';
-import type { DestinationType } from '../types/interfaces';
+import type { BuildTaskConfig, DestinationType } from '../types/interfaces';
 import { workspaceKey, writeWorkspaceMarker } from './coreDataCodegen';
+import { getDestinationType } from './destination';
+import type { XcodeToolchain } from './xcodeToolchain';
 
 const execFile = promisify(execFileCallback) as (
     file: string,
@@ -269,6 +271,21 @@ export function runsPathForWorkspace(workspacePath: string, baseOverride?: strin
     return path.join(baseOverride ?? runsBasePath(), workspaceKey(workspacePath));
 }
 
+export function runDestinationFromConfig(config: BuildTaskConfig): RunDestination {
+    const type = getDestinationType(config);
+    const name = config.simulatorDevice || (type === 'mac' ? 'My Mac' : '');
+    const udid = type === 'simulator'
+        ? (config.simulatorUdid || undefined)
+        : type === 'device'
+            ? (config.simulatorUdid || config.deviceIdentifier || undefined)
+            : undefined;
+    return udid !== undefined ? { type, name, udid } : { type, name };
+}
+
+export function formatXcodeVersion(toolchain: Pick<XcodeToolchain, 'version'>): string | undefined {
+    return toolchain.version ? `${toolchain.version.major}.${toolchain.version.minor}` : undefined;
+}
+
 export function latestRunsPath(workspacePath: string, baseOverride?: string): string {
     return path.join(runsPathForWorkspace(workspacePath, baseOverride), LATEST_FILE);
 }
@@ -316,6 +333,17 @@ export function createTransientResultBundlePath(): string {
     const tmpRoot = fs.realpathSync.native(os.tmpdir());
     const dir = fs.mkdtempSync(path.join(tmpRoot, TRANSIENT_RESULT_PREFIX));
     return path.join(dir, 'build.xcresult');
+}
+
+/** Non-fatal wrapper around `createTransientResultBundlePath()` so an unwritable `tmpdir()` degrades to log-only parsing. */
+export function tryCreateTransientResultBundlePath(log: (message: string) => void = () => {}): string | undefined {
+    try {
+        return createTransientResultBundlePath();
+    } catch (error) {
+        const message = (error as { message?: string }).message || String(error);
+        log(`[run-records] could not create transient result bundle path (using log-only diagnostics): ${message}`);
+        return undefined;
+    }
 }
 
 /** Deletes a transient `.xcresult` and its `vsxcode-build-result-*` parent directory, refusing symlinks or paths outside real `os.tmpdir()`. */
@@ -378,7 +406,8 @@ const SNIPPET_INLINE_NOTE = /^\s*\|[\s|]*(?:\|-|`-)\s+note:\s*(.*)$/;
 const SNIPPET_CONTINUATION = /^\s*\|/;
 const XCODEBUILD_DIAG_LINE = /^\s*xcodebuild:\s+(error|warning):\s+(.*)$/;
 const BUILD_STEP_BOUNDARY = /^(?:SwiftCompile\b|SwiftEmitModule\b|CompileSwift\b|CompileC\b|Ld\b|PhaseScriptExecution\b|MergeSwiftModule\b|Failed frontend command:|\*\* BUILD |Command\s+.+\s+failed with a nonzero exit code)/;
-const GENERIC_XCODEBUILD_ERROR = /^xcodebuild encountered an error \(\d+\)$/;
+const GENERIC_XCODEBUILD_ERROR = /^(?:xcodebuild encountered an error \(\d+\)|Testing cancelled because the build failed\.?)$/;
+const XCTEST_ASSERTION_MESSAGE = /^-\[[\w.]+\s+\w+\]\s*:/;
 const DIAGNOSTIC_GROUP_SUFFIX = /\s*\[#[^\]]+\]$/;
 
 function canonicalFileForKey(file: string | undefined): string {
@@ -575,6 +604,10 @@ export function parseBuildDiagnostics(
             const parsedCol = primaryMatch[3] !== undefined ? Number(primaryMatch[3]) : undefined;
             const severity: 'error' | 'warning' = primaryMatch[4] === 'warning' ? 'warning' : 'error';
             const message = primaryMatch[5].trim();
+            // XCTest assertion lines (`<file>:<line>: error: -[Module.Class method] : ...`) are test failures, not compiler errors.
+            if (XCTEST_ASSERTION_MESSAGE.test(message)) {
+                continue;
+            }
             // Preserve strict 1-based line invariant: omit line & column when compiler reports line 0 (`<unknown>:0:`).
             const line = Number.isSafeInteger(parsedLine) && parsedLine > 0 ? parsedLine : undefined;
             const column = line !== undefined && parsedCol !== undefined && Number.isSafeInteger(parsedCol) && parsedCol > 0 ? parsedCol : undefined;
@@ -611,7 +644,11 @@ export function parseBuildDiagnostics(
     }
 
     if (xcresult) {
-        const hadSpecificErrors = errors.length > 0;
+        const hadSpecificXcresultErrors = Array.isArray(xcresult.errors) && xcresult.errors.some((issue) => {
+            const msg = typeof issue.message === 'string' ? issue.message.trim() : '';
+            return msg.length > 0 && !GENERIC_XCODEBUILD_ERROR.test(msg);
+        });
+        const hadSpecificErrors = errors.length > 0 || hadSpecificXcresultErrors;
         const mergeIssues = (issues: readonly XcresultIssue[] | undefined, severity: 'error' | 'warning'): void => {
             if (!Array.isArray(issues)) {
                 return;
@@ -1193,7 +1230,7 @@ export function startRun(options: StartRunOptions): RunRecordSession {
                     let xcresult = opts.xcresult;
                     if (opts.resultBundlePath) {
                         try {
-                            if (!xcresult) {
+                            if (!xcresult && opts.status !== 'cancelled') {
                                 xcresult = await readBuildResultBundle(opts.resultBundlePath, log);
                             }
                         } finally {
@@ -1221,7 +1258,7 @@ export function startRun(options: StartRunOptions): RunRecordSession {
                         let xcresult = opts.xcresult;
                         if (opts.resultBundlePath) {
                             try {
-                                if (!xcresult) {
+                                if (!xcresult && opts.status !== 'cancelled') {
                                     xcresult = await readBuildResultBundle(opts.resultBundlePath, log);
                                 }
                             } finally {
@@ -1276,5 +1313,112 @@ export function startRun(options: StartRunOptions): RunRecordSession {
 
             return finishPromise;
         },
+    };
+}
+
+// ── macOS lldb-dap launch observer ───────────────────────────────────────────
+
+export interface DapLaunchObserver {
+    onClientMessage(message: unknown): void;
+    onAdapterMessage(message: unknown): void;
+    finalize(options?: { cancelled?: boolean }): Promise<RunRecord>;
+}
+
+/** Observes a macOS `lldb-dap` `launch` session into `session`, excluding LLDB `console` status lines. */
+export function createDapLaunchObserver(session: RunRecordSession): DapLaunchObserver {
+    let exitCode: number | undefined;
+    let stopRequested = false;
+    let launchFailed = false;
+    let finalPromise: Promise<RunRecord> | undefined;
+
+    const finalize = (options?: { cancelled?: boolean }): Promise<RunRecord> => {
+        if (finalPromise) {
+            return finalPromise;
+        }
+        const cancelled = !launchFailed && (options?.cancelled === true || stopRequested);
+        const status: Exclude<RunStatus, 'running'> = launchFailed
+            ? 'failed'
+            : exitCode === 0
+                ? 'passed'
+                : cancelled
+                    ? 'cancelled'
+                    : 'failed';
+        const finalExitCode = exitCode !== undefined ? exitCode : (status === 'failed' ? 1 : undefined);
+        finalPromise = session.finish({
+            status,
+            ...(finalExitCode !== undefined ? { exitCode: finalExitCode } : {}),
+        });
+        return finalPromise;
+    };
+
+    return {
+        onClientMessage(message: unknown): void {
+            if (!message || typeof message !== 'object') {
+                return;
+            }
+            const msg = message as { type?: unknown; command?: unknown };
+            if (msg.type === 'request' && (msg.command === 'disconnect' || msg.command === 'terminate')) {
+                stopRequested = true;
+            }
+        },
+
+        onAdapterMessage(message: unknown): void {
+            if (!message || typeof message !== 'object') {
+                return;
+            }
+            const msg = message as {
+                type?: unknown;
+                command?: unknown;
+                success?: unknown;
+                message?: unknown;
+                event?: unknown;
+                body?: Record<string, unknown>;
+            };
+            // A failed `launch` response causes VS Code to send `disconnect` during teardown; record it as failed, not cancelled.
+            if (msg.type === 'response' && msg.command === 'launch' && msg.success === false) {
+                launchFailed = true;
+                const bodyErr = (msg.body as { error?: { format?: unknown } } | undefined)?.error?.format;
+                const reason = typeof msg.message === 'string' && msg.message.trim().length > 0
+                    ? msg.message.trim()
+                    : typeof bodyErr === 'string' && bodyErr.trim().length > 0
+                        ? bodyErr.trim()
+                        : undefined;
+                if (reason) {
+                    session.appendLog(`lldb-dap launch failed: ${reason}\n`);
+                }
+                return;
+            }
+            if (msg.type !== 'event' || typeof msg.event !== 'string') {
+                return;
+            }
+            const body = msg.body;
+            if (msg.event === 'process') {
+                const pid = body?.systemProcessId;
+                if (typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0) {
+                    session.updateMetadata({ pid });
+                }
+                return;
+            }
+            if (msg.event === 'output') {
+                const category = body?.category;
+                const output = body?.output;
+                if ((category === 'stdout' || category === 'stderr') && typeof output === 'string' && output.length > 0) {
+                    session.appendLog(output);
+                }
+                return;
+            }
+            if (msg.event === 'exited') {
+                const code = body?.exitCode;
+                if (typeof code === 'number' && Number.isSafeInteger(code)) {
+                    exitCode = code;
+                }
+                return;
+            }
+            if (msg.event === 'terminated') {
+                void finalize();
+            }
+        },
+
+        finalize,
     };
 }

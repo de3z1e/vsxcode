@@ -224,6 +224,33 @@ export interface RunMessage {
     line?: number;
 }
 
+/** A failure's message in `RunResults.summary()`, at its file's 1-based line when it has one. */
+export interface RunSummaryMessage {
+    text: string;
+    file?: string;
+    line?: number;
+}
+
+export interface RunSummaryFailure {
+    id: string;
+    durationMs?: number;
+    messages: RunSummaryMessage[];
+}
+
+export interface RunSummaryTest {
+    id: string;
+    status: 'passed' | 'failed' | 'skipped';
+    durationMs?: number;
+}
+
+export interface RunResultsSummary {
+    passed: number;
+    failed: number;
+    skipped: number;
+    failures: RunSummaryFailure[];
+    tests: RunSummaryTest[];
+}
+
 export type RunDecision =
     /** An item the tree doesn't hold, under `parent` (the root when undefined). */
     | { kind: 'create'; id: string; label: string; parent: string | undefined; nodeKind: TestNodeKind }
@@ -258,6 +285,8 @@ interface TestState {
     /** The console's failure lines and the stream's issues; only one source's are ever given. */
     readonly consoleMessages: RunMessage[];
     readonly issueMessages: RunMessage[];
+    /** Exact failure messages emitted by `give()`, including synthesized crash/timeout fallbacks. */
+    readonly givenMessages: RunMessage[];
     source?: 'console' | 'stream';
     /** How many of the chosen source's messages were given. */
     given: number;
@@ -290,7 +319,7 @@ export class RunResults {
     private test(id: string): TestState {
         let found = this.tests.get(id);
         if (!found) {
-            found = { argumentsOf: new Map(), started: false, parameterized: false, consoleMessages: [], issueMessages: [], given: 0 };
+            found = { argumentsOf: new Map(), started: false, parameterized: false, consoleMessages: [], issueMessages: [], givenMessages: [], given: 0 };
             this.tests.set(id, found);
         }
         return found;
@@ -390,6 +419,7 @@ export class RunResults {
             if (shown === 'failed' && fresh.length === 0) {
                 return [];
             }
+            test.givenMessages.push(...fresh);
             test.shown = 'failed';
             return [{ kind: 'failed', id, durationMs: test.durationMs, messages: fresh }];
         }
@@ -419,6 +449,47 @@ export class RunResults {
             }
         }
         return counts;
+    }
+
+    /** Read-only summary of final verdicts and failure messages (with 1-based line numbers) after `end`. */
+    summary(): RunResultsSummary {
+        let passed = 0;
+        let failed = 0;
+        let skipped = 0;
+        const failures: RunSummaryFailure[] = [];
+        const tests: RunSummaryTest[] = [];
+        for (const [id, test] of this.tests) {
+            if (test.shown === undefined || test.shown === 'started') {
+                continue;
+            }
+            if (test.shown === 'passed') {
+                passed += 1;
+            } else if (test.shown === 'failed') {
+                failed += 1;
+                failures.push({
+                    id,
+                    ...(test.durationMs !== undefined ? { durationMs: test.durationMs } : {}),
+                    messages: test.givenMessages.map((entry) => {
+                        const line = entry.line !== undefined && Number.isSafeInteger(entry.line) && entry.line >= 0
+                            ? entry.line + 1
+                            : undefined;
+                        return {
+                            text: entry.text,
+                            ...(entry.file !== undefined ? { file: entry.file } : {}),
+                            ...(line !== undefined ? { line } : {}),
+                        };
+                    }),
+                });
+            } else {
+                skipped += 1;
+            }
+            tests.push({
+                id,
+                status: test.shown,
+                ...(test.durationMs !== undefined ? { durationMs: test.durationMs } : {}),
+            });
+        }
+        return { passed, failed, skipped, failures, tests };
     }
 
     /** An XCTest console line's decisions, and the item it names (`idOf`) so the caller can route the line's output. */

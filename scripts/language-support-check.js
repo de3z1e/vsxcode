@@ -263,6 +263,7 @@ const runSteps = (workspace, steps, options = {}) => {
 const REPO = path.resolve(__dirname, '..');
 const OUT = path.join(REPO, 'out');
 const { indexPathForWorkspace, derivedDataPathForScheme, derivedDataWorkspacePath, derivedDataBasePath, editorBuildStampPath, editorDerivedDataPath, registeredAppsRecordPath } = require(path.join(OUT, 'utils', 'destination.js'));
+const { runsPathForWorkspace } = require(path.join(OUT, 'utils', 'runRecords.js'));
 const { derivedSourcesPathForWorkspace, workspaceKey } = require(path.join(OUT, 'utils', 'coreDataCodegen.js'));
 const { readRecord, recordFile } = require(path.join(OUT, 'buildServer', 'xcodeArguments.js'));
 
@@ -2938,6 +2939,7 @@ function unusedTrees() {
     const index = path.join(home, 'Library', 'Developer', 'VSCode', 'Index');
     const classes = path.join(home, 'Library', 'Developer', 'VSCode', 'DerivedSources');
     const derived = path.join(home, 'Library', 'Developer', 'VSCode', 'DerivedData');
+    const runs = path.join(home, 'Library', 'Developer', 'VSCode', 'Runs');
     const underHome = { languageClient: {}, environment: { HOME: home } };
     // A process that has ended.
     const ended = spawnSync(process.execPath, ['-e', '']).pid;
@@ -2959,6 +2961,7 @@ function unusedTrees() {
         ['31 days old with no process recorded, under Index', plant(index, 'OldOne')],
         ['31 days old with no process recorded, under DerivedSources', plant(classes, 'OldOne')],
         ['31 days old with no process recorded, under DerivedData', plant(derived, 'OldOne')],
+        ['31 days old with no process recorded, under Runs', plant(runs, 'OldOne')],
         ['31 days old, written by a process that has ended', plant(index, 'Ended', { pid: ended })]
     ];
     const stays = [
@@ -2995,8 +2998,8 @@ function unusedTrees() {
     report(fs.lstatSync(path.join(index, path.basename(linked))).isSymbolicLink(), 'and so does the link');
     report(!fs.existsSync(leftover), 'a folder that a pass left behind is removed');
     const said = (open.log || []).filter((line) => line.includes('[workspace-trees]'));
-    report(said.length === 1 && /of 4 workspace\(s\)/.test(said[0]) && goes.every(([, tree]) => said[0].includes(path.basename(tree))),
-        'the log names the four trees that went, once', said.map((line) => line.replace(/^\[[^\]]*\] /, '').slice(0, 90)).join(' | '));
+    report(said.length === 1 && /of 5 workspace\(s\)/.test(said[0]) && goes.every(([, tree]) => said[0].includes(path.basename(tree))),
+        'the log names the five trees that went, once', said.map((line) => line.replace(/^\[[^\]]*\] /, '').slice(0, 90)).join(' | '));
     let ownMarker = {};
     try { ownMarker = JSON.parse(fs.readFileSync(path.join(index, workspaceKey(workspace.root), 'workspace.json'), 'utf8')); } catch { /* reported below */ }
     report(ownMarker.workspacePath === workspace.root && Number.isInteger(ownMarker.pid) && ownMarker.pid > 0 && ownMarker.pid !== process.pid,
@@ -3035,7 +3038,7 @@ function unusedTrees() {
             `the marker is ${(ageMs / DAY).toFixed(1)} day(s) old`);
     }
 
-    // Opening a workspace in either mode refreshes an existing 31-day-old DerivedData marker without building.
+    // Opening a workspace in either mode refreshes existing 31-day-old DerivedData and Runs markers without building.
     for (const [modeLabel, isPackage] of [['in-memory mode', false], ['package mode', true]]) {
         const ws = makeWorkspace();
         if (isPackage) {
@@ -3046,14 +3049,25 @@ function unusedTrees() {
         fs.mkdirSync(path.join(ddTree, 'SyncApp'), { recursive: true });
         fs.writeFileSync(ddMarker, JSON.stringify({ workspacePath: ws.root, pid: ended }));
         dated(ddMarker, 31);
+        const runsTree = path.join(runs, workspaceKey(ws.root));
+        const runsMarker = path.join(runsTree, 'workspace.json');
+        fs.mkdirSync(runsTree, { recursive: true });
+        fs.writeFileSync(runsMarker, JSON.stringify({ workspacePath: ws.root, pid: ended }));
+        dated(runsMarker, 31);
         const [reopened] = runSteps(ws, [{ kind: 'activate' }], isPackage ? { environment: { HOME: home } } : underHome);
-        noCrash([reopened], `unused trees, DerivedData marker refresh (${modeLabel})`);
+        noCrash([reopened], `unused trees, DerivedData and Runs marker refresh (${modeLabel})`);
         let refreshedMarker = {};
         try { refreshedMarker = JSON.parse(fs.readFileSync(ddMarker, 'utf8')); } catch { /* reported below */ }
         const ageMs = Date.now() - fs.statSync(ddMarker).mtimeMs;
         report(ageMs < 10 * 60 * 1000 && refreshedMarker.workspacePath === ws.root && Number.isInteger(refreshedMarker.pid) && refreshedMarker.pid !== ended,
             `opening a workspace in ${modeLabel} refreshes a 31-day-old DerivedData marker without running a build`,
             `the marker is ${(ageMs / DAY).toFixed(1)} day(s) old`);
+        let refreshedRunsMarker = {};
+        try { refreshedRunsMarker = JSON.parse(fs.readFileSync(runsMarker, 'utf8')); } catch { /* reported below */ }
+        const runsAgeMs = Date.now() - fs.statSync(runsMarker).mtimeMs;
+        report(runsAgeMs < 10 * 60 * 1000 && refreshedRunsMarker.workspacePath === ws.root && Number.isInteger(refreshedRunsMarker.pid) && refreshedRunsMarker.pid !== ended,
+            `opening a workspace in ${modeLabel} refreshes a 31-day-old Runs marker without running a build`,
+            `the marker is ${(runsAgeMs / DAY).toFixed(1)} day(s) old`);
     }
 }
 
@@ -3093,6 +3107,7 @@ function main() {
             fs.rmSync(indexPathForWorkspace(workspace.root), { recursive: true, force: true });
             fs.rmSync(derivedSourcesPathForWorkspace(workspace.root), { recursive: true, force: true });
             fs.rmSync(derivedDataWorkspacePath(workspace.root), { recursive: true, force: true });
+            fs.rmSync(runsPathForWorkspace(workspace.root), { recursive: true, force: true });
             if (failures === 0) {
                 fs.rmSync(workspace.root, { recursive: true, force: true });
                 fs.rmSync(workspace.statePath, { force: true });

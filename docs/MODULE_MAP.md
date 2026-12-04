@@ -203,7 +203,9 @@ src/
 │   │                              VSXcode's own problem matcher (`$vsxcode-swiftc`, package.json); each build
 │   │                              task's process is counted as the user's activity, and in in-memory mode
 │   │                              starts once a build of the editor's is out of the way; a process that cannot
-│   │                              start ends its task with 1, the reason shown, its activity ended
+│   │                              start ends its task with 1, the reason shown, its activity ended; streams
+│   │                              build, test, and simulator/device launch tasks into Run Records (`runRecords.ts`)
+│   │                              with transient `.xcresult` / result-stream extraction and cancellation tracking
 │   ├── debugConfigProvider.ts   — vscode.DebugConfigurationProvider for lldb-dap attach configs
 │   ├── languageClient.ts        — the in-memory language support: the build graph of the selection handed to
 │   │                              the build server, and
@@ -237,8 +239,9 @@ src/
 │                                  the scan (package mode), discovered when asked and held during runs;
 │                                  execution (its zsh lines from buildTasks' testingViewCommandLine), XCTest
 │                                  console lines and the result stream's events read
-│                                  through RunResults, and xccov code coverage; each run is counted as the
-│                                  user's activity from its build to its end
+│                                  through RunResults (and persisted via `runRecords.ts` across Run, Coverage,
+│                                  and 2-phase Debug profiles), and xccov code coverage; each run is counted as
+│                                  the user's activity from its build to its end
 └── utils/
     ├── version.ts               — Swift/macOS version detection via xcrun, version comparison, cleanup(); the
     │                              first-launch check, one passed answer shared for a minute per selected Xcode
@@ -284,15 +287,16 @@ src/
     │                              build folder, its stamps and the record of what a Mac build registered; the destination the
     │                              editor's build names; xcodebuild's destination as plain words (never -sdk); where a Testing
     │                              view run's result bundle goes
-    ├── workspaceTrees.ts        — removeUnusedWorkspaceTrees: the trees (Index, DerivedSources, DerivedData) of
-    │                              workspaces no window has opened for 30 days, judged by their markers alone; the
+    ├── workspaceTrees.ts        — removeUnusedWorkspaceTrees: the trees (Index, DerivedSources, DerivedData, Runs)
+    │                              of workspaces no window has opened for 30 days, judged by their markers alone; the
     │                              `.gone` folders other passes left, by the pass's process in their name first
     │                              (no vscode import)
     ├── runRecords.ts            — structured per-workspace Run Records under `~/Library/Developer/VSCode/Runs/<workspaceKey>/`
     │                              (`schemaVersion: 1`, `<runId>.json`, 10 MB-capped `<runId>.log`, atomic `latest.json`
     │                              summary index with `byKind` and `lastFailure`, 20-run retention with `writerPid` liveness
     │                              protection), hybrid Swift 6.4 inline/cross-file note + `xcresulttool get build-results`
-    │                              diagnostic parser, transient `.xcresult` temp-dir boundary helpers (no vscode import)
+    │                              diagnostic parser (filtering XCTest assertion lines), transient `.xcresult` temp-dir
+    │                              boundary helpers, and `createDapLaunchObserver` for macOS `lldb-dap` launches (no vscode import)
     ├── debugStops.ts            — lldb-dap `stopped` classification for the attach tracker: launch artifacts
     │                              (SIGSTOP, negative-id breakpoints, no reason) are resumed; breakpoint, step,
     │                              pause (told apart from the launch SIGSTOP by the client's last request),

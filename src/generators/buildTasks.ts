@@ -63,9 +63,19 @@ export function lldbQuoted(text: string): string {
     return `"${text.replace(/[\\"]/g, '\\$&')}"`;
 }
 
-export function buildCommandLine(config: BuildTaskConfig, workspacePath: string): string {
+export interface BuildCommandOptions {
+    resultBundlePath?: string;
+}
+
+export interface TestCommandOptions extends BuildCommandOptions {
+    /** Optional `-resultStreamPath` file (must exist before launch and be paired with `resultBundlePath`). */
+    resultStreamPath?: string;
+}
+
+export function buildCommandLine(config: BuildTaskConfig, workspacePath: string, options?: BuildCommandOptions): string {
     const parts = [
         ...xcodebuildArgs(config, workspacePath, buildConfigurationOf(config)),
+        ...(options?.resultBundlePath !== undefined ? [`-resultBundlePath ${shellQuoted(options.resultBundlePath)}`] : []),
         'build 2>&1',
     ];
     // IconServices keys its icon cache on the .app wrapper's mod date, which incremental
@@ -151,9 +161,10 @@ export function editorListingCommandLine(projectFile: string, scheme: string, de
     ].join(' ');
 }
 
-export function buildForTestingCommandLine(config: BuildTaskConfig, workspacePath: string): string {
+export function buildForTestingCommandLine(config: BuildTaskConfig, workspacePath: string, options?: BuildCommandOptions): string {
     return [
         ...xcodebuildArgs(config, workspacePath, TEST_CONFIGURATION),
+        ...(options?.resultBundlePath !== undefined ? [`-resultBundlePath ${shellQuoted(options.resultBundlePath)}`] : []),
         `build-for-testing -only-testing:${shellQuoted(config.targetName)} 2>&1`,
     ].join(' ');
 }
@@ -163,24 +174,33 @@ export function buildForTestingCommandLine(config: BuildTaskConfig, workspacePat
 // so reading the cached config value would terminate/install/launch the
 // previous bundle id and silently run stale code. `set -eo pipefail` (set
 // by xcodebuildArgs for build tasks) aborts on plutil failure; for tasks
-// that don't run xcodebuild first, callers prepend `set -e;`.
+// that don't run xcodebuild first, callers prepend `set -eo pipefail;`.
 const BUNDLE_ID_FROM_INFOPLIST = (app: string): string =>
     `BID=$(plutil -extract CFBundleIdentifier raw -o - ${app}/Info.plist)`;
 
 const ASSERT_BID = `if [ -z "$BID" ]; then echo "ERROR: failed to read CFBundleIdentifier from Info.plist" >&2; exit 1; fi`;
 
-export function buildInstallCommandLine(config: BuildTaskConfig, workspacePath: string, toolchain: XcodeToolchain = currentXcodeToolchain()): string {
+export function buildInstallCommandLine(
+    config: BuildTaskConfig,
+    workspacePath: string,
+    toolchain: XcodeToolchain = currentXcodeToolchain(),
+    options?: BuildCommandOptions
+): string {
     // macOS has no simulator/device install step — Build & Run (Cmd+R) launches
     // the .app directly under lldb-dap. Guard the Tasks-menu entry point.
     if (getDestinationType(config) === 'mac') {
         return `echo 'error: Build and Install is not used for macOS targets. Use Build & Run (Cmd+R) instead.' >&2; exit 1`;
     }
     const appPath = appBundleShellWord(config, workspacePath);
+    const resultBundleArg = options?.resultBundlePath !== undefined
+        ? [`-resultBundlePath ${shellQuoted(options.resultBundlePath)}`]
+        : [];
 
     if (getDestinationType(config) === 'device') {
         const devId = devicectlId(config);
         return [
             ...xcodebuildArgs(config, workspacePath, buildConfigurationOf(config)),
+            ...resultBundleArg,
             'build 2>&1',
             `&& ${BUNDLE_ID_FROM_INFOPLIST(appPath)}`,
             `&& xcrun devicectl device install app --device ${shellQuoted(devId)} ${appPath}`,
@@ -191,6 +211,7 @@ export function buildInstallCommandLine(config: BuildTaskConfig, workspacePath: 
     const udid = config.simulatorUdid || config.simulatorDevice;
     return [
         ...xcodebuildArgs(config, workspacePath, buildConfigurationOf(config)),
+        ...resultBundleArg,
         'build 2>&1',
         `&& ${BUNDLE_ID_FROM_INFOPLIST(appPath)}`,
         `&& { xcrun simctl boot ${shellQuoted(udid)} 2>/dev/null || true`,
@@ -211,14 +232,24 @@ export function runAndDebugCommandLine(config: BuildTaskConfig, workspacePath: s
     const appPath = appBundleShellWord(config, workspacePath);
     if (getDestinationType(config) === 'device') {
         const devId = devicectlId(config);
-        return `set -e; ${BUNDLE_ID_FROM_INFOPLIST(appPath)}; ${ASSERT_BID}; xcrun devicectl device process launch --device ${shellQuoted(devId)} --console "$BID" 2>&1 | ${TIMESTAMP_LINES}`;
+        return `set -eo pipefail; ${BUNDLE_ID_FROM_INFOPLIST(appPath)}; ${ASSERT_BID}; xcrun devicectl device process launch --device ${shellQuoted(devId)} --console "$BID" 2>&1 | ${TIMESTAMP_LINES}`;
     }
     const udid = config.simulatorUdid || config.simulatorDevice;
-    return `set -e; ${BUNDLE_ID_FROM_INFOPLIST(appPath)}; ${ASSERT_BID}; xcrun simctl launch --console-pty --wait-for-debugger ${shellQuoted(udid)} "$BID" 2>&1 | ${TIMESTAMP_LINES}`;
+    return `set -eo pipefail; ${BUNDLE_ID_FROM_INFOPLIST(appPath)}; ${ASSERT_BID}; xcrun simctl launch --console-pty --wait-for-debugger ${shellQuoted(udid)} "$BID" 2>&1 | ${TIMESTAMP_LINES}`;
 }
 
-export function testCommandLine(config: BuildTaskConfig, workspacePath: string, toolchain: XcodeToolchain = currentXcodeToolchain()): string {
-    const args = [...xcodebuildArgs(config, workspacePath, TEST_CONFIGURATION), `test -only-testing:${shellQuoted(config.targetName)} 2>&1`];
+export function testCommandLine(
+    config: BuildTaskConfig,
+    workspacePath: string,
+    toolchain: XcodeToolchain = currentXcodeToolchain(),
+    options?: TestCommandOptions
+): string {
+    const args = [
+        ...xcodebuildArgs(config, workspacePath, TEST_CONFIGURATION),
+        ...(options?.resultBundlePath !== undefined ? [`-resultBundlePath ${shellQuoted(options.resultBundlePath)}`] : []),
+        ...(options?.resultStreamPath !== undefined ? [`-resultStreamPath ${shellQuoted(options.resultStreamPath)}`] : []),
+        `test -only-testing:${shellQuoted(config.targetName)} 2>&1`,
+    ];
     if (getDestinationType(config) === 'simulator') {
         const udid = config.simulatorUdid || config.simulatorDevice;
         args.unshift(`xcrun simctl boot ${shellQuoted(udid)} 2>/dev/null || true; ${revealSimulatorCommand(udid, toolchain)};`);
@@ -236,6 +267,8 @@ export interface TestingViewRun {
     coverageBundle?: string;
     /** The result stream's file, and the bundle a run names for it when Coverage names none. */
     resultStream?: { file: string; bundle?: string };
+    /** Optional transient bundle for `build-for-testing` when neither `coverageBundle` nor `resultStream.bundle` is set. */
+    resultBundlePath?: string;
 }
 
 /**
@@ -243,6 +276,9 @@ export interface TestingViewRun {
  * xcodebuild verbatim (measured: without them nothing runs). Debug boots the simulator itself, so only `test` does here.
  */
 export function testingViewCommandLine(config: BuildTaskConfig, workspacePath: string, run: TestingViewRun, toolchain: XcodeToolchain = currentXcodeToolchain()): string {
+    const standaloneBundle = run.coverageBundle === undefined && run.resultStream?.bundle === undefined
+        ? run.resultBundlePath
+        : undefined;
     const words = [
         'xcodebuild',
         '-project', shellQuoted(config.projectFile),
@@ -254,6 +290,7 @@ export function testingViewCommandLine(config: BuildTaskConfig, workspacePath: s
         ...devBundleIdOverrideArgs(config),
         ...(run.coverageBundle !== undefined ? ['-enableCodeCoverage', 'YES', '-resultBundlePath', shellQuoted(run.coverageBundle)] : []),
         ...(run.resultStream?.bundle !== undefined ? ['-resultBundlePath', shellQuoted(run.resultStream.bundle)] : []),
+        ...(standaloneBundle !== undefined ? ['-resultBundlePath', shellQuoted(standaloneBundle)] : []),
         ...(run.resultStream !== undefined ? ['-resultStreamPath', shellQuoted(run.resultStream.file)] : []),
         run.action,
         ...run.include.map((id) => `-only-testing:${shellQuoted(id)}`),
@@ -274,5 +311,5 @@ export function testingViewCommandLine(config: BuildTaskConfig, workspacePath: s
 export function debugConsoleCommandLine(config: BuildTaskConfig, workspacePath: string): string {
     const appPath = appBundleShellWord(config, workspacePath);
     const devId = devicectlId(config);
-    return `set -e; ${BUNDLE_ID_FROM_INFOPLIST(appPath)}; ${ASSERT_BID}; xcrun devicectl device process launch --device ${shellQuoted(devId)} --console --start-stopped --terminate-existing "$BID" 2>&1 | ${TIMESTAMP_LINES}`;
+    return `set -eo pipefail; ${BUNDLE_ID_FROM_INFOPLIST(appPath)}; ${ASSERT_BID}; xcrun devicectl device process launch --device ${shellQuoted(devId)} --console --start-stopped --terminate-existing "$BID" 2>&1 | ${TIMESTAMP_LINES}`;
 }

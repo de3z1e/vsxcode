@@ -587,6 +587,7 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
     const childProcess = require('child_process');
     const spawnProcess = childProcess.spawn;
     const answeredTestRun = languageClient && languageClient.testRunOutput;
+    const answeredBuildForTesting = languageClient && languageClient.buildForTestingOutput;
     const editorBuildAnswers = languageClient && Array.isArray(languageClient.editorBuildOutput) ? [...languageClient.editorBuildOutput] : undefined;
     childProcess.spawn = function (command, args, ...rest) {
         // `-c` anywhere among the options: VSXcode's own background commands run `zsh -f -c`, the tasks `zsh -c`.
@@ -602,13 +603,24 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                 const script = [...answer.lines.map((text) => `printf '%s\\n' '${text.replace(/'/g, "'\\''")}'`), `exit ${answer.exitCode}`].join('; ');
                 return spawnProcess.call(this, '/bin/sh', ['-c', script], ...rest);
             }
+            if (answeredBuildForTesting && /\bxcodebuild\b/.test(line) && /\sbuild-for-testing(\s|$)/.test(line)) {
+                const script = [
+                    ...(answeredBuildForTesting.lines || []).map((text) => `printf '%s\\n' '${text.replace(/'/g, "'\\''")}'`),
+                    `exit ${answeredBuildForTesting.exitCode ?? 0}`
+                ].join('; ');
+                return spawnProcess.call(this, '/bin/sh', ['-c', script], ...rest);
+            }
             if (answeredTestRun && /\bxcodebuild\b/.test(line) && /\s(test|test-without-building)(\s|$)/.test(line)) {
                 // A test run answered by recorded console lines over the given time: nothing boots, builds or opens a window.
                 // The console's lines over `linesMs` (all the run's time unless given), and the process lives the run's whole time.
                 const linesMs = Math.min(answeredTestRun.linesMs || answeredTestRun.ms, answeredTestRun.ms);
                 const pause = (linesMs / 1000 / Math.max(1, answeredTestRun.lines.length)).toFixed(3);
                 const remainder = ((answeredTestRun.ms - linesMs) / 1000).toFixed(3);
-                const script = [...answeredTestRun.lines.map((line) => `printf '%s\\n' '${line.replace(/'/g, "'\\''")}'; sleep ${pause}`), `sleep ${remainder}`].join('; ');
+                const script = [
+                    ...answeredTestRun.lines.map((line) => `printf '%s\\n' '${line.replace(/'/g, "'\\''")}'; sleep ${pause}`),
+                    `sleep ${remainder}`,
+                    ...(answeredTestRun.exitCode !== undefined ? [`exit ${answeredTestRun.exitCode}`] : [])
+                ].join('; ');
                 // The recorded stream, written in steps over the run's time to the file the command names, as xcodebuild does.
                 const streamPath = (/-resultStreamPath '([^']+)'/.exec(line) || [])[1];
                 if (answeredTestRun.stream && streamPath) {
@@ -833,7 +845,7 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                         }
                     }
                     if (step.run) {
-                        const profile = testController.profiles.get('Run');
+                        const profile = testController.profiles.get(step.profile || 'Run');
                         if (step.refreshAfterMs !== undefined) { setTimeout(refreshTests, step.refreshAfterMs); }
                         await profile.handler({ include: step.run.map(testItem), exclude: undefined },
                             { isCancellationRequested: false, onCancellationRequested: () => disposable });
