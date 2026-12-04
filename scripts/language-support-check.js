@@ -24,12 +24,12 @@
  * One case runs in package mode, with VSXcode's Package.swift in the folder: a model with generated classes must still
  * reach Package.swift as before.
  *
- * The editor's folders of workspaces no longer opened, under a temp home, so that none of the user's is touched: of
- * trees planted under ~/Library/Developer/VSCode/Index and DerivedSources, those whose marker is older than 30 days
- * and whose writer is gone are removed once per window and every other one stays; a window in package mode removes
- * nothing; and a window writes its Core Data tree's marker when it starts, also when its classes still stand. The
- * check's other cases run under the real home, where the same pass runs: the check says at its end how many folders
- * it removed there.
+ * The folders of workspaces no longer opened, under a temp home, so that none of the user's is touched: of
+ * trees planted under ~/Library/Developer/VSCode/Index, DerivedSources and DerivedData, those whose marker is older than
+ * 30 days and whose writer is gone are removed once per window and every other one (including unmarked legacy DerivedData
+ * folders) stays; a window in package mode removes nothing; and a window refreshes its Core Data and existing DerivedData
+ * markers when it starts. The check's other cases run under the real home, where the same pass runs: the check says at its
+ * end how many folders it removed there.
  *
  * The editor's builds, and what VSXcode keeps of the compiler arguments Xcode prints, are checked on a temp copy of
  * the check's own project (scripts/fixtures/background-build/), whose build waits in a script phase while a marker
@@ -54,10 +54,8 @@
  *
  * momc, xcodebuild -list and those builds run for real, so a full Xcode with Swift 6.4 or later is required. What the
  * temp workspaces get under ~/Library/Developer/VSCode (the index folder with the editor's build folder in it, the
- * codegen folder) is removed. Clean DerivedData offers what is under the real
- * ~/Library/Developer/VSCode/DerivedData: the check makes an empty folder there for the SyncApp fixture's scheme,
- * picks that scheme, or the editor's own folder, by its label, confirms only a dialog that names it, and leaves those
- * cases out when such a folder already exists. No build of the check goes into that folder.
+ * codegen folder, and the workspace's DerivedData folder) is removed. Clean DerivedData runs under an isolated temp home
+ * so the host's DerivedData is never touched. No build of the check goes into the user's DerivedData folder.
  *
  * The Testing view, on the background-build fixture with scripts/fixtures/testing-view/Discovery.swift added and a
  * selection stored by a first window, with the stand-in answering `workspace/tests` from the answer that
@@ -72,7 +70,7 @@
  *   - Swift Testing's results land on their items as the stream goes, a failure's message at its line;
  *   - the method a subclass inherits is created under it;
  *   - XCTest's failure is settled once, by the console;
- *   - the run makes nothing under the real derived data;
+ *   - the run makes no scheme folder under the real derived data;
  * - a restart that cuts a request gives the new server's tree;
  * - a start that fails gives the scan's.
  *
@@ -126,17 +124,16 @@
 // keeps the line brings no refresh; with nothing built a request naming only a manifest is answered at once and starts
 // no build. Nothing else is written in the workspace but the project file's own edits. One case in package mode, with
 // VSXcode's manifest in the folder: the same model must reach `Package.swift` as before. And the editor's folders of
-// workspaces no longer opened, under a temp home so that none of the user's is touched: of trees planted under `Index`
-// and `DerivedSources`, those whose marker is 31 days old with no process recorded or one that has ended are removed
-// and the log names them, while one whose writer still runs, one 29 days old, one without a marker, one whose marker
-// does not parse, one named otherwise than its marker's workspace, a link and the window's own stay; a folder a pass
-// left behind goes; a second start in the window makes no second pass; a window in package mode removes nothing; and a
-// window writes its Core Data tree's marker anew when it starts although its classes still stand. The other cases run
-// under the real home, where the same pass runs: the check says at its end how many folders it removed there. Clean
-// DerivedData offers what is under the real `~/Library/Developer/VSCode/DerivedData`, so the check makes an empty
-// folder there for the fixture's scheme, picks that scheme, or the editor's own tree, by its label and confirms only
-// the dialog that names it (any other is dismissed, so nothing else can be deleted); when such a folder already exists
-// it leaves those cases out and says so. The editor's builds and Xcode's own arguments are checked on a temp copy of
+// workspaces no longer opened, under a temp home so that none of the user's is touched: of trees planted under `Index`,
+// `DerivedSources` and `DerivedData`, those whose marker is 31 days old with no process recorded or one that has ended are
+// removed and the log names them, while one whose writer still runs, one 29 days old, one without a marker (including
+// unmarked legacy `DerivedData` scheme folders), one whose marker does not parse, one named otherwise than its marker's
+// workspace, a link and the window's own stay; a folder a pass left behind goes; a second start in the window makes no
+// second pass; a window in package mode removes nothing; and a window refreshes its Core Data tree's marker and an
+// existing DerivedData marker on open. The other cases run under the real home, where the same pass runs: the check says
+// at its end how many folders it removed there. Clean DerivedData runs under an isolated temp home so the host's
+// `~/Library/Developer/VSCode/DerivedData` is never touched, covering workspace-scoped scheme picks, the editor's tree,
+// decoupled legacy pre-4.1.0 picks, and Core Data codegen. The editor's builds and Xcode's own arguments are checked on a temp copy of
 // the check's own project (`scripts/fixtures/background-build/`), with real `xcodebuild` runs that wait in a script
 // phase while a marker exists: at the start of the second target for one marker, before anything is compiled, and at
 // the end of the main target for another, after every target has been compiled and its driver line printed (xcodebuild
@@ -265,7 +262,7 @@ const runSteps = (workspace, steps, options = {}) => {
 
 const REPO = path.resolve(__dirname, '..');
 const OUT = path.join(REPO, 'out');
-const { indexPathForWorkspace, derivedDataPathForScheme, derivedDataBasePath, editorBuildStampPath, editorDerivedDataPath, registeredAppsRecordPath } = require(path.join(OUT, 'utils', 'destination.js'));
+const { indexPathForWorkspace, derivedDataPathForScheme, derivedDataWorkspacePath, derivedDataBasePath, editorBuildStampPath, editorDerivedDataPath, registeredAppsRecordPath } = require(path.join(OUT, 'utils', 'destination.js'));
 const { derivedSourcesPathForWorkspace, workspaceKey } = require(path.join(OUT, 'utils', 'coreDataCodegen.js'));
 const { readRecord, recordFile } = require(path.join(OUT, 'buildServer', 'xcodeArguments.js'));
 
@@ -1047,118 +1044,173 @@ function packageManifests() {
 
 function cleanDerivedData() {
     console.log('Clean DerivedData');
-    // The command lists the scheme folders under the real DerivedData base: with the fixture's own there, the answers
-    // below can only name that one.
-    const schemeFolder = derivedDataPathForScheme('SyncApp');
-    if (fs.existsSync(schemeFolder)) {
-        console.log(`  NOTE  ${schemeFolder} exists already, so these cases are left out: the check deletes nothing it did not make`);
-        return;
-    }
-    // A confirmation is given only to the dialog that names what the case means to delete: with any other pick, "all
-    // schemes" above all, the dialog is dismissed and nothing is deleted.
+    // An isolated home of its own: legacy-folder and scheme-folder deletions never touch the host's real DerivedData.
+    const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-language-support-clean-')));
+    homes.push(home);
+    const ddBase = path.join(home, 'Library', 'Developer', 'VSCode', 'DerivedData');
+    const indexBase = path.join(home, 'Library', 'Developer', 'VSCode', 'Index');
+    const classesBase = path.join(home, 'Library', 'Developer', 'VSCode', 'DerivedSources');
+    const runInHome = (workspace, steps, standIn = {}, extra = {}) =>
+        runSteps(workspace, steps, { ...extra, languageClient: standIn, environment: { HOME: home } });
+
     const SCHEMES_PICK = 'Clean "SyncApp"';
     const EDITORS_PICK = "Clean the Editor's Build Folder and Index";
+    const LEGACY_PICK = 'Clean Legacy Build Folders (2)';
     const cleanScheme = { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', inputs: [SCHEMES_PICK], answers: [{ answer: 'Delete', when: 'scheme "SyncApp"' }] };
     const cleanEditors = { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', inputs: [EDITORS_PICK], answers: [{ answer: 'Delete', when: "the editor's build folder and index" }] };
+    const cleanLegacy = { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', inputs: [LEGACY_PICK], answers: [{ answer: 'Delete', when: '2 legacy build folders from before workspace isolation' }] };
     const prepare = () => {
         const workspace = makeWorkspace();
-        run(workspace, [{ kind: 'activate' }]);
+        runInHome(workspace, [{ kind: 'activate' }]);
         const stored = JSON.parse(fs.readFileSync(workspace.statePath, 'utf8')).buildTaskConfig;
         if (!stored || stored.schemeName !== 'SyncApp') {
             throw new Error(`the stored scheme is ${stored && stored.schemeName}, not the fixture's: Clean DerivedData is not run`);
         }
-        const sentinel = path.join(indexPathForWorkspace(workspace.root), 'index-store', 'sentinel');
+        const key = workspaceKey(workspace.root);
+        const indexRoot = path.join(indexBase, key);
+        const sentinel = path.join(indexRoot, 'index-store', 'sentinel');
         fs.mkdirSync(path.dirname(sentinel), { recursive: true });
         fs.writeFileSync(sentinel, 'x');
         // What an editor build would have left: its folder lies in the same tree.
-        const built = path.join(editorDerivedDataPath(workspace.root), 'Build', 'Products', 'sentinel');
+        const built = path.join(indexRoot, 'DerivedData', 'Build', 'Products', 'sentinel');
         fs.mkdirSync(path.dirname(built), { recursive: true });
         fs.writeFileSync(built, 'x');
+        const wsDerived = path.join(ddBase, key);
+        const schemeFolder = path.join(wsDerived, 'SyncApp');
         fs.mkdirSync(schemeFolder, { recursive: true });
-        return { workspace, sentinel, built };
+        fs.writeFileSync(path.join(wsDerived, 'workspace.json'), JSON.stringify({ workspacePath: workspace.root, pid: process.pid }) + '\n');
+        return { workspace, sentinel, built, wsDerived, schemeFolder };
     };
     const offered = (result) => ((typed(result || {}, 'quickPick')[0] || {}).labels || []);
     const confirmation = (result) => typed(result || {}, 'dialog').map((event) => event.message).join(' | ');
     const stopsAndStarts = (result) => events(result || {}).filter((event) => ['stop', 'starting', 'started'].includes(event.what)).map((event) => event.what);
-    try {
-        // The user's own build folder of the scheme: what the editor has stays.
-        let { workspace, sentinel, built } = prepare();
-        let results = run(workspace, [{ kind: 'activate' }, cleanScheme]);
-        noCrash(results, 'clean, the scheme');
-        report(same(offered(results[1]).slice(0, 2), [SCHEMES_PICK, EDITORS_PICK]), "the scheme's own build folder and the editor's are picks of their own, in that order",
-            offered(results[1]).slice(0, 2).join(' | '));
-        report(!fs.existsSync(schemeFolder) && fs.existsSync(sentinel) && fs.existsSync(built), "the scheme's pick removes the user's build folder of that scheme and leaves the editor's build folder and index");
-        report(/scheme "SyncApp"/.test(confirmation(results[1])) && !/editor/.test(confirmation(results[1])) && stopsAndStarts(results[1]).length === 0,
-            'its confirmation names the scheme alone, and the language support is neither stopped nor started', `${confirmation(results[1]).slice(0, 160)}; ${stopsAndStarts(results[1]).join(', ') || 'no stop'}`);
 
-        // The editor's own: the tree goes, the user's folder stays.
-        ({ workspace, sentinel, built } = prepare());
-        results = run(workspace, [{ kind: 'activate' }, cleanEditors]);
-        noCrash(results, "clean, the editor's folder");
-        report(!fs.existsSync(sentinel) && !fs.existsSync(built) && fs.existsSync(schemeFolder), "the editor's pick removes the editor's build folder and index and leaves the user's build folder");
-        report(/The editor builds and indexes again\. Your own build folders stay\./.test(confirmation(results[1])), 'its confirmation says what follows and what stays', confirmation(results[1]).slice(0, 200));
-        report(same(stopsAndStarts(results[1]), ['stop', 'starting', 'started']), 'between one stop of the language support and one new start', events(results[1]).map((event) => event.what).join(', '));
+    // The user's own build folder of the scheme: what the editor has stays, and the empty workspace DerivedData folder goes with it.
+    let { workspace, sentinel, built, wsDerived, schemeFolder } = prepare();
+    let results = runInHome(workspace, [{ kind: 'activate' }, cleanScheme]);
+    noCrash(results, 'clean, the scheme');
+    report(same(offered(results[1]).slice(0, 2), [SCHEMES_PICK, EDITORS_PICK]), "the scheme's own build folder and the editor's are picks of their own, in that order",
+        offered(results[1]).slice(0, 2).join(' | '));
+    report(!fs.existsSync(schemeFolder) && !fs.existsSync(wsDerived) && fs.existsSync(sentinel) && fs.existsSync(built),
+        "the scheme's pick removes the workspace's build folder of that scheme (and its now-empty workspace tree) and leaves the editor's build folder and index");
+    report(/scheme "SyncApp"/.test(confirmation(results[1])) && !/editor/.test(confirmation(results[1])) && stopsAndStarts(results[1]).length === 0,
+        'its confirmation names the scheme alone, and the language support is neither stopped nor started', `${confirmation(results[1]).slice(0, 160)}; ${stopsAndStarts(results[1]).join(', ') || 'no stop'}`);
 
-        // In package mode, where VSXcode's manifest is in the folder: a tree an earlier in-memory window left is offered too.
-        ({ workspace, sentinel, built } = prepare());
-        workspace.write('Package.swift', '// swift-tools-version: 5.9\n// Managed by VSXcode — changes will be overwritten\n\nimport PackageDescription\n\nlet package = Package(name: "SyncApp")\n');
-        results = runSteps(workspace, [{ kind: 'activate' }, cleanScheme, cleanEditors]);
-        noCrash(results, 'clean, in package mode');
-        report((results[0].log || []).some((line) => line.includes(`[language] ${FILE_BASED}: `)) && offered(results[1]).includes(EDITORS_PICK) && !fs.existsSync(schemeFolder),
-            "in package mode the tree an in-memory window left is a pick too, and the scheme's pick leaves it");
-        report(!fs.existsSync(sentinel) && !fs.existsSync(built) && confirmation(results[2]).includes(`A window with ${OWN_SERVER} left them`),
-            'that pick removes it, with a confirmation that says whose it was', confirmation(results[2]).slice(0, 200));
-        fs.mkdirSync(schemeFolder, { recursive: true });
+    // The editor's own: the tree goes, the user's folder stays.
+    ({ workspace, sentinel, built, wsDerived, schemeFolder } = prepare());
+    results = runInHome(workspace, [{ kind: 'activate' }, cleanEditors]);
+    noCrash(results, "clean, the editor's folder");
+    report(!fs.existsSync(sentinel) && !fs.existsSync(built) && fs.existsSync(schemeFolder), "the editor's pick removes the editor's build folder and index and leaves the user's build folder");
+    report(/The editor builds and indexes again\. Your own build folders stay\./.test(confirmation(results[1])), 'its confirmation says what follows and what stays', confirmation(results[1]).slice(0, 200));
+    report(same(stopsAndStarts(results[1]), ['stop', 'starting', 'started']), 'between one stop of the language support and one new start', events(results[1]).map((event) => event.what).join(', '));
 
-        // With no build folder of the user's for the scheme, which is the usual state before the first Build, the
-        // editor's pick comes first (a list is shown only where other schemes' folders are there).
-        ({ workspace, sentinel, built } = prepare());
-        fs.rmSync(schemeFolder, { recursive: true, force: true });
-        results = run(workspace, [{ kind: 'activate' }, cleanEditors]);
-        noCrash(results, "clean, with no build folder of the user's");
-        const listed = offered(results[1]);
-        report(!fs.existsSync(sentinel) && !fs.existsSync(built) && (listed.length === 0 || listed[0] === EDITORS_PICK),
-            "where the scheme has no build folder of the user's, the editor's pick is the first, or the only one, and removes the tree",
-            listed.length === 0 ? 'the only pick: no list was shown' : `first of ${listed.length}`);
-        fs.mkdirSync(schemeFolder, { recursive: true });
+    // In package mode, where VSXcode's manifest is in the folder: a tree an earlier in-memory window left is offered too.
+    ({ workspace, sentinel, built, wsDerived, schemeFolder } = prepare());
+    workspace.write('Package.swift', '// swift-tools-version: 5.9\n// Managed by VSXcode — changes will be overwritten\n\nimport PackageDescription\n\nlet package = Package(name: "SyncApp")\n');
+    results = runSteps(workspace, [{ kind: 'activate' }, cleanScheme, cleanEditors], { environment: { HOME: home } });
+    noCrash(results, 'clean, in package mode');
+    report((results[0].log || []).some((line) => line.includes(`[language] ${FILE_BASED}: `)) && offered(results[1]).includes(EDITORS_PICK) && !fs.existsSync(schemeFolder),
+        "in package mode the tree an in-memory window left is a pick too, and the scheme's pick leaves it");
+    report(!fs.existsSync(sentinel) && !fs.existsSync(built) && confirmation(results[2]).includes(`A window with ${OWN_SERVER} left them`),
+        'that pick removes it, with a confirmation that says whose it was', confirmation(results[2]).slice(0, 200));
 
-        ({ workspace, sentinel, built } = prepare());
-        results = run(workspace, [{ kind: 'activate' }, cleanEditors], { processOutlivesStop: true, watch: sentinel });
-        noCrash(results, 'clean, with a server that outlives its stop');
-        const order = events(results[1]).map((event) => event.what);
-        const kill = events(results[1], 'kill')[0];
-        report(kill !== undefined && kill.signal === 'SIGKILL' && kill.watched === true && !fs.existsSync(sentinel) && order.indexOf('kill') < order.indexOf('starting'),
-            'a server that outlives its stop is killed before the index goes and before the new start', order.join(', '));
+    // With no build folder of the user's for the scheme, which is the usual state before the first Build, the
+    // editor's pick comes first (a list is shown only where other picks are there).
+    ({ workspace, sentinel, built, wsDerived, schemeFolder } = prepare());
+    fs.rmSync(wsDerived, { recursive: true, force: true });
+    results = runInHome(workspace, [{ kind: 'activate' }, cleanEditors]);
+    noCrash(results, "clean, with no build folder of the user's");
+    const listed = offered(results[1]);
+    report(!fs.existsSync(sentinel) && !fs.existsSync(built) && (listed.length === 0 || listed[0] === EDITORS_PICK),
+        "where the scheme has no build folder of the user's, the editor's pick is the first, or the only one, and removes the tree",
+        listed.length === 0 ? 'the only pick: no list was shown' : `first of ${listed.length}`);
 
-        // Beside the Swift extension, with a package in the folder: its entry follows VSXcode's own client.
-        ({ workspace, sentinel, built } = prepare());
-        workspace.write('Packages/Kit/Package.swift', '// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(name: "Kit")\n');
-        // The restart command is what the warning's Try Again runs.
-        results = runSteps(workspace, [
-            { kind: 'activate', untilLog: KEPT_OFF, timeoutMs: 120000 },
-            cleanEditors,
-            { kind: 'wait', ms: 1000 },
-            { kind: 'command', id: 'vsxcode.restartLanguageServer', untilLog: KEPT_OFF, timeoutMs: 60000 }
-        ], { languageClient: { failStart: 2 }, persistSettings: true });
-        noCrash(results, 'clean, with a start that fails');
-        const [opened, cleaned, , retried] = results;
-        const warned = cleaned ? typed(cleaned, 'notice').filter((event) => event.message.includes("VSXcode's language support could not start again: ")) : [];
-        report(cleaned !== undefined && (cleaned.log || []).filter((line) => line.includes("[language] VSXcode's language support could not start again: ")).length === 1
-            && warned.length === 1 && same(warned[0].items, ['Try Again', 'Generate Package.swift']),
-            'a new start that fails is logged and told once, in a warning with the two ways on', warned.map((event) => (event.items || []).join(' / ')).join(' | ') || 'no warning');
-        report(!fs.existsSync(path.join(workspace.root, 'Package.swift')) && written(results, ['.vscode/settings.json']).length === 0,
-            'and nothing is generated or written in its place', written(results, ['.vscode/settings.json']).join(', '));
-        const removedThen = cleaned ? exclusionWrites([cleaned]).filter((event) => event.removed || event.value === undefined) : [];
-        report(exclusionWrites([opened || {}]).length === 1 && removedThen.length === 1,
-            "the Swift extension's entry, written once VSXcode's client ran, is taken out when the new start fails: that extension's server is then the only one that can answer for the package",
-            `${exclusionWrites([opened || {}]).length} write(s) at the start, ${removedThen.length} removal(s)`);
-        report(retried !== undefined && events(retried, 'started').length === 1 && views(retried).length >= 1 && exclusionWrites([retried]).length === 1
-            && same(exclusionsIn(workspace), { '**/Packages/Kit/**': true }),
-            'the restart command starts the client again, and the entry comes back with it',
-            `${retried ? events(retried, 'started').length : 0} start(s), ${JSON.stringify(exclusionsIn(workspace))}`);
-    } finally {
-        fs.rmSync(schemeFolder, { recursive: true, force: true });
-    }
+    // Legacy pre-4.1.0 folders: decoupled pick leaving workspaces, codegen, and SourceKit-LSP untouched.
+    ({ workspace, sentinel, built, wsDerived, schemeFolder } = prepare());
+    const codegenDir = path.join(classesBase, workspaceKey(workspace.root), 'SyncApp');
+    fs.mkdirSync(codegenDir, { recursive: true });
+    fs.writeFileSync(path.join(codegenDir, 'Entity+CoreDataClass.swift'), '// generated\n');
+    const otherWorkspacePath = path.join(home, 'nowhere', 'OtherWorktree');
+    const otherWsDerived = path.join(ddBase, workspaceKey(otherWorkspacePath));
+    fs.mkdirSync(path.join(otherWsDerived, 'OtherScheme'), { recursive: true });
+    fs.writeFileSync(path.join(otherWsDerived, 'workspace.json'), JSON.stringify({ workspacePath: otherWorkspacePath, pid: process.pid }) + '\n');
+    const legacyA = path.join(ddBase, 'OldAppScheme');
+    const legacyB = path.join(ddBase, 'OldKitScheme');
+    fs.mkdirSync(legacyA, { recursive: true });
+    fs.mkdirSync(legacyB, { recursive: true });
+    fs.writeFileSync(path.join(legacyA, 'marker'), 'a');
+    fs.writeFileSync(path.join(legacyB, 'marker'), 'b');
+    results = runInHome(workspace, [{ kind: 'activate' }, cleanLegacy]);
+    noCrash(results, 'clean, legacy build folders');
+    report(offered(results[1]).includes(LEGACY_PICK), 'legacy pre-4.1.0 folders (without workspace.json) are offered as a pick of their own', offered(results[1]).join(' | '));
+    report(!fs.existsSync(legacyA) && !fs.existsSync(legacyB) && fs.existsSync(schemeFolder) && fs.existsSync(otherWsDerived) && fs.existsSync(codegenDir) && fs.existsSync(sentinel),
+        'cleaning legacy folders deletes only the legacy folders and leaves this workspace, other marked workspaces, Core Data codegen and the index intact');
+    report(stopsAndStarts(results[1]).length === 0 && !/Core Data codegen will be regenerated/.test(confirmation(results[1]))
+        && (results[1].log || []).some((line) => line.includes('[clean-derived-data] removed 2 legacy build folder(s)')),
+        'cleaning legacy folders does not restart the language server or claim codegen is regenerated', confirmation(results[1]).slice(0, 180));
+
+    // When a workspace has Core Data codegen and legacy folders (but no workspace DerivedData or index), both Clean Core Data Codegen and Clean Legacy Build Folders are offered.
+    const onlyCodegenAndLegacy = makeWorkspace();
+    onlyCodegenAndLegacy.write('Package.swift', '// swift-tools-version: 5.9\n// Managed by VSXcode — changes will be overwritten\n\nimport PackageDescription\n\nlet package = Package(name: "SyncApp")\n');
+    onlyCodegenAndLegacy.write(`${MODEL}/Model.xcdatamodel/contents`, model(['Item']));
+    const onlyCodegenDir = path.join(classesBase, workspaceKey(onlyCodegenAndLegacy.root), 'SyncApp');
+    const legacySolo = path.join(ddBase, 'SoloLegacyScheme');
+    fs.mkdirSync(legacySolo, { recursive: true });
+    const legacyOnlyRes = runSteps(onlyCodegenAndLegacy, [
+        { kind: 'activate' },
+        { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', inputs: ['Clean Legacy Build Folders (1)'], answers: [{ answer: 'Delete', when: 'legacy build folder "SoloLegacyScheme"' }] }
+    ], { environment: { HOME: home } });
+    noCrash(legacyOnlyRes, 'clean, codegen + legacy in package mode');
+    report(same(offered(legacyOnlyRes[1]), ['Clean Core Data Codegen', 'Clean Legacy Build Folders (1)'])
+        && !fs.existsSync(legacySolo) && fs.existsSync(onlyCodegenDir),
+        'legacy folders never hide Clean Core Data Codegen, and cleaning them leaves the codegen tree alone',
+        offered(legacyOnlyRes[1]).join(' | '));
+    // With nothing of this workspace at all (no scheme folder, no index, no codegen), a lone legacy folder is still cleanable (not reported as already clean).
+    const loneLegacy = path.join(ddBase, 'LoneLegacyScheme');
+    fs.mkdirSync(loneLegacy, { recursive: true });
+    const bareWorkspace = makeWorkspace();
+    bareWorkspace.write('Package.swift', '// swift-tools-version: 5.9\n// Managed by VSXcode — changes will be overwritten\n\nimport PackageDescription\n\nlet package = Package(name: "SyncApp")\n');
+    const loneLegacyRes = runSteps(bareWorkspace, [
+        { kind: 'activate' },
+        { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', answers: [{ answer: 'Delete', when: 'legacy build folder "LoneLegacyScheme"' }] }
+    ], { environment: { HOME: home } });
+    noCrash(loneLegacyRes, 'clean, lone legacy folder');
+    report(!fs.existsSync(loneLegacy), 'a lone legacy folder is still offered and deleted when this workspace has no DerivedData, index or codegen');
+
+    ({ workspace, sentinel, built, wsDerived, schemeFolder } = prepare());
+    results = runInHome(workspace, [{ kind: 'activate' }, cleanEditors], { processOutlivesStop: true, watch: sentinel });
+    noCrash(results, 'clean, with a server that outlives its stop');
+    const order = events(results[1]).map((event) => event.what);
+    const kill = events(results[1], 'kill')[0];
+    report(kill !== undefined && kill.signal === 'SIGKILL' && kill.watched === true && !fs.existsSync(sentinel) && order.indexOf('kill') < order.indexOf('starting'),
+        'a server that outlives its stop is killed before the index goes and before the new start', order.join(', '));
+
+    // Beside the Swift extension, with a package in the folder: its entry follows VSXcode's own client.
+    ({ workspace, sentinel, built, wsDerived, schemeFolder } = prepare());
+    workspace.write('Packages/Kit/Package.swift', '// swift-tools-version: 5.9\nimport PackageDescription\n\nlet package = Package(name: "Kit")\n');
+    // The restart command is what the warning's Try Again runs.
+    results = runSteps(workspace, [
+        { kind: 'activate', untilLog: KEPT_OFF, timeoutMs: 120000 },
+        cleanEditors,
+        { kind: 'wait', ms: 1000 },
+        { kind: 'command', id: 'vsxcode.restartLanguageServer', untilLog: KEPT_OFF, timeoutMs: 60000 }
+    ], { languageClient: { failStart: 2 }, persistSettings: true, environment: { HOME: home } });
+    noCrash(results, 'clean, with a start that fails');
+    const [opened, cleaned, , retried] = results;
+    const warned = cleaned ? typed(cleaned, 'notice').filter((event) => event.message.includes("VSXcode's language support could not start again: ")) : [];
+    report(cleaned !== undefined && (cleaned.log || []).filter((line) => line.includes("[language] VSXcode's language support could not start again: ")).length === 1
+        && warned.length === 1 && same(warned[0].items, ['Try Again', 'Generate Package.swift']),
+        'a new start that fails is logged and told once, in a warning with the two ways on', warned.map((event) => (event.items || []).join(' / ')).join(' | ') || 'no warning');
+    report(!fs.existsSync(path.join(workspace.root, 'Package.swift')) && written(results, ['.vscode/settings.json']).length === 0,
+        'and nothing is generated or written in its place', written(results, ['.vscode/settings.json']).join(', '));
+    const removedThen = cleaned ? exclusionWrites([cleaned]).filter((event) => event.removed || event.value === undefined) : [];
+    report(exclusionWrites([opened || {}]).length === 1 && removedThen.length === 1,
+        "the Swift extension's entry, written once VSXcode's client ran, is taken out when the new start fails: that extension's server is then the only one that can answer for the package",
+        `${exclusionWrites([opened || {}]).length} write(s) at the start, ${removedThen.length} removal(s)`);
+    report(retried !== undefined && events(retried, 'started').length === 1 && views(retried).length >= 1 && exclusionWrites([retried]).length === 1
+        && same(exclusionsIn(workspace), { '**/Packages/Kit/**': true }),
+        'the restart command starts the client again, and the entry comes back with it',
+        `${retried ? events(retried, 'started').length : 0} start(s), ${JSON.stringify(exclusionsIn(workspace))}`);
 }
 
 /** A temp workspace with the check's own project, whose build waits in a script phase while a marker exists. */
@@ -1194,15 +1246,13 @@ const quoted = (text) => `'${text.replace(/'/g, `'\\''`)}'`;
 
 function editorBuilds() {
     console.log("the editor's builds");
-    const base = derivedDataBasePath();
-    const checkFolders = () => (fs.existsSync(base) ? fs.readdirSync(base).filter((name) => name.startsWith('VSXcodeCheck')) : []);
-    const before = checkFolders();
 
     // The check's own project. Its build waits in a script phase while a marker exists: at its start, before anything
     // is compiled, for the first marker, and at its end, after every target has been compiled, for the second.
     // xcodebuild prints no other task's lines while a script phase runs, so only a build that waits at its end has
     // printed what it compiled.
     const { workspace, root, marker, afterMarker, project, sources } = fixtureWorkspace();
+    const userDerived = derivedDataWorkspacePath(root);
     // Where the editor's builds of this workspace go: its own folder, beside its index.
     const folder = editorDerivedDataPath(root);
     // The xcodebuild processes for that folder. In parts, joined in the harness, whose own command line must not match.
@@ -1472,7 +1522,7 @@ function editorBuilds() {
         const ownWrites = [KIT_FILE, USES, GREETER, FIXTURE_PROJECT_FILE, 'VSXcodeCheck.xcodeproj/project.xcworkspace', '.vscode/settings.json'];
         report(written([...results, ...again, ...last], ownWrites).length === 0, "and nothing but the check's own saves and xcodebuild's own folder is written in the workspace",
             written([...results, ...again, ...last], ownWrites).join(', '));
-        report(same(checkFolders(), before), "none of it went into the user's own build folders", checkFolders().filter((name) => !before.includes(name)).join(', '));
+        report(!fs.existsSync(userDerived), "none of it went into the user's own build folders", userDerived);
     } finally {
         fs.rmSync(marker, { force: true });
         fs.rmSync(afterMarker, { force: true });
@@ -1628,7 +1678,7 @@ function testingView() {
     const recordedLines = fs.readFileSync(path.join(TESTING_VIEW, 'results.console.txt'), 'utf8').split('\n').filter(Boolean)
         .map((line) => line.split('/WORKSPACE').join(workspace.root));
     const recordedStream = fs.readFileSync(path.join(TESTING_VIEW, 'results.stream'), 'utf8').split('file:///WORKSPACE').join(rootUrl);
-    const schemeFolder = path.join(derivedDataBasePath(), FIXTURE_SCHEME);
+    const schemeFolder = derivedDataPathForScheme(workspace.root, FIXTURE_SCHEME);
     const schemeFolderBefore = fs.existsSync(schemeFolder);
     const [, whole] = runSteps(workspace, [
         { ...STARTED, resolveTestsAfterMs: 0, untilLog: LISTED },
@@ -2126,9 +2176,9 @@ function editorBuildsForMacAndDevice() {
     console.log("the editor's build for My Mac and for a device");
     // Nothing of the app fixture goes into a folder of the user's.
     const SCHEME = APP_SCHEME;
-    const userFolder = derivedDataPathForScheme(SCHEME);
-    const userFolderBefore = fs.existsSync(userFolder);
     const { workspace, root } = appWorkspace();
+    const userFolder = derivedDataPathForScheme(root, SCHEME);
+    const userFolderBefore = fs.existsSync(userFolder);
     const folder = editorDerivedDataPath(root);
     const ENDED = 'background build ended';
 
@@ -2887,6 +2937,7 @@ function unusedTrees() {
     const DAY = 24 * 60 * 60 * 1000;
     const index = path.join(home, 'Library', 'Developer', 'VSCode', 'Index');
     const classes = path.join(home, 'Library', 'Developer', 'VSCode', 'DerivedSources');
+    const derived = path.join(home, 'Library', 'Developer', 'VSCode', 'DerivedData');
     const underHome = { languageClient: {}, environment: { HOME: home } };
     // A process that has ended.
     const ended = spawnSync(process.execPath, ['-e', '']).pid;
@@ -2907,12 +2958,14 @@ function unusedTrees() {
     const goes = [
         ['31 days old with no process recorded, under Index', plant(index, 'OldOne')],
         ['31 days old with no process recorded, under DerivedSources', plant(classes, 'OldOne')],
+        ['31 days old with no process recorded, under DerivedData', plant(derived, 'OldOne')],
         ['31 days old, written by a process that has ended', plant(index, 'Ended', { pid: ended })]
     ];
     const stays = [
         ['31 days old whose writer still runs', plant(index, 'Running', { pid: process.pid })],
         ['29 days old', plant(index, 'Recent', { days: 29 })],
         ['without a marker', plant(index, 'Unmarked', { marker: 'none' })],
+        ['unmarked legacy scheme folder under DerivedData', plant(derived, 'LegacyApp', { marker: 'none', as: 'LegacyApp' })],
         ['whose marker does not parse', plant(index, 'Broken', { marker: 'broken' })],
         ["named otherwise than its marker's workspace", plant(index, 'Misnamed', { as: 'Other-000000000000' })]
     ];
@@ -2942,8 +2995,8 @@ function unusedTrees() {
     report(fs.lstatSync(path.join(index, path.basename(linked))).isSymbolicLink(), 'and so does the link');
     report(!fs.existsSync(leftover), 'a folder that a pass left behind is removed');
     const said = (open.log || []).filter((line) => line.includes('[workspace-trees]'));
-    report(said.length === 1 && /of 3 workspace\(s\)/.test(said[0]) && goes.every(([, tree]) => said[0].includes(path.basename(tree))),
-        'the log names the three trees that went, once', said.map((line) => line.replace(/^\[[^\]]*\] /, '').slice(0, 90)).join(' | '));
+    report(said.length === 1 && /of 4 workspace\(s\)/.test(said[0]) && goes.every(([, tree]) => said[0].includes(path.basename(tree))),
+        'the log names the four trees that went, once', said.map((line) => line.replace(/^\[[^\]]*\] /, '').slice(0, 90)).join(' | '));
     let ownMarker = {};
     try { ownMarker = JSON.parse(fs.readFileSync(path.join(index, workspaceKey(workspace.root), 'workspace.json'), 'utf8')); } catch { /* reported below */ }
     report(ownMarker.workspacePath === workspace.root && Number.isInteger(ownMarker.pid) && ownMarker.pid > 0 && ownMarker.pid !== process.pid,
@@ -2979,6 +3032,27 @@ function unusedTrees() {
         const ageMs = Date.now() - fs.statSync(marker).mtimeMs;
         report(fs.statSync(generatedFile).mtimeMs === generatedAt && ageMs < 10 * 60 * 1000 && Number.isInteger(rewritten.pid) && rewritten.pid !== ended,
             "a later window writes its Core Data tree's marker anew, with its own process, though its classes still stand and momc does not run",
+            `the marker is ${(ageMs / DAY).toFixed(1)} day(s) old`);
+    }
+
+    // Opening a workspace in either mode refreshes an existing 31-day-old DerivedData marker without building.
+    for (const [modeLabel, isPackage] of [['in-memory mode', false], ['package mode', true]]) {
+        const ws = makeWorkspace();
+        if (isPackage) {
+            ws.write('Package.swift', '// swift-tools-version: 5.9\n// Managed by VSXcode — changes will be overwritten\n\nimport PackageDescription\n\nlet package = Package(name: "SyncApp")\n');
+        }
+        const ddTree = path.join(derived, workspaceKey(ws.root));
+        const ddMarker = path.join(ddTree, 'workspace.json');
+        fs.mkdirSync(path.join(ddTree, 'SyncApp'), { recursive: true });
+        fs.writeFileSync(ddMarker, JSON.stringify({ workspacePath: ws.root, pid: ended }));
+        dated(ddMarker, 31);
+        const [reopened] = runSteps(ws, [{ kind: 'activate' }], isPackage ? { environment: { HOME: home } } : underHome);
+        noCrash([reopened], `unused trees, DerivedData marker refresh (${modeLabel})`);
+        let refreshedMarker = {};
+        try { refreshedMarker = JSON.parse(fs.readFileSync(ddMarker, 'utf8')); } catch { /* reported below */ }
+        const ageMs = Date.now() - fs.statSync(ddMarker).mtimeMs;
+        report(ageMs < 10 * 60 * 1000 && refreshedMarker.workspacePath === ws.root && Number.isInteger(refreshedMarker.pid) && refreshedMarker.pid !== ended,
+            `opening a workspace in ${modeLabel} refreshes a 31-day-old DerivedData marker without running a build`,
             `the marker is ${(ageMs / DAY).toFixed(1)} day(s) old`);
     }
 }
@@ -3018,6 +3092,7 @@ function main() {
             // What the temp workspaces got outside themselves.
             fs.rmSync(indexPathForWorkspace(workspace.root), { recursive: true, force: true });
             fs.rmSync(derivedSourcesPathForWorkspace(workspace.root), { recursive: true, force: true });
+            fs.rmSync(derivedDataWorkspacePath(workspace.root), { recursive: true, force: true });
             if (failures === 0) {
                 fs.rmSync(workspace.root, { recursive: true, force: true });
                 fs.rmSync(workspace.statePath, { force: true });

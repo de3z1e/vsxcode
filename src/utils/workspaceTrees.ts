@@ -107,7 +107,7 @@ async function sweepGone(base: string, name: string, now: number): Promise<void>
 }
 
 /**
- * Removes the editor's trees of workspaces no window has opened for 30 days, and gives their names. The workspace's
+ * Removes the trees of workspaces no window has opened for 30 days, and gives their names. The workspace's
  * folder itself is never looked at: asking about a folder this editor was never let into can raise a privacy prompt,
  * and one on an unreachable share can wait for its timeout. A tree is renamed away (`<key>.<pid>.gone`, the pass's own
  * process) before it is deleted, so a window that starts on its workspace meanwhile makes a new one; a rename another

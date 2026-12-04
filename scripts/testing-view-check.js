@@ -908,12 +908,13 @@ function checkCommandLines() {
         const base = { projectFile: "My App's.xcodeproj", schemeName: SCHEME, targetName: 'RawPkgTests', productName: 'App', devBundleId: true };
         const DEVICE_HUB = { developerDir: '/Fixture/Xcode.app/Contents/Developer', appPath: '/Fixture/Xcode.app', version: null, simulatorUI: { kind: 'deviceHub', appPath: '/Fixture/Xcode.app' } };
         const NO_UI = { ...DEVICE_HUB, simulatorUI: null };
-        const derivedData = derivedDataPathForScheme(SCHEME);
+        const derivedData = derivedDataPathForScheme(root, SCHEME);
         const streamFile = path.join(root, 'stream folder', 'results.stream');
-        const bundle = testResultBundlePath(SCHEME, '2026.12.01_00-00-00-000-1');
+        const bundle = testResultBundlePath(root, SCHEME, '2026.12.01_00-00-00-000-1');
         const coverage = path.join(derivedData, 'coverage.xcresult');
-        report(path.dirname(bundle) === path.join(derivedData, 'Logs', 'Test') && path.basename(bundle) === 'Test-My%2FApp $(touch MARKER) "q" `x`-2026.12.01_00-00-00-000-1.xcresult',
-            'the result bundle lies directly in the scheme\'s Logs/Test, a `/` of the scheme as %2F in its name', path.basename(bundle));
+        report(path.dirname(bundle) === path.join(derivedData, 'Logs', 'Test') && path.basename(bundle) === 'Test-My%2FApp $(touch MARKER) "q" `x`-2026.12.01_00-00-00-000-1.xcresult'
+            && path.basename(derivedData) === 'My%2FApp $(touch MARKER) "q" `x`',
+            'the result bundle lies directly in the workspace scheme\'s Logs/Test, a `/` of the scheme as %2F in both folder and bundle names', path.basename(bundle));
 
         const selections = [
             ['a simulator, Device Hub revealing it', { ...base, simulatorDevice: 'iPhone', simulatorUdid: UDID, destinationType: 'simulator' }, ['-destination', `id=${UDID}`], DEVICE_HUB,
@@ -940,7 +941,7 @@ function checkCommandLines() {
             ];
             const wrong = [];
             for (const [lineName, run, expected] of lines) {
-                const ran = zsh(testingViewCommandLine(config, run, toolchain));
+                const ran = zsh(testingViewCommandLine(config, root, run, toolchain));
                 if (ran.status !== 0 || !same(ran.calls, expected)) {
                     const at = ran.calls.findIndex((call, index) => !same(call, expected[index]));
                     wrong.push(`${lineName}: exit ${ran.status}${ran.stderr ? `, ${ran.stderr.split('\n')[0]}` : ''}; call ${at < 0 ? ran.calls.length : at + 1} was ${JSON.stringify(ran.calls[at < 0 ? ran.calls.length : at] || 'none')}`);

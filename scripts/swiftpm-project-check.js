@@ -174,7 +174,7 @@ const { runSteps, hashFiles, changedFiles, SYNC_WATCHERS } = require('./lib/exte
 const { writeXcrunShim, shimEnvironment } = require('./lib/xcrun-shim.js');
 
 const OUT = path.join(__dirname, '..', 'out');
-const { indexPathForWorkspace } = require(path.join(OUT, 'utils', 'destination.js'));
+const { derivedDataWorkspacePath, indexPathForWorkspace } = require(path.join(OUT, 'utils', 'destination.js'));
 const { bundleIdsInEveryConfiguration } = require(path.join(OUT, 'utils', 'bundleId.js'));
 const { derivedSourcesPathForWorkspace } = require(path.join(OUT, 'utils', 'coreDataCodegen.js'));
 
@@ -361,6 +361,7 @@ function cleanUp(workspace) {
     fs.rmSync(workspace.statePath, { force: true });
     fs.rmSync(indexPathForWorkspace(workspace.root), { recursive: true, force: true });
     fs.rmSync(derivedSourcesPathForWorkspace(workspace.root), { recursive: true, force: true });
+    fs.rmSync(derivedDataWorkspacePath(workspace.root), { recursive: true, force: true });
 }
 
 function makeWorkspace(kind) {

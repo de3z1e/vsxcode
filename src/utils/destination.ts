@@ -6,14 +6,24 @@ import { workspaceKey } from './coreDataCodegen';
 const DERIVED_DATA_SEGMENTS = ['Library', 'Developer', 'VSCode', 'DerivedData'];
 const INDEX_SEGMENTS = ['Library', 'Developer', 'VSCode', 'Index'];
 
-/** Absolute path to the root holding one DerivedData tree per scheme. */
+/** Absolute path to the root holding one DerivedData tree per workspace. */
 export function derivedDataBasePath(): string {
     return path.join(os.homedir(), ...DERIVED_DATA_SEGMENTS);
 }
 
-/** Absolute path to one scheme's DerivedData tree. */
-export function derivedDataPathForScheme(schemeName: string): string {
-    return path.join(derivedDataBasePath(), schemeName);
+/** Encodes `/` in a scheme name so each scheme stays a single direct child folder under its workspace's DerivedData tree. */
+export function schemeFolderName(schemeName: string): string {
+    return schemeName.replace(/\//g, '%2F');
+}
+
+/** Absolute path to one workspace's DerivedData root, keyed like the index and Core Data trees so parallel worktrees never collide. */
+export function derivedDataWorkspacePath(workspacePath: string): string {
+    return path.join(derivedDataBasePath(), workspaceKey(workspacePath));
+}
+
+/** Absolute path to one scheme's DerivedData tree inside its workspace's isolated DerivedData root. */
+export function derivedDataPathForScheme(workspacePath: string, schemeName: string): string {
+    return path.join(derivedDataWorkspacePath(workspacePath), schemeFolderName(schemeName));
 }
 
 /** Where SourceKit-LSP keeps a workspace's index and module cache when VSXcode runs it: outside the workspace, keyed like the Core Data tree. */
@@ -128,17 +138,17 @@ export function xcodebuildDestinationArgs(config: BuildTaskConfig): string[] {
 }
 
 /** Where xcodebuild puts a test bundle by itself; a `/` in the scheme is `%2F` in the name so the bundle lies directly in `Logs/Test`. */
-export function testResultBundlePath(schemeName: string, stamp: string): string {
-    return path.join(derivedDataPathForScheme(schemeName), 'Logs', 'Test', `Test-${schemeName.replace(/\//g, '%2F')}-${stamp}.xcresult`);
+export function testResultBundlePath(workspacePath: string, schemeName: string, stamp: string): string {
+    return path.join(derivedDataPathForScheme(workspacePath, schemeName), 'Logs', 'Test', `Test-${schemeFolderName(schemeName)}-${stamp}.xcresult`);
 }
 
 /**
  * Absolute path to the built `.app` bundle in the extension's DerivedData, in the selected configuration's folder.
  */
-export function builtAppPath(config: BuildTaskConfig): string {
+export function builtAppPath(config: BuildTaskConfig, workspacePath: string): string {
     const productDir = productDirForDestination(getDestinationType(config), buildConfigurationOf(config));
     return path.join(
-        derivedDataPathForScheme(config.schemeName),
+        derivedDataPathForScheme(workspacePath, config.schemeName),
         'Build', 'Products', productDir, `${config.productName}.app`
     );
 }

@@ -121,8 +121,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   in-memory mode's windows (among them a build configuration pick that moves the `#if DEBUG` diagnostics, and the
   Testing view's refresh listing the fixture's tests from SourceKit-LSP); `npm run
   test:editor -- --package` runs one window in package mode instead. Both press
-  VSXcode's Build, which builds for real into `~/Library/Developer/VSCode/DerivedData/VSXcodeCheckMain`: the check
-  refuses to run while a folder named `VSXcodeCheck…` is there, and removes the ones its run made. The window takes
+  VSXcode's Build, which builds for real into `~/Library/Developer/VSCode/DerivedData/<workspaceKey>/VSXcodeCheckMain`,
+  isolated per temp workspace and removed at the end alongside its index and Core Data classes. The window takes
   the focus once, when it opens; leave it alone and keep the Mac awake: a run that was suspended says so at its end.
   Requires VS Code's `code` launcher, the Swift extension and LLDB DAP installed, and a full Xcode with Swift 6.4 or
   later. **Re-run after every Xcode or VS Code upgrade.** The full description is in `scripts/editor-check/run.js`.
@@ -138,10 +138,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   stand-in, that a test run holds discovery, and a run whose command is answered by a recorded run's console lines and
   result stream, read as it goes), a window's close in VS Code's order (the subscriptions disposed at once while
   `deactivate` runs, a disposed output channel throwing), and that only the latest start decides (a restart, a Generate
-  command or the window's end while a stop is held: no start after, the end waiting for the stop). Its removal of unused editor folders and its
-  Clean DerivedData cases run under the real home: it says at its end how many folders it removed there, and leaves
-  the Clean DerivedData cases out when a folder of the fixture's scheme already exists under
-  `~/Library/Developer/VSCode/DerivedData`. Past its first section it requires a full Xcode with Swift 6.4 or later. The
+  command or the window's end while a stop is held: no start after, the end waiting for the stop). Its removal of unused
+  workspace trees and its Clean DerivedData cases run under isolated temp `HOME` directories so host DerivedData is never
+  touched; other scenarios report at the end how many unused trees were removed under the real home. Past its first section it requires a full Xcode with Swift 6.4 or later. The
   full description is in `scripts/language-support-check.js`.
 - `npm run test:testing-view` — Check the Testing view's tree (`src/utils/testTree.ts`) and a run's results
   (`src/utils/testResultStream.ts`). With no Xcode: the trees of SourceKit-LSP's recorded answers
@@ -236,4 +235,4 @@ Swift settings (.define, .unsafeFlags, .swiftLanguageMode), C settings (.define 
 
 ### Build & Debug Features
 
-Custom `xcode-build` task type with build/build-install/run-and-debug/test subtasks, lldb-dap debug attachment, simulator boot + app install via xcrun simctl with the simulator revealed in Device Hub (Xcode 27+) or Simulator.app (earlier), physical device support via devicectl, a build configuration choice (Debug, Release or the project's own) for Build and Build & Run, DerivedData isolation per scheme, Cmd+R and Cmd+Shift+B keybindings, sidebar UI for configuration management, XCTest controller with code coverage.
+Custom `xcode-build` task type with build/build-install/run-and-debug/test subtasks, lldb-dap debug attachment, simulator boot + app install via xcrun simctl with the simulator revealed in Device Hub (Xcode 27+) or Simulator.app (earlier), physical device support via devicectl, a build configuration choice (Debug, Release or the project's own) for Build and Build & Run, DerivedData isolation per workspace and scheme, Cmd+R and Cmd+Shift+B keybindings, sidebar UI for configuration management, XCTest controller with code coverage.

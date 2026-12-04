@@ -8,7 +8,8 @@ import type { BuildTaskConfig } from '../types/interfaces';
 import { parseNativeTargets, isTestTarget } from '../parsers/targets';
 import { determineTargetPath } from '../utils/path';
 import { resolveProjectFile } from '../utils/projectFile';
-import { derivedDataBasePath, getDestinationType, testResultBundlePath } from '../utils/destination';
+import { derivedDataPathForScheme, derivedDataWorkspacePath, getDestinationType, testResultBundlePath } from '../utils/destination';
+import { writeWorkspaceMarker } from '../utils/coreDataCodegen';
 import { lldbQuoted, testingViewCommandLine } from '../generators/buildTasks';
 import { listSimulatorAppProcesses, waitForNewSimulatorAppProcess } from '../utils/simulator';
 import { currentXcodeToolchain, resultStreamMeasured, revealSimulator } from '../utils/xcodeToolchain';
@@ -19,7 +20,6 @@ import { ResultStreamReader, RunResults } from '../utils/testResultStream';
 import type { RunDecision, RunMessage } from '../utils/testResultStream';
 
 const execFile = promisify(cp.execFile);
-const DERIVED_DATA_BASE = derivedDataBasePath();
 
 interface TestTargetInfo {
     name: string;
@@ -232,7 +232,7 @@ export class XCTestController implements vscode.Disposable {
         const stamp = `${now.getFullYear()}.${two(now.getMonth() + 1)}.${two(now.getDate())}_${two(now.getHours())}-${two(now.getMinutes())}-${two(now.getSeconds())}-${String(now.getMilliseconds()).padStart(3, '0')}-${resultBundles}`;
         return {
             file,
-            bundle: bundleNamed ? undefined : testResultBundlePath(config.schemeName, stamp),
+            bundle: bundleNamed ? undefined : testResultBundlePath(this.rootPath, config.schemeName, stamp),
             dispose: () => fs.rmSync(folder, { recursive: true, force: true })
         };
     }
@@ -321,6 +321,14 @@ export class XCTestController implements vscode.Disposable {
         }
     }
 
+    /** Writes `workspace.json` before xcodebuild creates a scheme folder under the workspace's DerivedData tree; non-fatal. */
+    private async markDerivedDataWorkspace(): Promise<void> {
+        await writeWorkspaceMarker(derivedDataWorkspacePath(this.rootPath), this.rootPath).catch((error) => {
+            const message = (error as { message?: string }).message || String(error);
+            this.log(`[derived-data] could not write workspace marker: ${message}`);
+        });
+    }
+
     private async runHandler(
         request: vscode.TestRunRequest,
         token: vscode.CancellationToken,
@@ -332,6 +340,7 @@ export class XCTestController implements vscode.Disposable {
             return;
         }
 
+        await this.markDerivedDataWorkspace();
         const run = this.controller.createTestRun(request);
         const itemsToRun = request.include || this.getAllTopLevelItems();
 
@@ -345,12 +354,12 @@ export class XCTestController implements vscode.Disposable {
             : [];
 
         const leafItems = this.collectLeafItems(itemsToRun);
-        const coverageBundle = options?.coverage ? path.join(DERIVED_DATA_BASE, config.schemeName, 'coverage.xcresult') : undefined;
+        const coverageBundle = options?.coverage ? path.join(derivedDataPathForScheme(this.rootPath, config.schemeName), 'coverage.xcresult') : undefined;
         if (coverageBundle !== undefined) {
             this.coverageResultPath = coverageBundle;
         }
         const stream = this.resultStreamFor(config, run, coverageBundle !== undefined);
-        const commandLine = testingViewCommandLine(config, {
+        const commandLine = testingViewCommandLine(config, this.rootPath, {
             action: 'test',
             include: includeFilters,
             exclude: excludeFilters,
@@ -378,6 +387,7 @@ export class XCTestController implements vscode.Disposable {
             return;
         }
 
+        await this.markDerivedDataWorkspace();
         const run = this.controller.createTestRun(request);
         const itemsToRun = request.include || this.getAllTopLevelItems();
 
@@ -392,7 +402,7 @@ export class XCTestController implements vscode.Disposable {
 
         // 1. Build for testing
         const toolchain = currentXcodeToolchain();
-        const buildForTestingCmd = testingViewCommandLine(config, { action: 'build-for-testing', include: includeFilters, exclude: excludeFilters }, toolchain);
+        const buildForTestingCmd = testingViewCommandLine(config, this.rootPath, { action: 'build-for-testing', include: includeFilters, exclude: excludeFilters }, toolchain);
 
         run.appendOutput('Building for testing...\r\n');
         this.activeSpawns++;
@@ -505,7 +515,7 @@ export class XCTestController implements vscode.Disposable {
         // so nothing awaited before the run can leave it behind.
         const leafItems = this.collectLeafItems(itemsToRun);
         const stream = this.resultStreamFor(config, run, false);
-        const testCmd = testingViewCommandLine(config, {
+        const testCmd = testingViewCommandLine(config, this.rootPath, {
             action: 'test-without-building',
             include: includeFilters,
             exclude: excludeFilters,

@@ -113,10 +113,9 @@
  * the failing file's error in the Problems view, once and as the build tasks always reported it, which the Build
  * that succeeds takes away again.
  *
- * Both runs press VSXcode's Build, which builds for real into ~/Library/Developer/VSCode/DerivedData/VSXcodeCheckMain,
- * the folder of the fixture's scheme among the user's own build folders. The check refuses to run when a folder
- * named VSXcodeCheck… is already there, and removes the ones its run made. The editor's builds of the in-memory run
- * go into the temp workspace's own folder under ~/Library/Developer/VSCode/Index, which is removed with the index.
+ * Both runs press VSXcode's Build, which builds for real into ~/Library/Developer/VSCode/DerivedData/<workspaceKey>/VSXcodeCheckMain,
+ * isolated per temp workspace and removed at the end alongside the index and Core Data classes. The editor's builds of
+ * the in-memory run go into the temp workspace's own folder under ~/Library/Developer/VSCode/Index, which is removed with the index.
  *
  * Usage: npm run test:editor                 in-memory mode
  *        npm run test:editor -- --package    package mode
@@ -247,9 +246,8 @@
 // alone, shows the device branch's error. In package mode, by an outdated manifest of VSXcode's the check puts in the
 // folder, with no settings, `Package.swift` is regenerated, no settings file appears, and VSXcode's log says that the
 // Swift extension isn't there and holds no failed write. At the end VS Code quits and its window closes. Both runs
-// press VSXcode's Build, which builds for real into `~/Library/Developer/VSCode/DerivedData/VSXcodeCheckMain`, the
-// folder of the fixture's scheme: the check refuses to run when a folder named `VSXcodeCheck…` is there already, and
-// removes the ones its run made. The editor's builds of the in-memory run go into the temp workspace's own folder under
+// press VSXcode's Build, which builds for real into `~/Library/Developer/VSCode/DerivedData/<workspaceKey>/VSXcodeCheckMain`,
+// isolated per temp workspace and removed at the end alongside its index and Core Data classes. The editor's builds of the in-memory run go into the temp workspace's own folder under
 // `~/Library/Developer/VSCode/Index`, which is removed at the end. Requires VS Code's `code` launcher, the Swift
 // extension and LLDB DAP installed (the check copies both), and a full Xcode with Swift 6.4 or later. One VS Code
 // window opens for a run and takes the focus once, when it opens; leave it alone, and keep the Mac awake: a run that
@@ -269,8 +267,6 @@ const PROJECT_FIXTURE = path.join(REPO, 'scripts', 'fixtures', 'background-build
 const FIXTURE = path.join(REPO, 'scripts', 'fixtures', 'build-server');
 const BUNDLE = 'VSXcodeCheck.xcodeproj/';
 const PROJECT = `${BUNDLE}project.xcproj`;
-/** Every scheme of the project is named so: what the in-memory windows build goes into folders of these names. */
-const SCHEME_PREFIX = 'VSXcodeCheck';
 const SCHEME = 'VSXcodeCheckMain';
 /** The probe target's settings are found by this line of theirs. */
 const PROBE_SETTING = '"PRODUCT_BUNDLE_IDENTIFIER": "com.example.check.probe",';
@@ -594,10 +590,11 @@ function prepare(installed) {
     if (path.dirname(setup.editorDerivedData) !== setup.indexRoot) {
         throw new Error(`unexpected build folder ${setup.editorDerivedData}`);
     }
-    // Where the user's own Build goes, which the check runs: the folder of the fixture's scheme, among the user's own build folders.
+    // Where the user's own Build goes, which the check runs: under the temp workspace's own folder in DerivedData.
     setup.derivedDataBase = destination.derivedDataBasePath();
-    setup.derivedData = destination.derivedDataPathForScheme(SCHEME);
-    if (path.dirname(setup.derivedData) !== setup.derivedDataBase || path.basename(setup.derivedData) !== SCHEME) {
+    setup.derivedDataWorkspace = destination.derivedDataWorkspacePath(setup.workspace);
+    setup.derivedData = destination.derivedDataPathForScheme(setup.workspace, SCHEME);
+    if (path.dirname(setup.derivedDataWorkspace) !== setup.derivedDataBase || path.dirname(setup.derivedData) !== setup.derivedDataWorkspace || path.basename(setup.derivedData) !== SCHEME) {
         throw new Error(`unexpected build folder ${setup.derivedData}`);
     }
     setup.codegenRoot = require(path.join(REPO, 'out', 'utils', 'coreDataCodegen.js')).derivedSourcesPathForWorkspace(setup.workspace);
@@ -1102,8 +1099,10 @@ async function checkInMemory(setup) {
         `${messages('heldAcross')}; ${duringBuild.started} of the editor's build(s) started so far`);
     const usersProducts = path.join(setup.derivedData, 'Build', 'Products', 'Debug-iphonesimulator');
     const editorsProducts = path.join(setup.editorDerivedData, 'Build', 'Products', 'Debug-iphonesimulator');
-    report(buildTasks.length === 1 && buildTasks[0].name === 'Build' && buildTasks[0].exitCode === 0 && fs.existsSync(path.join(usersProducts, 'VSXcodeCheckMain.framework')),
-        "the Build task ends with exit code 0, in the user's own build folder",
+    report(buildTasks.length === 1 && buildTasks[0].name === 'Build' && buildTasks[0].exitCode === 0
+        && fs.existsSync(path.join(usersProducts, 'VSXcodeCheckMain.framework'))
+        && fs.existsSync(path.join(setup.derivedDataWorkspace, 'workspace.json')),
+        "the Build task ends with exit code 0, in the workspace's own build folder with its marker",
         buildTasks.map((task) => `${task.name}: exit ${task.exitCode}`).join(', ') || 'no task ended');
     const afterBuild = result('afterBuild').counts || {};
     report(result('editorBuilt').found === true && afterBuild.started === 2 && afterBuild.built === 1 && fs.existsSync(path.join(editorsProducts, 'VSXcodeCheckMain.framework')),
@@ -1737,21 +1736,8 @@ async function checkPackage(setup) {
     await closeWindow(setup);
 }
 
-/** The build folders under VSXcode's DerivedData that carry the fixture's scheme names. */
-function fixtureBuildFolders(setup) {
-    try {
-        return fs.readdirSync(setup.derivedDataBase).filter((name) => name.startsWith(SCHEME_PREFIX));
-    } catch {
-        return [];
-    }
-}
-
 async function main() {
     const setup = prepare(requirements());
-    if (fixtureBuildFolders(setup).length > 0) {
-        fs.rmSync(setup.root, { recursive: true, force: true });
-        stop(`builds into ${setup.derivedDataBase} under its fixture's scheme names and deletes what it built: ${fixtureBuildFolders(setup).join(', ')} exist${fixtureBuildFolders(setup).length === 1 ? 's' : ''} there already. Remove or rename ${fixtureBuildFolders(setup).length === 1 ? 'it' : 'them'} first.`);
-    }
     try {
         await (PACKAGE_RUN ? checkPackage(setup) : checkInMemory(setup));
     } finally {
@@ -1760,13 +1746,10 @@ async function main() {
         unpark(setup);
         // The marker goes first: a waiting script of a stopped build ends with it.
         fs.rmSync(setup.marker, { force: true });
-        // The index and the generated classes of a temp workspace are of no use to anyone.
+        // The index, generated classes, and DerivedData of a temp workspace are of no use to anyone.
         fs.rmSync(setup.indexRoot, { recursive: true, force: true });
         fs.rmSync(setup.codegenRoot, { recursive: true, force: true });
-        // Built by this run: none of the name was there at its start.
-        for (const name of fixtureBuildFolders(setup)) {
-            fs.rmSync(path.join(setup.derivedDataBase, name), { recursive: true, force: true });
-        }
+        fs.rmSync(setup.derivedDataWorkspace, { recursive: true, force: true });
     }
     if (suspendedMs > 0) {
         console.log(`\n  NOTE  the run was suspended for ${Math.round(suspendedMs / 1000)} s (the Mac slept): what failed may have failed because of that, so run the check again`);

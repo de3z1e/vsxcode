@@ -277,13 +277,14 @@ src/
     │                              holding build-setting references, from xcodebuild -showBuildSettings -json; a
     │                              target's literal id in every configuration, which the leftover checks expect
     ├── destination.ts           — Destination type, the selection's build configuration (stored, else Debug; one the
-    │                              project defines, whatever its name holds), DerivedData paths, products
-    │                              folders per configuration, a workspace's index
-    │                              folder (~/Library/Developer/VSCode/Index/<key>) and in it the editor's build
-    │                              folder, its stamps and the record of what a Mac build registered; the
-    │                              destination the editor's build names; xcodebuild's destination as plain words
-    │                              (never -sdk); where a Testing view run's result bundle goes
-    ├── workspaceTrees.ts        — removeUnusedWorkspaceTrees: the editor's trees (Index, DerivedSources) of
+    │                              project defines, whatever its name holds), workspace-isolated DerivedData paths
+    │                              (`~/Library/Developer/VSCode/DerivedData/<workspaceKey>/<schemeFolder>`, `/` encoded as
+    │                              `%2F` via `schemeFolderName`, `derivedDataWorkspacePath`), products folders per configuration,
+    │                              a workspace's index folder (`~/Library/Developer/VSCode/Index/<key>`) and in it the editor's
+    │                              build folder, its stamps and the record of what a Mac build registered; the destination the
+    │                              editor's build names; xcodebuild's destination as plain words (never -sdk); where a Testing
+    │                              view run's result bundle goes
+    ├── workspaceTrees.ts        — removeUnusedWorkspaceTrees: the trees (Index, DerivedSources, DerivedData) of
     │                              workspaces no window has opened for 30 days, judged by their markers alone; the
     │                              `.gone` folders other passes left, by the pass's process in their name first
     │                              (no vscode import)

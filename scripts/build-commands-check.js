@@ -52,7 +52,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { execFileSync, spawn, spawnSync } = require('child_process');
 
 const REPO = path.resolve(__dirname, '..');
 const OUT = path.join(REPO, 'out');
@@ -60,7 +60,8 @@ const FIXTURE = path.join(__dirname, 'fixtures', 'pbxproj', 'xcode27-swiftui.txt
 /** The fixture's project needs the iOS 27 SDK. */
 const FIXTURE_MIN_XCODE_MAJOR = 27;
 
-const { builtAppPath, configurationForProject, derivedDataPathForScheme, productDirForDestination, xcodebuildDestinationArgs } = require(path.join(OUT, 'utils/destination.js'));
+const { builtAppPath, configurationForProject, derivedDataPathForScheme, derivedDataWorkspacePath, productDirForDestination, schemeFolderName, xcodebuildDestinationArgs } = require(path.join(OUT, 'utils/destination.js'));
+const { workspaceKey } = require(path.join(OUT, 'utils/coreDataCodegen.js'));
 const tasks = require(path.join(OUT, 'generators/buildTasks.js'));
 const { currentXcodeToolchain } = require(path.join(OUT, 'utils/xcodeToolchain.js'));
 const { compareVersions, pickSimulator } = require('./lib/xcodebuild.js');
@@ -101,6 +102,9 @@ const EXPECTED = {
 // Passed explicitly so this half never probes the selected Xcode, which two of the command lines otherwise do.
 const NO_XCODE = { developerDir: '', appPath: null, version: null, simulatorUI: null };
 
+const WORKSPACE = '/tmp/vsxcode-check-workspace';
+const HOSTILE_WORKSPACE = `/tmp/My 'App' \`mkdir WS_TICKED\` $(mkdir WS_SUB)`;
+
 function checkShape() {
     console.log('flags and command lines');
     for (const [name, config] of Object.entries(CONFIGS)) {
@@ -108,19 +112,23 @@ function checkShape() {
         report(sameList(flags, EXPECTED[name]), `${name}: ${EXPECTED[name].join(' ')}`, flags.join(' '));
 
         const lines = {
-            'Build': tasks.buildCommandLine(config),
-            'Build for Testing': tasks.buildForTestingCommandLine(config),
-            'Test': tasks.testCommandLine(config, NO_XCODE)
+            'Build': tasks.buildCommandLine(config, WORKSPACE),
+            'Build for Testing': tasks.buildForTestingCommandLine(config, WORKSPACE),
+            'Test': tasks.testCommandLine(config, WORKSPACE, NO_XCODE)
         };
         // My Mac has no install step: that command line is an error message, not an xcodebuild call.
         if (name !== 'mac') {
-            lines['Build and Install'] = tasks.buildInstallCommandLine(config, NO_XCODE);
+            lines['Build and Install'] = tasks.buildInstallCommandLine(config, WORKSPACE, NO_XCODE);
         }
         for (const [task, line] of Object.entries(lines)) {
             report(line.includes(`xcodebuild `) && line.includes(flags.join(' ')) && !hasSdkFlag(line),
                 `${name}: ${task} passes those flags and no -sdk`);
         }
     }
+    const wsA = derivedDataPathForScheme('/tmp/worktree-a', 'My/App');
+    const wsB = derivedDataPathForScheme('/tmp/worktree-b', 'My/App');
+    report(wsA !== wsB && path.dirname(wsA) === derivedDataWorkspacePath('/tmp/worktree-a') && path.basename(wsA) === schemeFolderName('My/App') && path.basename(wsA) === 'My%2FApp',
+        'DerivedData is keyed by workspace and scheme folder, with `/` encoded as %2F', `${wsA} vs ${wsB}`);
 }
 
 /** What zsh (`-f`, this process's HOME) makes of one word: `print -r --` prints it as the command would receive it. */
@@ -146,23 +154,23 @@ function checkConfigurations() {
             const label = `${name}, ${stored === undefined ? 'nothing stored' : stored}`;
             const folder = `Build/Products/${expected}${SUFFIX[name]}/MyApp.app`;
             // The app as the user's command lines name it: its absolute path, one single-quoted word.
-            const word = tasks.shellQuoted(builtAppPath(config));
-            const build = tasks.buildCommandLine(config);
+            const word = tasks.shellQuoted(builtAppPath(config, WORKSPACE));
+            const build = tasks.buildCommandLine(config, WORKSPACE);
             report(configurationOf(build) === expected, `${label}: Build builds ${expected}`, configurationOf(build));
-            report(configurationOf(tasks.buildForTestingCommandLine(config)) === 'Debug' && configurationOf(tasks.testCommandLine(config, NO_XCODE)) === 'Debug',
+            report(configurationOf(tasks.buildForTestingCommandLine(config, WORKSPACE)) === 'Debug' && configurationOf(tasks.testCommandLine(config, WORKSPACE, NO_XCODE)) === 'Debug',
                 `${label}: Build for Testing and Test build Debug`);
-            report(builtAppPath(config).endsWith(`/${folder}`), `${label}: the app is looked for in ${expected}${SUFFIX[name]}`, builtAppPath(config));
-            report(tasks.appBundleShellWord(config) === word && zshValue(word) === builtAppPath(config),
-                `${label}: the command lines' word for the app is that app`, `${tasks.appBundleShellWord(config)} → ${zshValue(tasks.appBundleShellWord(config))}`);
+            report(builtAppPath(config, WORKSPACE).endsWith(`/${folder}`), `${label}: the app is looked for in ${expected}${SUFFIX[name]}`, builtAppPath(config, WORKSPACE));
+            report(tasks.appBundleShellWord(config, WORKSPACE) === word && zshValue(word) === builtAppPath(config, WORKSPACE),
+                `${label}: the command lines' word for the app is that app`, `${tasks.appBundleShellWord(config, WORKSPACE)} → ${zshValue(tasks.appBundleShellWord(config, WORKSPACE))}`);
             if (name === 'mac') {
                 report(build.includes(`touch -c ${word}`), `${label}: Build touches that app`);
                 continue;
             }
-            const install = tasks.buildInstallCommandLine(config, NO_XCODE);
+            const install = tasks.buildInstallCommandLine(config, WORKSPACE, NO_XCODE);
             report(configurationOf(install) === expected && install.includes(` ${word}`), `${label}: Build and Install builds ${expected} and installs from its folder`);
-            report(tasks.runAndDebugCommandLine(config).includes(` ${word}/Info.plist`), `${label}: Run and Debug reads the bundle id of that app`);
+            report(tasks.runAndDebugCommandLine(config, WORKSPACE).includes(` ${word}/Info.plist`), `${label}: Run and Debug reads the bundle id of that app`);
             if (name !== 'simulator') {
-                report(tasks.debugConsoleCommandLine(config).includes(` ${word}/Info.plist`), `${label}: the device console reads the bundle id of that app`);
+                report(tasks.debugConsoleCommandLine(config, WORKSPACE).includes(` ${word}/Info.plist`), `${label}: the device console reads the bundle id of that app`);
             }
         }
     }
@@ -235,17 +243,17 @@ function checkComposedLines() {
     try {
         const name = `My 'App' \`mkdir TICKED\` $(mkdir SUBSTITUTED)`;
         const hostile = (config) => ({ ...config, productName: name });
-        const appOf = (config) => builtAppPath(hostile(config));
+        const appOf = (config) => builtAppPath(hostile(config), HOSTILE_WORKSPACE);
         const plist = (config) => ['plutil', '-extract', 'CFBundleIdentifier', 'raw', '-o', '-', `${appOf(config)}/Info.plist`];
         const cases = [
-            ['Build, the Mac', tasks.buildCommandLine(hostile(CONFIGS.mac)), [['touch', '-c', appOf(CONFIGS.mac)]]],
-            ['Build and Install, a simulator', tasks.buildInstallCommandLine(hostile(CONFIGS.simulator), NO_XCODE),
+            ['Build, the Mac', tasks.buildCommandLine(hostile(CONFIGS.mac), HOSTILE_WORKSPACE), [['touch', '-c', appOf(CONFIGS.mac)]]],
+            ['Build and Install, a simulator', tasks.buildInstallCommandLine(hostile(CONFIGS.simulator), HOSTILE_WORKSPACE, NO_XCODE),
                 [plist(CONFIGS.simulator), ['xcrun', 'simctl', 'install', SIMULATOR_UDID, appOf(CONFIGS.simulator)]]],
-            ['Build and Install, a device', tasks.buildInstallCommandLine(hostile(CONFIGS.device), NO_XCODE),
+            ['Build and Install, a device', tasks.buildInstallCommandLine(hostile(CONFIGS.device), HOSTILE_WORKSPACE, NO_XCODE),
                 [plist(CONFIGS.device), ['xcrun', 'devicectl', 'device', 'install', 'app', '--device', CONFIGS.device.deviceIdentifier, appOf(CONFIGS.device)]]],
-            ['Run and Debug, a simulator', tasks.runAndDebugCommandLine(hostile(CONFIGS.simulator)), [plist(CONFIGS.simulator)]],
-            ['Run and Debug, a device', tasks.runAndDebugCommandLine(hostile(CONFIGS.device)), [plist(CONFIGS.device)]],
-            ['the device console', tasks.debugConsoleCommandLine(hostile(CONFIGS.device)), [plist(CONFIGS.device)]]
+            ['Run and Debug, a simulator', tasks.runAndDebugCommandLine(hostile(CONFIGS.simulator), HOSTILE_WORKSPACE), [plist(CONFIGS.simulator)]],
+            ['Run and Debug, a device', tasks.runAndDebugCommandLine(hostile(CONFIGS.device), HOSTILE_WORKSPACE), [plist(CONFIGS.device)]],
+            ['the device console', tasks.debugConsoleCommandLine(hostile(CONFIGS.device), HOSTILE_WORKSPACE), [plist(CONFIGS.device)]]
         ];
         const check = (label, ran, wanted) => {
             const missing = wanted.filter((call) => !ran.calls.some((got) => JSON.stringify(got) === JSON.stringify(call)));
@@ -257,7 +265,7 @@ function checkComposedLines() {
         };
         const environment = { ...process.env, HOME: shell.home, PATH: `${shell.bin}:${process.env.PATH}` };
         for (const [dir, config] of [['Debug-iphonesimulator', CONFIGS.simulator], ['Debug-iphoneos', CONFIGS.device], ['Debug', CONFIGS.mac]]) {
-            const printed = spawnSync('/bin/zsh', ['-f', '-c', `print -r -- ${tasks.appBundleShellWord(hostile(config))}`], { cwd: shell.cwd, encoding: 'utf8', env: environment });
+            const printed = spawnSync('/bin/zsh', ['-f', '-c', `print -r -- ${tasks.appBundleShellWord(hostile(config), HOSTILE_WORKSPACE)}`], { cwd: shell.cwd, encoding: 'utf8', env: environment });
             const made = shell.clean();
             report(printed.stdout === `${appOf(config)}\n` && made.length === 0, `the word for ${dir}'s app is its literal path, and nothing runs`,
                 printed.stdout === `${appOf(config)}\n` && made.length === 0 ? undefined : `printed ${JSON.stringify(printed.stdout)}; made ${JSON.stringify(made)}`);
@@ -303,31 +311,31 @@ function checkTaskLines() {
             mac: ['-destination', 'platform=macOS', '-allowProvisioningUpdates']
         };
         const xcodebuild = (kind, ...action) => ['xcodebuild', '-project', project, '-scheme', scheme, '-configuration', 'Debug',
-            ...destination[kind], '-derivedDataPath', derivedDataPathForScheme(scheme), ...action];
-        const app = (kind) => builtAppPath(configs[kind]);
+            ...destination[kind], '-derivedDataPath', derivedDataPathForScheme(HOSTILE_WORKSPACE, scheme), ...action];
+        const app = (kind) => builtAppPath(configs[kind], HOSTILE_WORKSPACE);
         const plist = (kind) => ['plutil', '-extract', 'CFBundleIdentifier', 'raw', '-o', '-', `${app(kind)}/Info.plist`];
         const cases = [
-            ['Build, a simulator', tasks.buildCommandLine(configs.simulator), [xcodebuild('simulator', 'build')]],
-            ['Build, a device', tasks.buildCommandLine(configs.device), [xcodebuild('device', 'build')]],
-            ['Build, the Mac', tasks.buildCommandLine(configs.mac), [xcodebuild('mac', 'build')]],
-            ['Build and Install, a simulator', tasks.buildInstallCommandLine(configs.simulator, NO_XCODE), [
+            ['Build, a simulator', tasks.buildCommandLine(configs.simulator, HOSTILE_WORKSPACE), [xcodebuild('simulator', 'build')]],
+            ['Build, a device', tasks.buildCommandLine(configs.device, HOSTILE_WORKSPACE), [xcodebuild('device', 'build')]],
+            ['Build, the Mac', tasks.buildCommandLine(configs.mac, HOSTILE_WORKSPACE), [xcodebuild('mac', 'build')]],
+            ['Build and Install, a simulator', tasks.buildInstallCommandLine(configs.simulator, HOSTILE_WORKSPACE, NO_XCODE), [
                 xcodebuild('simulator', 'build'), plist('simulator'),
                 ['xcrun', 'simctl', 'boot', simulatorName], ['xcrun', 'simctl', 'terminate', simulatorName, 'com.example.app'],
                 ['xcrun', 'simctl', 'install', simulatorName, app('simulator')]]],
-            ['Build and Install, a device', tasks.buildInstallCommandLine(configs.device, NO_XCODE), [
+            ['Build and Install, a device', tasks.buildInstallCommandLine(configs.device, HOSTILE_WORKSPACE, NO_XCODE), [
                 xcodebuild('device', 'build'), plist('device'),
                 ['xcrun', 'devicectl', 'device', 'install', 'app', '--device', device, app('device')],
                 ['xcrun', 'devicectl', 'device', 'process', 'launch', '--device', device, 'com.example.app']]],
-            ['Run and Debug, a simulator', tasks.runAndDebugCommandLine(configs.simulator), [
+            ['Run and Debug, a simulator', tasks.runAndDebugCommandLine(configs.simulator, HOSTILE_WORKSPACE), [
                 plist('simulator'), ['xcrun', 'simctl', 'launch', '--console-pty', '--wait-for-debugger', simulatorName, 'com.example.app']]],
-            ['Run and Debug, a device', tasks.runAndDebugCommandLine(configs.device), [
+            ['Run and Debug, a device', tasks.runAndDebugCommandLine(configs.device, HOSTILE_WORKSPACE), [
                 plist('device'), ['xcrun', 'devicectl', 'device', 'process', 'launch', '--device', device, '--console', 'com.example.app']]],
-            ['the device console', tasks.debugConsoleCommandLine(configs.device), [
+            ['the device console', tasks.debugConsoleCommandLine(configs.device, HOSTILE_WORKSPACE), [
                 plist('device'), ['xcrun', 'devicectl', 'device', 'process', 'launch', '--device', device, '--console', '--start-stopped', '--terminate-existing', 'com.example.app']]],
-            ['Build for Testing, a simulator', tasks.buildForTestingCommandLine(configs.simulator), [xcodebuild('simulator', 'build-for-testing', `-only-testing:${target}`)]],
-            ['Test, a simulator', tasks.testCommandLine(configs.simulator, NO_XCODE), [
+            ['Build for Testing, a simulator', tasks.buildForTestingCommandLine(configs.simulator, HOSTILE_WORKSPACE), [xcodebuild('simulator', 'build-for-testing', `-only-testing:${target}`)]],
+            ['Test, a simulator', tasks.testCommandLine(configs.simulator, HOSTILE_WORKSPACE, NO_XCODE), [
                 ['xcrun', 'simctl', 'boot', simulatorName], xcodebuild('simulator', 'test', `-only-testing:${target}`)]],
-            ['Test, a device', tasks.testCommandLine(configs.device, NO_XCODE), [xcodebuild('device', 'test', `-only-testing:${target}`)]]
+            ['Test, a device', tasks.testCommandLine(configs.device, HOSTILE_WORKSPACE, NO_XCODE), [xcodebuild('device', 'test', `-only-testing:${target}`)]]
         ];
         for (const [label, line, wanted] of cases) {
             const ran = shell.run('/bin/zsh', ['-f', '-c'], line);
@@ -515,7 +523,7 @@ function checkLive() {
             control.overrides ? `SDKROOT = ${control.overrides.SDKROOT}` : `exit ${control.status}, no build request`);
 
         // The configuration words exactly as Build passes them for a stored Release.
-        const releaseLine = tasks.buildCommandLine({ ...BASE, simulatorDevice: simulator.name, simulatorUdid: simulator.udid, destinationType: 'simulator', buildConfiguration: 'Release' });
+        const releaseLine = tasks.buildCommandLine({ ...BASE, simulatorDevice: simulator.name, simulatorUdid: simulator.udid, destinationType: 'simulator', buildConfiguration: 'Release' }, work);
         const releaseWords = /-configuration '[^']*'/.exec(releaseLine)[0];
         const release = build('release', flags, releaseWords);
         const releaseProducts = path.join(release.derivedData, 'Build', 'Products', 'Release-iphonesimulator');
@@ -540,6 +548,120 @@ function checkLive() {
     }
 }
 
+/** Live check: two linked git worktrees of the same scheme pinning distinct package versions build concurrently under a temp HOME without colliding. */
+async function checkConcurrentWorktrees() {
+    console.log('concurrent git worktrees');
+    const xcode = currentXcodeToolchain();
+    if (!xcode.version || xcode.version.major < FIXTURE_MIN_XCODE_MAJOR) {
+        const found = xcode.version ? `Xcode ${xcode.version.major}.${xcode.version.minor}` : 'no readable Xcode version';
+        console.log(`  SKIP  needs Xcode ${FIXTURE_MIN_XCODE_MAJOR} or later; selected: ${found}`);
+        return;
+    }
+    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-worktrees-')));
+    const before = failures;
+    try {
+        const fakeHome = path.join(tmp, 'home');
+        fs.mkdirSync(fakeHome, { recursive: true });
+        const pkgDir = path.join(tmp, 'TinyPkg');
+        fs.mkdirSync(path.join(pkgDir, 'Sources', 'TinyPkg'), { recursive: true });
+        fs.writeFileSync(path.join(pkgDir, 'Package.swift'), [
+            '// swift-tools-version: 5.9',
+            'import PackageDescription',
+            'let package = Package(',
+            '    name: "TinyPkg",',
+            '    products: [.library(name: "TinyPkg", targets: ["TinyPkg"])],',
+            '    targets: [.target(name: "TinyPkg")]',
+            ')',
+            ''
+        ].join('\n'));
+        fs.writeFileSync(path.join(pkgDir, 'Sources', 'TinyPkg', 'Tiny.swift'), 'public let tinyVersion = 1\n');
+        const gitEnv = { ...process.env, GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
+        execFileSync('git', ['init', '-q'], { cwd: pkgDir, env: gitEnv });
+        execFileSync('git', ['add', '.'], { cwd: pkgDir, env: gitEnv });
+        execFileSync('git', ['commit', '-q', '-m', 'v1'], { cwd: pkgDir, env: gitEnv });
+        execFileSync('git', ['tag', '1.0.0'], { cwd: pkgDir, env: gitEnv });
+        fs.writeFileSync(path.join(pkgDir, 'Sources', 'TinyPkg', 'Tiny.swift'), 'public let tinyVersion = 2\n');
+        execFileSync('git', ['add', '.'], { cwd: pkgDir, env: gitEnv });
+        execFileSync('git', ['commit', '-q', '-m', 'v2'], { cwd: pkgDir, env: gitEnv });
+        execFileSync('git', ['tag', '2.0.0'], { cwd: pkgDir, env: gitEnv });
+
+        const makeXcproj = (ver) => JSON.stringify({
+            'default-configuration': 'Release',
+            configurations: ['Debug', 'Release'],
+            localizations: { development: 'en', supported: ['Base'] },
+            packages: [{ kind: 'remote', repository: `file://${pkgDir}`, version: { version: ver } }],
+            files: [
+                { kind: 'folder', path: 'Sources', 'target-membership': ['WorktreeApp'] },
+                { kind: 'group', name: 'Products', children: [
+                    { path: '<PRODUCTS>/WorktreeApp.framework', id: 'AA00000000000000000000A1', type: 'wrapper.framework', index: false }
+                ] }
+            ],
+            targets: [{
+                name: 'WorktreeApp',
+                id: 'AA00000000000000000000B1',
+                product: 'Products/WorktreeApp.framework',
+                'product-type': 'framework',
+                dependencies: [{ kind: 'package', package: 'TinyPkg', 'product-name': 'TinyPkg' }],
+                'build-phases': ['compile-sources', 'frameworks'],
+                'package-product-members': [{ package: 'TinyPkg', 'product-name': 'TinyPkg', 'build-phase': { 'build-phase': 'frameworks' } }],
+                'build-settings': {
+                    DEFINES_MODULE: 'YES',
+                    GENERATE_INFOPLIST_FILE: 'YES',
+                    PRODUCT_BUNDLE_IDENTIFIER: 'com.example.worktreeapp',
+                    PRODUCT_NAME: '$(TARGET_NAME)',
+                    SWIFT_VERSION: '5.0'
+                }
+            }],
+            'build-settings': { MACOSX_DEPLOYMENT_TARGET: '14.0', SDKROOT: 'macosx', SUPPORTED_PLATFORMS: 'macosx' },
+            'last-upgrade': '27.0',
+            'last-swift-update': '27.0'
+        }, null, 2);
+
+        const mainRepo = path.join(tmp, 'MainRepo');
+        fs.mkdirSync(path.join(mainRepo, 'WorktreeApp.xcodeproj'), { recursive: true });
+        fs.mkdirSync(path.join(mainRepo, 'Sources'), { recursive: true });
+        fs.writeFileSync(path.join(mainRepo, 'WorktreeApp.xcodeproj', 'project.xcproj'), makeXcproj('1.0.0'));
+        fs.writeFileSync(path.join(mainRepo, 'Sources', 'Check.swift'), 'import TinyPkg\npublic func check() -> Int { tinyVersion }\n');
+        execFileSync('git', ['init', '-q'], { cwd: mainRepo, env: gitEnv });
+        execFileSync('git', ['add', '.'], { cwd: mainRepo, env: gitEnv });
+        execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: mainRepo, env: gitEnv });
+
+        const worktree = path.join(tmp, 'Worktree2');
+        execFileSync('git', ['worktree', 'add', '-q', '-b', 'v2', worktree], { cwd: mainRepo, env: gitEnv });
+        fs.writeFileSync(path.join(worktree, 'WorktreeApp.xcodeproj', 'project.xcproj'), makeXcproj('2.0.0'));
+
+        const ddMain = path.join(fakeHome, 'Library', 'Developer', 'VSCode', 'DerivedData', workspaceKey(mainRepo), 'WorktreeApp');
+        const ddWt = path.join(fakeHome, 'Library', 'Developer', 'VSCode', 'DerivedData', workspaceKey(worktree), 'WorktreeApp');
+        const runBuild = (cwd, derivedData) => new Promise((resolve) => {
+            const proc = spawn('xcodebuild', [
+                '-project', 'WorktreeApp.xcodeproj', '-scheme', 'WorktreeApp', '-configuration', 'Debug',
+                '-destination', 'platform=macOS', '-derivedDataPath', derivedData, 'CODE_SIGNING_ALLOWED=NO', 'build'
+            ], { cwd, env: { ...process.env, HOME: fakeHome } });
+            let out = '';
+            proc.stdout.on('data', (chunk) => { out += chunk; });
+            proc.stderr.on('data', (chunk) => { out += chunk; });
+            proc.on('close', (code) => resolve({ code, tail: out.split('\n').slice(-10).join('\n') }));
+        });
+
+        const [first, second] = await Promise.all([runBuild(mainRepo, ddMain), runBuild(worktree, ddWt)]);
+        const c1 = path.join(ddMain, 'SourcePackages', 'checkouts', 'TinyPkg', 'Sources', 'TinyPkg', 'Tiny.swift');
+        const c2 = path.join(ddWt, 'SourcePackages', 'checkouts', 'TinyPkg', 'Sources', 'TinyPkg', 'Tiny.swift');
+        const v1 = fs.existsSync(c1) ? fs.readFileSync(c1, 'utf8').trim() : 'missing';
+        const v2 = fs.existsSync(c2) ? fs.readFileSync(c2, 'utf8').trim() : 'missing';
+        report(first.code === 0 && second.code === 0 && v1.includes('= 1') && v2.includes('= 2')
+            && fs.existsSync(path.join(ddMain, 'Build', 'Products', 'Debug', 'WorktreeApp.framework'))
+            && fs.existsSync(path.join(ddWt, 'Build', 'Products', 'Debug', 'WorktreeApp.framework')),
+            'two linked git worktrees of the same scheme build concurrently into separate workspace DerivedData trees with distinct package versions',
+            `main exit ${first.code} (${v1}), worktree exit ${second.code} (${v2})`);
+    } finally {
+        if (failures > before) {
+            console.log(`        worktrees kept in ${tmp}`);
+        } else {
+            fs.rmSync(tmp, { recursive: true, force: true });
+        }
+    }
+}
+
 (async () => {
     checkShape();
     checkConfigurations();
@@ -549,6 +671,7 @@ function checkLive() {
     await checkListApps();
     checkLldb();
     checkLive();
+    await checkConcurrentWorktrees();
 
     if (failures > 0) {
         console.log(`\n${failures} build command failure(s).`);

@@ -3,6 +3,8 @@ import * as cp from 'child_process';
 import type { BuildTaskConfig } from '../types/interfaces';
 import { buildCommandLine, buildForTestingCommandLine, buildInstallCommandLine, runAndDebugCommandLine, debugConsoleCommandLine, testCommandLine } from '../generators/buildTasks';
 import { currentXcodeToolchain } from '../utils/xcodeToolchain';
+import { derivedDataWorkspacePath, getDestinationType } from '../utils/destination';
+import { writeWorkspaceMarker } from '../utils/coreDataCodegen';
 import type { UserActivity, UserActivityBracket } from '../utils/userActivity';
 
 export const TASK_TYPE = 'xcode-build';
@@ -143,7 +145,19 @@ export class TaskTerminal implements vscode.Pseudoterminal {
 export class XcodeBuildTaskProvider implements vscode.TaskProvider {
     private activeConsoleTerminal?: TaskTerminal;
 
-    constructor(private workspaceState: vscode.Memento, private userActivity?: UserActivity) {}
+    constructor(
+        private workspaceState: vscode.Memento,
+        private userActivity?: UserActivity,
+        private log: (message: string) => void = () => {}
+    ) {}
+
+    /** Writes `workspace.json` before xcodebuild creates a scheme folder under the workspace's DerivedData tree; non-fatal. */
+    private async markDerivedDataWorkspace(cwd: string): Promise<void> {
+        await writeWorkspaceMarker(derivedDataWorkspacePath(cwd), cwd).catch((error) => {
+            const message = (error as { message?: string }).message || String(error);
+            this.log(`[derived-data] could not write workspace marker: ${message}`);
+        });
+    }
 
     /** Kill the Run and Debug process (task completes, terminal stays open). */
     killConsoleProcess(): void {
@@ -201,7 +215,10 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
         const task = new vscode.Task(
             { type: TASK_TYPE, task: 'build', dontTriggerTestDiscovery: true },
             folder, 'Build', TASK_SOURCE,
-            new vscode.CustomExecution(async () => new TaskTerminal(buildCommandLine(config), cwd, { colorize: true, activity: this.userActivity })),
+            new vscode.CustomExecution(async () => {
+                await this.markDerivedDataWorkspace(cwd);
+                return new TaskTerminal(buildCommandLine(config, cwd), cwd, { colorize: true, activity: this.userActivity });
+            }),
             BUILD_PROBLEM_MATCHER
         );
         task.group = vscode.TaskGroup.Build;
@@ -222,7 +239,10 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
         const task = new vscode.Task(
             { type: TASK_TYPE, task: 'build', dontTriggerTestDiscovery: true },
             folder, 'Build for Testing', TASK_SOURCE,
-            new vscode.CustomExecution(async () => new TaskTerminal(buildForTestingCommandLine(config), cwd, { colorize: true, activity: this.userActivity })),
+            new vscode.CustomExecution(async () => {
+                await this.markDerivedDataWorkspace(cwd);
+                return new TaskTerminal(buildForTestingCommandLine(config, cwd), cwd, { colorize: true, activity: this.userActivity });
+            }),
             BUILD_PROBLEM_MATCHER
         );
         task.group = vscode.TaskGroup.Build;
@@ -239,7 +259,12 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
         const task = new vscode.Task(
             { type: TASK_TYPE, task: 'build-install', dontTriggerTestDiscovery: true },
             folder, 'Build and Install', TASK_SOURCE,
-            new vscode.CustomExecution(async () => new TaskTerminal(buildInstallCommandLine(config, currentXcodeToolchain()), cwd, { colorize: true, activity: this.userActivity })),
+            new vscode.CustomExecution(async () => {
+                if (getDestinationType(config) !== 'mac') {
+                    await this.markDerivedDataWorkspace(cwd);
+                }
+                return new TaskTerminal(buildInstallCommandLine(config, cwd, currentXcodeToolchain()), cwd, { colorize: true, activity: this.userActivity });
+            }),
             BUILD_PROBLEM_MATCHER
         );
         task.presentationOptions = {
@@ -257,7 +282,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
             { type: TASK_TYPE, task: 'run-and-debug', dontTriggerTestDiscovery: true },
             folder, 'Run and Debug', TASK_SOURCE,
             new vscode.CustomExecution(async () => {
-                const terminal = new TaskTerminal(debugConsoleCommandLine(config), cwd);
+                const terminal = new TaskTerminal(debugConsoleCommandLine(config, cwd), cwd);
                 this.activeConsoleTerminal = terminal;
                 return terminal;
             }),
@@ -278,7 +303,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
             { type: TASK_TYPE, task: 'run-and-debug', dontTriggerTestDiscovery: true },
             folder, 'Run and Debug', TASK_SOURCE,
             new vscode.CustomExecution(async () => {
-                const terminal = new TaskTerminal(runAndDebugCommandLine(config), cwd);
+                const terminal = new TaskTerminal(runAndDebugCommandLine(config, cwd), cwd);
                 this.activeConsoleTerminal = terminal;
                 return terminal;
             }),
@@ -297,7 +322,10 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
         const task = new vscode.Task(
             { type: TASK_TYPE, task: 'test', dontTriggerTestDiscovery: true },
             folder, 'Test', TASK_SOURCE,
-            new vscode.CustomExecution(async () => new TaskTerminal(testCommandLine(config, currentXcodeToolchain()), cwd, { colorize: true, activity: this.userActivity })),
+            new vscode.CustomExecution(async () => {
+                await this.markDerivedDataWorkspace(cwd);
+                return new TaskTerminal(testCommandLine(config, cwd, currentXcodeToolchain()), cwd, { colorize: true, activity: this.userActivity });
+            }),
             BUILD_PROBLEM_MATCHER
         );
         task.group = vscode.TaskGroup.Test;
