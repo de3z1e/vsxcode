@@ -288,6 +288,11 @@ src/
     │                              workspaces no window has opened for 30 days, judged by their markers alone; the
     │                              `.gone` folders other passes left, by the pass's process in their name first
     │                              (no vscode import)
+    ├── runRecords.ts            — structured per-workspace Run Records under `~/Library/Developer/VSCode/Runs/<workspaceKey>/`
+    │                              (`schemaVersion: 1`, `<runId>.json`, 10 MB-capped `<runId>.log`, atomic `latest.json`
+    │                              summary index with `byKind` and `lastFailure`, 20-run retention with `writerPid` liveness
+    │                              protection), hybrid Swift 6.4 inline/cross-file note + `xcresulttool get build-results`
+    │                              diagnostic parser, transient `.xcresult` temp-dir boundary helpers (no vscode import)
     ├── debugStops.ts            — lldb-dap `stopped` classification for the attach tracker: launch artifacts
     │                              (SIGSTOP, negative-id breakpoints, no reason) are resumed; breakpoint, step,
     │                              pause (told apart from the launch SIGSTOP by the client's last request),

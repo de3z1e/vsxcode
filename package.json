@@ -353,7 +353,8 @@
         "test:package": "npm run compile && node scripts/package-check.js",
         "test:editor": "npm run compile && node scripts/editor-check/run.js",
         "test:language-support": "npm run compile && node scripts/language-support-check.js",
-        "test:testing-view": "npm run compile && node scripts/testing-view-check.js"
+        "test:testing-view": "npm run compile && node scripts/testing-view-check.js",
+        "test:run-records": "npm run compile && node scripts/run-records-check.js"
     },
     "files": [
         "out",

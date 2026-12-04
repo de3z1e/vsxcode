@@ -157,6 +157,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   with stand-ins that record each tool's arguments. `npm run test:testing-view -- --update` records the answers and
   the run again — review that diff. Requires a full Xcode with Swift 6.4 or later
   for the live parts; **re-run after every Xcode upgrade**. The full description is in `scripts/testing-view-check.js`.
+- `npm run test:run-records` — Check structured Run Records (`src/utils/runRecords.ts`) under an isolated temp directory (via `runsBase` and `-derivedDataPath`):
+  hybrid Swift 6.4 inline/cross-file note + `xcresulttool get build-results` diagnostic parsing and deduplication,
+  locale-independent launch timestamp stripping, 10 MB disk & memory caps with advancing launch `tailLines`, same-process
+  concurrent atomic `latest.json` updates, mid-run debounced flush racing `finish()`, 20-run retention preserving active
+  and live sibling `'running'` runs while pruning dead-`writerPid` orphans, non-fatal I/O & `xcresulttool` fallbacks,
+  transient `.xcresult` boundary guards, and a live Xcode 27+ failing-Swift + linker-error probe (skipped on older Xcodes).
+  The full description is in `scripts/run-records-check.js`.
 
 No test framework or linter is configured; the checks are plain Node scripts.
 
