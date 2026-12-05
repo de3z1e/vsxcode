@@ -204,8 +204,11 @@ src/
 │   │                              task's process is counted as the user's activity, and in in-memory mode
 │   │                              starts once a build of the editor's is out of the way; a process that cannot
 │   │                              start ends its task with 1, the reason shown, its activity ended; streams
-│   │                              build, test, and simulator/device launch tasks into Run Records (`runRecords.ts`)
-│   │                              with transient `.xcresult` / result-stream extraction and cancellation tracking
+│   │                              build, test, and simulator/device launch tasks into Run Records (`runRecords.ts`),
+│   │                              using transient `.xcresult` bundles for builds, persistent `Logs/Test` `.xcresult`
+│   │                              + cleaned-up temp `results.stream` for `Test` tasks, and entry-scoped
+│   │                              `attachActiveLaunch()` handles + `onBeforeClose` stop coordination for `lldb-dap`
+│   │                              app attach sessions and cancellation tracking
 │   ├── debugConfigProvider.ts   — vscode.DebugConfigurationProvider for lldb-dap attach configs
 │   ├── languageClient.ts        — the in-memory language support: the build graph of the selection handed to
 │   │                              the build server, and
@@ -282,30 +285,38 @@ src/
     ├── destination.ts           — Destination type, the selection's build configuration (stored, else Debug; one the
     │                              project defines, whatever its name holds), workspace-isolated DerivedData paths
     │                              (`~/Library/Developer/VSCode/DerivedData/<workspaceKey>/<schemeFolder>`, `/` encoded as
-    │                              `%2F` via `schemeFolderName`, `derivedDataWorkspacePath`), products folders per configuration,
-    │                              a workspace's index folder (`~/Library/Developer/VSCode/Index/<key>`) and in it the editor's
-    │                              build folder, its stamps and the record of what a Mac build registered; the destination the
-    │                              editor's build names; xcodebuild's destination as plain words (never -sdk); where a Testing
-    │                              view run's result bundle goes
+    │                              `%2F` via `schemeFolderName`, `derivedDataWorkspacePath`), `isLegacyDerivedDataRoot`
+    │                              positive-evidence check for pre-4.1.0 DerivedData roots, products folders per
+    │                              configuration, a workspace's index folder (`~/Library/Developer/VSCode/Index/<key>`)
+    │                              and in it the editor's build folder, its stamps and the record of what a Mac build
+    │                              registered; the destination the editor's build names; xcodebuild's destination as plain
+    │                              words (never -sdk); where `Test` task and Testing view `.xcresult` bundles go
+    │                              (`testResultBundlePath`, no vscode import)
     ├── workspaceTrees.ts        — removeUnusedWorkspaceTrees: the trees (Index, DerivedSources, DerivedData, Runs)
     │                              of workspaces no window has opened for 30 days, judged by their markers alone; the
     │                              `.gone` folders other passes left, by the pass's process in their name first
     │                              (no vscode import)
     ├── runRecords.ts            — structured per-workspace Run Records under `~/Library/Developer/VSCode/Runs/<workspaceKey>/`
     │                              (`schemaVersion: 1`, `<runId>.json`, 10 MB-capped `<runId>.log`, atomic `latest.json`
-    │                              summary index with `byKind` and `lastFailure`, 20-run retention with `writerPid` liveness
-    │                              protection), hybrid Swift 6.4 inline/cross-file note + `xcresulttool get build-results`
-    │                              diagnostic parser (filtering XCTest assertion lines), transient `.xcresult` temp-dir
-    │                              boundary helpers, and `createDapLaunchObserver` for macOS `lldb-dap` launches (no vscode import)
+    │                              summary index with `byKind` and order-independent `lastFailure` clearing, immediate
+    │                              mid-run `crashReason` flush, 20-run retention with `writerPid` liveness protection),
+    │                              hybrid Swift 6.4 inline/cross-file note + `xcresulttool get build-results` diagnostic
+    │                              parser (filtering XCTest assertion lines), transient `.xcresult` temp-dir boundary
+    │                              helpers (`keepResultBundle` opt-out for persistent test bundles), shared
+    │                              `resolveLaunchOutcome`, `createDapLaunchObserver` (macOS), and `createDapAttachObserver`
+    │                              (Simulator/Device) (no vscode import)
     ├── failureContext.ts        — pure selector and Markdown formatter for `vsxcode.copyFailureContext`: picks the most
-    │                              actionable run from `latest.json` (`selectRunForContext`, `readSelectedRunForContext`)
-    │                              and formats bounded 8 KB UTF-8 failure/latest-run context across build, test (including
-    │                              compile-failing `buildErrors`), and launch records without splitting UTF-8 characters or
-    │                              leaving unclosed code fences (no vscode import)
-    ├── debugStops.ts            — lldb-dap `stopped` classification for the attach tracker: launch artifacts
-    │                              (SIGSTOP, negative-id breakpoints, no reason) are resumed; breakpoint, step,
-    │                              pause (told apart from the launch SIGSTOP by the client's last request),
-    │                              exception and unknown stops stay (no vscode import)
+    │                              actionable run from `latest.json` (`selectRunForContext`, `readSelectedRunForContext`,
+    │                              including paused-at-crash launches) and formats bounded 8 KB UTF-8 failure/latest-run
+    │                              context across build, test (including compile-failing `buildErrors`), and launch
+    │                              (including `- Crash:` lines) without splitting UTF-8 characters or leaving unclosed code
+    │                              fences (no vscode import)
+    ├── debugStops.ts            — lldb-dap `stopped` classification for the attach tracker and crash detection: launch
+    │                              artifacts (SIGSTOP, negative-id breakpoints, no reason) are resumed; breakpoint, step,
+    │                              pause (told apart from the launch SIGSTOP by the client's last request), exception and
+    │                              unknown stops stay; `crashStopDescription` extracts exception and Swift runtime/sanitizer
+    │                              trap reasons while excluding user breakpoints, SIGSTOP, and Main Thread Checker (no
+    │                              vscode import)
     ├── deviceSupport.ts         — Xcode's device-symbols folders (`~/Library/Developer/Xcode/iOS DeviceSupport/
     │                              <productType> <osVersion> (<build>)`): the folder name and the Symbols lookup
     │                              in both layouts, flat (Xcode 26 and earlier) and per-architecture (Xcode 27);

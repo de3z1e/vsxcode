@@ -157,15 +157,32 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   with stand-ins that record each tool's arguments. `npm run test:testing-view -- --update` records the answers and
   the run again — review that diff. Requires a full Xcode with Swift 6.4 or later
   for the live parts; **re-run after every Xcode upgrade**. The full description is in `scripts/testing-view-check.js`.
-- `npm run test:run-records` — Check structured Run Records (`src/utils/runRecords.ts`) and their build/test/launch wiring under isolated temp directories (zero writes to real `~/Library/Developer/VSCode/Runs`):
-  hybrid Swift 6.4 inline/cross-file note + `xcresulttool get build-results` diagnostic parsing and deduplication (filtering XCTest assertion lines),
-  locale-independent launch timestamp stripping, 10 MB disk & memory caps with advancing launch `tailLines`, same-process
-  concurrent atomic `latest.json` updates, mid-run debounced flush racing `finish()`, 20-run retention preserving active
-  and live sibling `'running'` runs while pruning dead-`writerPid` orphans, non-fatal I/O & `xcresulttool` fallbacks,
-  transient `.xcresult` boundary guards, `XcodeBuildTaskProvider` build/test/launch task recording (including `set -eo pipefail` propagation and cancellation), `XCTestController` Run and 2-phase Debug recording via `extension-harness.js`, live `lldb-dap` macOS launch capture (`createDapLaunchObserver`), and a live Xcode 27+ failing-Swift + linker-error probe (skipped on older Xcodes).
-  The full description is in `scripts/run-records-check.js`.
-- `npm run test:failure-context` — Check the `vsxcode.copyFailureContext` selector and Markdown formatter (`src/utils/failureContext.ts`), `package.json` command/menu contributions, and end-to-end command execution via `scripts/lib/extension-harness.js` under isolated temp `HOME` directories (selection precedence, resolved-failure fallback, stale `recordPath` fallback, `build`/`test`/`launch` formatting including compile-failing test `buildErrors`, backtick fence safety, and UTF-8 8 KB truncation). Needs no Xcode. The full description is in `scripts/failure-context-check.js`.
-- `npm run test:agent-tasks` — Reproducible zero-telemetry evaluation harness (`scripts/agent-tasks-check.js`) over 4 dynamic Xcode tasks (`add-swift-file` on `project.pbxproj`, `fix-compile-error`, `fix-failing-test`, and `add-local-package` on `project.xcproj`). Default `--verify` mode runs offline runner self-checks (symlink-safe inside-repo `--out` refusal, JSON/JSONL token parsing, single-pass `cmd:<template>` placeholder + env var expansion, and detached process-group `--timeout` `SIGTERM`→`SIGKILL` cleanup) plus deterministic negative and reference-fix positive controls for all 4 tasks with isolated temp DerivedData/SourcePackages (requires Xcode 27.2+ with `xcprojformatter`). Also supports `--agent cmd:<template> [--mode baseline|with-vsxcode] [--out <outside-repo.json>] [--timeout <sec>]` for benchmarking headless CLI coding agents.
+- `npm run test:run-records` — Check structured Run Records (`src/utils/runRecords.ts`) and their build/test/launch
+  wiring under isolated temp directories (zero writes to real `~/Library/Developer/VSCode/Runs`): hybrid Swift 6.4
+  inline/cross-file note + `xcresulttool get build-results` diagnostic parsing and deduplication (filtering XCTest
+  assertion lines), locale-independent launch timestamp stripping, 10 MB disk & memory caps with advancing launch
+  `tailLines`, same-process concurrent atomic `latest.json` updates with order-independent `lastFailure` clearing,
+  immediate crash-reason flush past the mid-run debounce, 20-run retention preserving active and live sibling
+  `'running'` runs while pruning dead-`writerPid` orphans, non-fatal I/O & `xcresulttool` fallbacks, transient
+  `.xcresult` boundary guards, `resolveLaunchOutcome` and `createDapAttachObserver`, `XcodeBuildTaskProvider`
+  build/test/launch recording (including kept `Test` `.xcresult` in `Logs/Test`, `set -eo pipefail` propagation,
+  producer→consumer launch/crash journeys, and `cancelActiveRuns()`), `XCTestController` Run and 2-phase Debug
+  recording via `extension-harness.js`, live `lldb-dap` macOS launch/crash/breakpoint capture, and a live Xcode 27+
+  failing-Swift + linker-error probe (skipped on older Xcodes). The full description is in `scripts/run-records-check.js`.
+- `npm run test:failure-context` — Check the `vsxcode.copyFailureContext` selector and Markdown formatter
+  (`src/utils/failureContext.ts`), `package.json` command/menu contributions, and end-to-end command execution via
+  `scripts/lib/extension-harness.js` under isolated temp `HOME` directories (selection precedence including
+  paused-at-crash launches, cleared-failure fallback, stale `recordPath` fallback, `build`/`test`/`launch` formatting
+  including compile-failing test `buildErrors` and sanitized `- Crash:` lines, backtick fence safety, and UTF-8 8 KB
+  truncation). Needs no Xcode. The full description is in `scripts/failure-context-check.js`.
+- `npm run test:agent-tasks` — Reproducible zero-telemetry evaluation harness (`scripts/agent-tasks-check.js`) over
+  4 dynamic Xcode tasks (`add-swift-file` on `project.pbxproj`, `fix-compile-error`, `fix-failing-test`, and
+  `add-local-package` on `project.xcproj`). Default `--verify` mode runs offline runner self-checks (symlink-safe
+  inside-repo `--out` refusal, quoted-placeholder rejection in `cmd:<template>`, JSON/JSONL token parsing, single-pass
+  placeholder + env var expansion, and detached process-group `--timeout` `SIGTERM`→`SIGKILL` cleanup) plus
+  deterministic negative and reference-fix positive controls for all 4 tasks with isolated temp
+  DerivedData/SourcePackages (requires Xcode 27.2+ with `xcprojformatter`). Also supports `--agent cmd:<template>
+  [--mode baseline|with-vsxcode] [--out <outside-repo.json>] [--timeout <sec>]` for benchmarking headless CLI agents.
 
 No test framework or linter is configured; the checks are plain Node scripts.
 
@@ -226,6 +243,7 @@ Each subsystem's design note (its rules, measurements, known limits and the chec
 - A module Xcode's build did not deliver: `stand-in-modules.md`
 - Xcode's own arguments: `xcode-arguments.md`
 - The Testing view: `testing-view.md`
+- Run records, debugger crash capture & Copy Failure Context: `run-records.md`
 
 - **Package mode is deprecated and frozen (since 4.0.0)**: fix its bugs and keep its checks passing, but don't extend it. A new feature's plan says that package mode keeps its current behaviour instead of designing an equivalent there. New features may require Xcode 27 or later, gated by the selected Xcode's version as `resultStreamMeasured` does. What users and agents read (README, `docs/AGENT_README.md`, notices, tooltips, log lines) calls it **file-based language support**, marked deprecated in the docs: the generated `Package.swift`, its settings block, the Core Data classes wired into the manifest, and the Swift extension's server on that package. The default is described without a name of its own; where a line must say which one it is, "language support from VSXcode's own server" (`FILE_BASED_SUPPORT` and `OWN_SERVER_SUPPORT` in `utils/languageMode.ts`). The internal names (`package`, `in-memory`) stay in code, the checks, the rules notes and this file
 - **Build settings inheritance**: Debug/Release configs merge with project-level defaults via `mergeWithInherited`, respecting `$(inherited)`. Settings are read from the project index, so a configuration's other keys (a `baseConfigurationReference` on an `.xcconfig`-backed one, say) don't matter, but the `.xcconfig` file's own contents are never read. `raw` holds plist lists as lists; the generator presents a list to a scalar row as `(a, b)`, which no row value matches

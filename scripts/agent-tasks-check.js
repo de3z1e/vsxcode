@@ -9,10 +9,15 @@
  *   node scripts/agent-tasks-check.js --agent 'cmd:<template>' [--mode baseline|with-vsxcode] \
  *       [--out /tmp/baseline.json] [--timeout 300] [--task <id>]
  *
- * Placeholders expanded (single-pass, shell-quoted) in cmd:<template>:
+ * Placeholders expanded (single-pass, automatically shell single-quoted) in cmd:<template>:
  *   {dir}          Temp git workspace root for the task
  *   {prompt}       Task prompt
  *   {derivedData}  Isolated temp DerivedData path outside the temp git repo
+ *
+ * IMPORTANT: Leave {dir}, {prompt}, and {derivedData} UNQUOTED in cmd:<template>.
+ * The harness single-quotes every expanded value automatically; wrapping {prompt} in double
+ * quotes ("{prompt}") lets backticks and $VARS inside prompts execute in /bin/sh, and wrapping
+ * placeholders in single quotes breaks quoting. Quoted placeholders are rejected on startup.
  *
  * Environment variables also passed to cmd:<template>:
  *   VSXCODE_TASK_DIR, VSXCODE_TASK_PROMPT, VSXCODE_DERIVED_DATA_PATH, VSXCODE_SOURCE_PACKAGES_PATH
@@ -106,6 +111,44 @@ function checkOutputPathOutsideRepo(outPath, repoRoot = REPO) {
 
 function shellQuote(value) {
     return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
+const PLACEHOLDER_RE = /^\{(dir|prompt|derivedData)\}/;
+const DOUBLE_QUOTE_ESCAPABLES = new Set(['$', '`', '"', '\\', '\n']);
+
+/** Rejects quoted placeholders because `expandCommandTemplate` single-quotes them (outer quotes break quoting or execute `$VARS`/backticks in `/bin/sh`). */
+function validateCommandTemplate(template) {
+    let inSingle = false;
+    let inDouble = false;
+    for (let i = 0; i < template.length; i += 1) {
+        const ch = template[i];
+        if (ch === '\\') {
+            if (!inSingle && !inDouble) {
+                i += 1;
+                continue;
+            }
+            if (inDouble && i + 1 < template.length && DOUBLE_QUOTE_ESCAPABLES.has(template[i + 1])) {
+                i += 1;
+                continue;
+            }
+        }
+        if (ch === "'" && !inDouble) {
+            inSingle = !inSingle;
+            continue;
+        }
+        if (ch === '"' && !inSingle) {
+            inDouble = !inDouble;
+            continue;
+        }
+        if ((inSingle || inDouble) && ch === '{') {
+            const match = PLACEHOLDER_RE.exec(template.slice(i));
+            if (match) {
+                const quoteKind = inDouble ? 'double' : 'single';
+                return `placeholder ${match[0]} in cmd:<template> must not be inside ${quoteKind} quotes — leave placeholders unquoted because the harness single-quotes them automatically (wrapping {prompt} in double quotes lets backticks and $VARS execute in /bin/sh)`;
+            }
+        }
+    }
+    return null;
 }
 
 /** Single-pass placeholder substitution so values containing `{dir}`, `$&`, or `$$` are never re-expanded. */
@@ -882,6 +925,12 @@ function parseArgs(argv) {
     if (opts.agent !== null && (!opts.agent.startsWith('cmd:') || !opts.agent.slice(4).trim())) {
         throw new Error(`--agent must have form cmd:<template> (got: ${opts.agent})`);
     }
+    if (opts.agent !== null) {
+        const templateErr = validateCommandTemplate(opts.agent.slice(4));
+        if (templateErr) {
+            throw new Error(templateErr);
+        }
+    }
     if (opts.out !== null && !opts.out.trim()) {
         throw new Error('--out path must be non-empty');
     }
@@ -939,6 +988,29 @@ async function runRunnerSelfChecks(report) {
         report(
             throwsArg(['--agent']) && throwsArg(['--agent', '']) && throwsArg(['--out']) && throwsArg(['--agent', 'cmd:true', '--out', '']),
             'parseArgs rejects missing or empty --agent / --out values'
+        );
+        const quotedTemplates = [
+            'agent "{prompt}"',
+            "agent '{prompt}'",
+            'agent "{dir}"',
+            "agent '{dir}'",
+            'agent "{derivedData}"',
+            "agent '{derivedData}'",
+            'agent "--prompt={prompt}"',
+            'agent "Task: {prompt}"',
+            'agent "\\{prompt}"',
+            "sh -c 'cd {dir} && run'",
+        ];
+        report(
+            quotedTemplates.every((tpl) => validateCommandTemplate(tpl) !== null && throwsArg(['--agent', `cmd:${tpl}`])),
+            'validateCommandTemplate and parseArgs reject single/double-quoted and compound-quoted placeholders'
+        );
+        report(
+            validateCommandTemplate('codex exec --json -C {dir} -- {prompt}') === null
+                && validateCommandTemplate('node -e \'console.log("ok")\' {dir} {prompt} {derivedData}') === null
+                && validateCommandTemplate('agent --label "prefix \\"quoted\\"" {prompt} --dd {derivedData}') === null
+                && validateCommandTemplate("agent 'trailing\\' {prompt}") === null,
+            'validateCommandTemplate accepts unquoted placeholders including after earlier quoted or escaped arguments'
         );
 
         report(extractTokensFromStdout('plain non-json output\n') === null, 'extractTokensFromStdout returns null on plain text');
@@ -1223,7 +1295,18 @@ async function main() {
         process.exit(1);
     }
     if (opts.help) {
-        console.log('Usage: node scripts/agent-tasks-check.js [--verify] [--agent cmd:<template>] [--mode baseline|with-vsxcode] [--out <outside-repo.json>] [--timeout <sec>] [--task <id>] [--keep-temp]');
+        console.log([
+            'Usage: node scripts/agent-tasks-check.js [--verify] [--agent cmd:<template>] [--mode baseline|with-vsxcode] [--out <outside-repo.json>] [--timeout <sec>] [--task <id>] [--keep-temp]',
+            '',
+            'Placeholders expanded automatically (single-pass, shell single-quoted) in cmd:<template>:',
+            '  {dir}          Temp git workspace root for the task',
+            '  {prompt}       Task prompt',
+            '  {derivedData}  Isolated temp DerivedData path outside the temp git repo',
+            '',
+            'IMPORTANT: Leave {dir}, {prompt}, and {derivedData} UNQUOTED in cmd:<template>.',
+            'The harness single-quotes them automatically; wrapping {prompt} in double quotes lets',
+            'backticks and $VARS inside prompts execute in /bin/sh. Quoted placeholders are rejected.',
+        ].join('\n'));
         process.exit(0);
     }
     let tasks;

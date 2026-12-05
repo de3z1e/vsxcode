@@ -133,7 +133,7 @@ User-facing commands (palette and programmatic):
 | `vsxcode.sidebar.build` | Build (same as `Cmd+Shift+B`) |
 | `vsxcode.sidebar.buildAndRun` | Build & run with debugger (same as `Cmd+R`) |
 | `vsxcode.sidebar.refresh` | Refresh sidebar UI |
-| `vsxcode.sidebar.cleanDerivedData` | Delete this workspace's current scheme DerivedData tree, all schemes' for this workspace, legacy shared DerivedData folders (if any), or the editor's own build folder and index, whichever is picked, after confirmation; refuses while a build/test/debug is active |
+| `vsxcode.sidebar.cleanDerivedData` | Delete this workspace's current scheme DerivedData tree, all schemes' for this workspace, saved Run Records (`Clean Run Records`), confirmed legacy shared DerivedData folders (if any), or the editor's own build folder and index, whichever is picked, after confirmation; refuses while a build/test/debug is active |
 | `vsxcode.copyFailureContext` | Copy structured Markdown context for the workspace's latest failure (or latest run if resolved) from Run Records to the clipboard — ready to paste into an AI agent chat |
 
 Invoke programmatically with:
@@ -184,15 +184,15 @@ Every build (`build`, `build-install`, `build-for-testing`), test run (Testing s
 Nothing is written inside the repository. `<workspaceKey>` is `<folderName>-<first 12 hex chars of md5(path.resolve(workspaceRoot))>`; you can also find the workspace's folder by matching `"workspacePath"` inside `~/Library/Developer/VSCode/Runs/*/workspace.json`.
 
 - **`latest.json`** — Atomic summary index (`schemaVersion: 1`) with:
-  - `latest`: the most recent run summary (`id`, `kind`, `status`, `exitCode`, `schemeName`, `targetName`, `configuration`, `destination`, `bundleId`, `recordPath`, `logPath`, plus error/warning, pass/fail/skip, or line counts).
+  - `latest`: the most recent run summary (`id`, `kind`, `status`, `exitCode`, `schemeName`, `targetName`, `configuration`, `destination`, `bundleId`, `recordPath`, `logPath`, plus error/warning, pass/fail/skip, or line counts, and `crashReason` when an app paused or ended on a debugger crash).
   - `byKind`: latest summary per kind (`build`, `test`, `launch`).
-  - `lastFailure`: most recent run with `status: "failed"`. It is never cleared by later runs — check whether `byKind[lastFailure.kind]` has `status: "passed"` and `id > lastFailure.id` to tell if the failure was already resolved.
+  - `lastFailure`: most recent unresolved run with `status: "failed"`, automatically cleared once a newer run of the same kind finishes with `status: "passed"` (a clean user-stopped debug session that reached a running app records `"passed"` and clears prior launch failures; stopping before launch records `"cancelled"`).
 - **`<runId>.json`** — Full structured record pointed to by `recordPath` (top-level metadata includes `projectFile`, `schemeName`, `targetName`, `configuration`, `destination`, `bundleId`, `devBundleId`, `xcodeVersion`, `status`, `exitCode`, `recordPath`, `logPath`, plus one kind-specific payload):
   - `build`: `action`, `errorCount`, `warningCount`, and deduplicated `errors` / `warnings` (`file`, `line`, `column`, `targetName`, `message`, `notes`).
-  - `test`: `passed`, `failed`, `skipped`, failing test entries (`id`, `messages` with 1-based `file`/`line`), `tests`, plus `buildErrors` / `buildWarnings` when test compilation failed.
-  - `launch`: `pid`, `logLineCount`, and `tailLines` (the last 50 timestamp-stripped app console lines; updated live while running).
-- **`<runId>.log`** — Raw ANSI-stripped output stream pointed to by `logPath` (capped at 10 MB; `truncated: true` if exceeded). VSXcode keeps the 20 most recent runs per workspace and sweeps workspace trees unused for 30 days.
-- **One-click handoff:** The user can also run `vsxcode.copyFailureContext` (**VSXcode: Copy Failure Context for AI Agent**, in the Command Palette or the Xcode Build sidebar's `...` overflow menu) to copy a bounded (<= 8 KB) Markdown summary of the latest failure or run directly to the clipboard.
+  - `test`: `passed`, `failed`, `skipped`, failing test entries (`id`, `messages` with 1-based `file`/`line`), `tests`, plus `buildErrors` / `buildWarnings` when test compilation failed. Both Testing sidebar runs and `xcode-build` / `test` runs keep their `.xcresult` bundles under `DerivedData/<workspaceKey>/<schemeFolder>/Logs/Test/` so UI-test screenshots and attachments remain available.
+  - `launch`: `pid`, optional `crashReason` (captured immediately on `fatalError`, force-unwrap `nil`, array OOB, `assert`, `SIGABRT`, `EXC_BAD_ACCESS`, etc. while paused under `lldb-dap`, and preserved as `status: "failed"` when stopped), `logLineCount`, and `tailLines` (the last 50 timestamp-stripped app console lines; updated live while running).
+- **`<runId>.log`** — Raw ANSI-stripped output stream pointed to by `logPath` (capped at 10 MB; `truncated: true` if exceeded). VSXcode keeps the 20 most recent runs per workspace, sweeps workspace trees unused for 30 days, and lets the user clear a workspace's saved logs anytime via **Clean DerivedData → Clean Run Records**.
+- **One-click handoff:** The user can also run `vsxcode.copyFailureContext` (**VSXcode: Copy Failure Context for AI Agent**, in the Command Palette or the Xcode Build sidebar's `...` overflow menu) to copy a bounded (<= 8 KB) Markdown summary of the latest failure, paused crash, or latest run directly to the clipboard.
 
 ### Format-on-save
 
