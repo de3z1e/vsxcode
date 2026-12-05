@@ -39,6 +39,22 @@ function isSIGSTOP(body: StoppedEventBody): boolean {
     return body.reason === 'exception' && (body.description ?? '').startsWith('signal SIGSTOP');
 }
 
+/** SwiftRuntimeReporting and sanitizer traps arrive as `reason: "breakpoint"` without `hitBreakpointIds`; excludes Main Thread Checker. */
+const RUNTIME_CRASH_PREFIX = /^(?:Fatal error|Assertion failed|Precondition failed|Swift runtime failure|AddressSanitizer|ThreadSanitizer|UndefinedBehaviorSanitizer)\b/i;
+
+export function crashStopDescription(body: StoppedEventBody): string | undefined {
+    if (body.reason === 'exception' && !isSIGSTOP(body)) {
+        return (body.description ?? '').trim() || 'exception';
+    }
+    if (body.reason === 'breakpoint' && (!body.hitBreakpointIds || body.hitBreakpointIds.length === 0)) {
+        const desc = (body.description ?? '').trim();
+        if (desc.length > 0 && RUNTIME_CRASH_PREFIX.test(desc)) {
+            return desc;
+        }
+    }
+    return undefined;
+}
+
 /** What the mark becomes after the client sends `command`: steps and pauses set it, continue clears it. */
 export function pendingUserStopAfterRequest(command: string, previous: PendingUserStop): PendingUserStop {
     if (STEP_REQUESTS.has(command)) { return 'step'; }

@@ -9,6 +9,8 @@ import { fileURLToPath } from 'url';
 import { promisify } from 'util';
 import type { BuildTaskConfig, DestinationType } from '../types/interfaces';
 import { workspaceKey, writeWorkspaceMarker } from './coreDataCodegen';
+import { crashStopDescription } from './debugStops';
+import type { StoppedEventBody } from './debugStops';
 import { getDestinationType } from './destination';
 import type { XcodeToolchain } from './xcodeToolchain';
 
@@ -98,6 +100,7 @@ export interface TestRunPayload {
 
 export interface LaunchRunPayload {
     pid?: number;
+    crashReason?: string;
     logLineCount: number;
     tailLines: string[];
 }
@@ -165,6 +168,7 @@ export interface RunSummary {
     failed?: number;
     skipped?: number;
     logLineCount?: number;
+    crashReason?: string;
 }
 
 export interface LatestRunsIndex {
@@ -218,6 +222,7 @@ export interface StartRunOptions {
 export interface RunMetadataUpdate {
     pid?: number;
     bundleId?: string;
+    crashReason?: string;
 }
 
 export interface FinishBuildOptions {
@@ -245,6 +250,7 @@ export interface FinishTestOptions {
 export interface FinishLaunchOptions {
     status: Exclude<RunStatus, 'running'>;
     exitCode?: number;
+    crashReason?: string;
 }
 
 export type FinishRunOptions = FinishBuildOptions | FinishTestOptions | FinishLaunchOptions;
@@ -761,6 +767,9 @@ function summaryOf(record: RunRecord): RunSummary {
         base.skipped = record.test.skipped;
     } else {
         base.logLineCount = record.launch.logLineCount;
+        if (record.launch.crashReason !== undefined) {
+            base.crashReason = record.launch.crashReason;
+        }
     }
     return base;
 }
@@ -797,6 +806,14 @@ async function updateLatestIndexUnlocked(runsDir: string, incoming: RunSummary):
     let lastFailure = existing?.lastFailure;
     if (incoming.status === 'failed' && shouldReplaceSummary(lastFailure, incoming)) {
         lastFailure = incoming;
+    }
+    // Order-independent resolution invariant: clear lastFailure once a newer run of the same kind has passed,
+    // regardless of whether the passing run committed before or after an older failing run in concurrent finishes.
+    if (lastFailure) {
+        const latestSameKind = byKind[lastFailure.kind];
+        if (latestSameKind && latestSameKind.status === 'passed' && latestSameKind.id > lastFailure.id) {
+            lastFailure = undefined;
+        }
     }
     const updated: LatestRunsIndex = {
         schemaVersion: RUN_RECORD_SCHEMA_VERSION,
@@ -888,6 +905,7 @@ export function startRun(options: StartRunOptions): RunRecordSession {
 
     let bundleId = options.bundleId;
     let launchPid: number | undefined;
+    let launchCrashReason: string | undefined;
     let truncated = false;
     let diskBytesWritten = 0;
     let rawLogBytes = 0;
@@ -918,6 +936,7 @@ export function startRun(options: StartRunOptions): RunRecordSession {
             exitCode?: number;
             build?: BuildRunPayload;
             test?: TestRunPayload;
+            crashReason?: string;
         }
     ): RunRecord => {
         const base: RunRecordBase = {
@@ -965,11 +984,17 @@ export function startRun(options: StartRunOptions): RunRecordSession {
         const currentTail = partialLine.length > 0
             ? [...tailLines, stripLaunchTimestamp(partialLine)].slice(-MAX_LAUNCH_TAIL_LINES)
             : [...tailLines];
+        const recordedCrashReason = status === 'running'
+            ? launchCrashReason
+            : status === 'failed'
+                ? (terminal?.crashReason ?? launchCrashReason)
+                : undefined;
         return {
             ...base,
             kind: 'launch',
             launch: {
                 ...(launchPid !== undefined ? { pid: launchPid } : {}),
+                ...(recordedCrashReason !== undefined ? { crashReason: recordedCrashReason } : {}),
                 logLineCount: logLineCount + (partialLine.length > 0 ? 1 : 0),
                 tailLines: currentTail,
             },
@@ -1060,6 +1085,40 @@ export function startRun(options: StartRunOptions): RunRecordSession {
         }
     })();
 
+    const enqueueMidRunWrite = (shouldRefreshLatest: boolean): void => {
+        writeChain = writeChain.then(async () => {
+            if (finished) {
+                return;
+            }
+            try {
+                const snapshot = buildRecord('running');
+                await writeJsonAtomic(recordPath, snapshot);
+                if (shouldRefreshLatest && !finished) {
+                    await enqueueWorkspaceOp(runsDir, async () => {
+                        if (!finished) {
+                            await updateLatestIndexUnlocked(runsDir, summaryOf(snapshot));
+                        }
+                    });
+                }
+            } catch (error) {
+                log(`[run-records] mid-run flush failed for ${id}: ${(error as { message?: string }).message || String(error)}`);
+            }
+        });
+    };
+
+    const flushMidRunNow = (refreshLatest: boolean): void => {
+        if (finished) {
+            return;
+        }
+        if (debounceTimer) {
+            clearTimeout(debounceTimer);
+            debounceTimer = undefined;
+        }
+        const shouldRefreshLatest = refreshLatest || pendingLatestRefresh;
+        pendingLatestRefresh = false;
+        enqueueMidRunWrite(shouldRefreshLatest);
+    };
+
     const scheduleMidRunFlush = (refreshLatest: boolean): void => {
         if (finished) {
             return;
@@ -1077,24 +1136,7 @@ export function startRun(options: StartRunOptions): RunRecordSession {
             }
             const shouldRefreshLatest = pendingLatestRefresh;
             pendingLatestRefresh = false;
-            writeChain = writeChain.then(async () => {
-                if (finished) {
-                    return;
-                }
-                try {
-                    const snapshot = buildRecord('running');
-                    await writeJsonAtomic(recordPath, snapshot);
-                    if (shouldRefreshLatest && !finished) {
-                        await enqueueWorkspaceOp(runsDir, async () => {
-                            if (!finished) {
-                                await updateLatestIndexUnlocked(runsDir, summaryOf(snapshot));
-                            }
-                        });
-                    }
-                } catch (error) {
-                    log(`[run-records] mid-run flush failed for ${id}: ${(error as { message?: string }).message || String(error)}`);
-                }
-            });
+            enqueueMidRunWrite(shouldRefreshLatest);
         }, debounceMs);
         debounceTimer.unref();
     };
@@ -1187,6 +1229,7 @@ export function startRun(options: StartRunOptions): RunRecordSession {
                 return;
             }
             let changed = false;
+            let flushNow = false;
             if (update.pid !== undefined && update.pid !== launchPid) {
                 launchPid = update.pid;
                 changed = true;
@@ -1195,7 +1238,17 @@ export function startRun(options: StartRunOptions): RunRecordSession {
                 bundleId = update.bundleId;
                 changed = true;
             }
-            if (changed) {
+            if (update.crashReason !== undefined && launchCrashReason === undefined) {
+                const trimmed = update.crashReason.trim();
+                if (trimmed.length > 0) {
+                    launchCrashReason = trimmed;
+                    changed = true;
+                    flushNow = true;
+                }
+            }
+            if (flushNow) {
+                flushMidRunNow(true);
+            } else if (changed) {
                 scheduleMidRunFlush(true);
             }
         },
@@ -1220,7 +1273,7 @@ export function startRun(options: StartRunOptions): RunRecordSession {
                 const endedAt = ended.toISOString();
                 const durationMs = Math.max(0, ended.getTime() - startedMs);
 
-                // Drain any in-flight initialization or debounced mid-run flush before writing terminal state.
+                // Drain any in-flight initialization or mid-run flush before writing terminal state.
                 await writeChain;
                 await closeLogStream();
 
@@ -1291,6 +1344,7 @@ export function startRun(options: StartRunOptions): RunRecordSession {
                         endedAt,
                         durationMs,
                         exitCode: opts.exitCode,
+                        crashReason: opts.crashReason,
                     });
                 }
 
@@ -1316,7 +1370,68 @@ export function startRun(options: StartRunOptions): RunRecordSession {
     };
 }
 
-// ── macOS lldb-dap launch observer ───────────────────────────────────────────
+// ── Launch outcome resolution & lldb-dap observers ───────────────────────────
+
+export interface LaunchOutcomeInput {
+    forcedFailed: boolean;
+    crashReason?: string;
+    dapExitCode?: number;
+    userStopped: boolean;
+    running: boolean;
+    processExitCode?: number;
+}
+
+export interface LaunchOutcome {
+    status: Exclude<RunStatus, 'running'>;
+    exitCode?: number;
+    crashReason?: string;
+}
+
+function nonZeroExitCode(code: number | undefined): number {
+    return code !== undefined && code !== 0 ? code : 1;
+}
+
+export function resolveLaunchOutcome(state: LaunchOutcomeInput): LaunchOutcome {
+    const { forcedFailed, crashReason, dapExitCode, userStopped, running, processExitCode } = state;
+    if (forcedFailed) {
+        return {
+            status: 'failed',
+            exitCode: nonZeroExitCode(dapExitCode ?? processExitCode),
+            ...(crashReason !== undefined ? { crashReason } : {}),
+        };
+    }
+    if (crashReason !== undefined) {
+        return {
+            status: 'failed',
+            exitCode: nonZeroExitCode(dapExitCode ?? processExitCode),
+            crashReason,
+        };
+    }
+    if (dapExitCode !== undefined) {
+        return dapExitCode === 0
+            ? { status: 'passed', exitCode: 0 }
+            : { status: 'failed', exitCode: dapExitCode };
+    }
+    if (userStopped) {
+        return running
+            ? { status: 'passed', exitCode: 0 }
+            : { status: 'cancelled' };
+    }
+    return processExitCode === 0
+        ? { status: 'passed', exitCode: 0 }
+        : { status: 'failed', exitCode: nonZeroExitCode(processExitCode) };
+}
+
+function extractDapFailureReason(msg: { message?: unknown; body?: Record<string, unknown> }): string | undefined {
+    const bodyErr = (msg.body as { error?: { format?: unknown } } | undefined)?.error?.format;
+    if (typeof msg.message === 'string' && msg.message.trim().length > 0) {
+        return msg.message.trim();
+    }
+    if (typeof bodyErr === 'string' && bodyErr.trim().length > 0) {
+        return bodyErr.trim();
+    }
+    return undefined;
+}
 
 export interface DapLaunchObserver {
     onClientMessage(message: unknown): void;
@@ -1329,25 +1444,22 @@ export function createDapLaunchObserver(session: RunRecordSession): DapLaunchObs
     let exitCode: number | undefined;
     let stopRequested = false;
     let launchFailed = false;
+    let running = false;
+    let crashReason: string | undefined;
     let finalPromise: Promise<RunRecord> | undefined;
 
     const finalize = (options?: { cancelled?: boolean }): Promise<RunRecord> => {
         if (finalPromise) {
             return finalPromise;
         }
-        const cancelled = !launchFailed && (options?.cancelled === true || stopRequested);
-        const status: Exclude<RunStatus, 'running'> = launchFailed
-            ? 'failed'
-            : exitCode === 0
-                ? 'passed'
-                : cancelled
-                    ? 'cancelled'
-                    : 'failed';
-        const finalExitCode = exitCode !== undefined ? exitCode : (status === 'failed' ? 1 : undefined);
-        finalPromise = session.finish({
-            status,
-            ...(finalExitCode !== undefined ? { exitCode: finalExitCode } : {}),
+        const outcome = resolveLaunchOutcome({
+            forcedFailed: launchFailed,
+            crashReason,
+            dapExitCode: exitCode,
+            userStopped: options?.cancelled === true || stopRequested,
+            running,
         });
+        finalPromise = session.finish(outcome);
         return finalPromise;
     };
 
@@ -1375,16 +1487,15 @@ export function createDapLaunchObserver(session: RunRecordSession): DapLaunchObs
                 body?: Record<string, unknown>;
             };
             // A failed `launch` response causes VS Code to send `disconnect` during teardown; record it as failed, not cancelled.
-            if (msg.type === 'response' && msg.command === 'launch' && msg.success === false) {
-                launchFailed = true;
-                const bodyErr = (msg.body as { error?: { format?: unknown } } | undefined)?.error?.format;
-                const reason = typeof msg.message === 'string' && msg.message.trim().length > 0
-                    ? msg.message.trim()
-                    : typeof bodyErr === 'string' && bodyErr.trim().length > 0
-                        ? bodyErr.trim()
-                        : undefined;
-                if (reason) {
-                    session.appendLog(`lldb-dap launch failed: ${reason}\n`);
+            if (msg.type === 'response' && msg.command === 'launch') {
+                if (msg.success === false) {
+                    launchFailed = true;
+                    const reason = extractDapFailureReason(msg);
+                    if (reason) {
+                        session.appendLog(`lldb-dap launch failed: ${reason}\n`);
+                    }
+                } else if (msg.success === true) {
+                    running = true;
                 }
                 return;
             }
@@ -1393,6 +1504,7 @@ export function createDapLaunchObserver(session: RunRecordSession): DapLaunchObs
             }
             const body = msg.body;
             if (msg.event === 'process') {
+                running = true;
                 const pid = body?.systemProcessId;
                 if (typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0) {
                     session.updateMetadata({ pid });
@@ -1407,10 +1519,22 @@ export function createDapLaunchObserver(session: RunRecordSession): DapLaunchObs
                 }
                 return;
             }
+            if (msg.event === 'stopped') {
+                if (!stopRequested && crashReason === undefined && body) {
+                    const crash = crashStopDescription(body as StoppedEventBody);
+                    if (crash) {
+                        crashReason = crash;
+                        session.updateMetadata({ crashReason });
+                    }
+                }
+                return;
+            }
             if (msg.event === 'exited') {
-                const code = body?.exitCode;
-                if (typeof code === 'number' && Number.isSafeInteger(code)) {
-                    exitCode = code;
+                if (!stopRequested) {
+                    const code = body?.exitCode;
+                    if (typeof code === 'number' && Number.isSafeInteger(code)) {
+                        exitCode = code;
+                    }
                 }
                 return;
             }
@@ -1420,5 +1544,121 @@ export function createDapLaunchObserver(session: RunRecordSession): DapLaunchObs
         },
 
         finalize,
+    };
+}
+
+export interface DapAttachEndState {
+    userStopped: boolean;
+    attachFailed: boolean;
+    dapExitCode?: number;
+    crashReason?: string;
+}
+
+export interface DapAttachObserverCallbacks {
+    onUserStop?: () => void;
+    onAttachFailed?: (reason?: string) => void;
+    onCrash?: (reason: string) => void;
+    onExited?: (exitCode: number) => void;
+    onSessionEnd?: (state: DapAttachEndState) => void;
+}
+
+export interface DapAttachObserver {
+    readonly hasEnded: boolean;
+    onClientMessage(message: unknown): void;
+    onAdapterMessage(message: unknown): void;
+    onStopped(body: StoppedEventBody): void;
+    onSessionEnd(options?: { cancelled?: boolean }): void;
+}
+
+export function createDapAttachObserver(callbacks: DapAttachObserverCallbacks): DapAttachObserver {
+    let userStopped = false;
+    let attachFailed = false;
+    let crashReason: string | undefined;
+    let dapExitCode: number | undefined;
+    let ended = false;
+
+    const endSession = (options?: { cancelled?: boolean }): void => {
+        if (ended) {
+            return;
+        }
+        ended = true;
+        if (options?.cancelled === true && !userStopped) {
+            userStopped = true;
+            callbacks.onUserStop?.();
+        }
+        callbacks.onSessionEnd?.({
+            userStopped,
+            attachFailed,
+            ...(dapExitCode !== undefined ? { dapExitCode } : {}),
+            ...(crashReason !== undefined ? { crashReason } : {}),
+        });
+    };
+
+    return {
+        get hasEnded(): boolean {
+            return ended;
+        },
+
+        onClientMessage(message: unknown): void {
+            if (!message || typeof message !== 'object') {
+                return;
+            }
+            const msg = message as { type?: unknown; command?: unknown };
+            if (msg.type === 'request' && (msg.command === 'disconnect' || msg.command === 'terminate')) {
+                if (!userStopped) {
+                    userStopped = true;
+                    callbacks.onUserStop?.();
+                }
+            }
+        },
+
+        onAdapterMessage(message: unknown): void {
+            if (!message || typeof message !== 'object') {
+                return;
+            }
+            const msg = message as {
+                type?: unknown;
+                command?: unknown;
+                success?: unknown;
+                message?: unknown;
+                event?: unknown;
+                body?: Record<string, unknown>;
+            };
+            // A failed `attach` response triggers VS Code's teardown `disconnect`; record it as failed, not cancelled.
+            if (msg.type === 'response' && msg.command === 'attach' && msg.success === false) {
+                attachFailed = true;
+                callbacks.onAttachFailed?.(extractDapFailureReason(msg));
+                return;
+            }
+            if (msg.type !== 'event' || typeof msg.event !== 'string') {
+                return;
+            }
+            if (msg.event === 'exited') {
+                if (!userStopped) {
+                    const code = msg.body?.exitCode;
+                    if (typeof code === 'number' && Number.isSafeInteger(code)) {
+                        dapExitCode = code;
+                        callbacks.onExited?.(code);
+                    }
+                }
+                return;
+            }
+            if (msg.event === 'terminated') {
+                endSession();
+            }
+        },
+
+        onStopped(body: StoppedEventBody): void {
+            if (userStopped || crashReason !== undefined) {
+                return;
+            }
+            const crash = crashStopDescription(body);
+            if (crash) {
+                crashReason = crash;
+                callbacks.onCrash?.(crash);
+            }
+        },
+
+        onSessionEnd: endSession,
     };
 }

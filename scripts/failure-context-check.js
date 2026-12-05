@@ -201,6 +201,25 @@ function checkSelectionPrecedence() {
         'falls back to latest passing test when older build lastFailure was resolved by a passing build'
     );
 
+    // Rule 1: paused-at-crash running launch (crashReason present) -> 'failure' immediately before Stop Debugging
+    const pausedCrashLaunch = makeSummary({
+        id: '20261204T100005.000Z-launch-0005',
+        kind: 'launch',
+        status: 'running',
+        exitCode: undefined,
+        crashReason: 'Fatal error: boom',
+    });
+    const r1Crash = selectRunForContext({
+        schemaVersion: 1,
+        latest: pausedCrashLaunch,
+        byKind: { launch: pausedCrashLaunch },
+    });
+    report(
+        r1Crash?.summary.id === pausedCrashLaunch.id && r1Crash.reason === 'failure',
+        'selects running launch paused at a crash as failure immediately',
+        r1Crash ? `${r1Crash.summary.id}:${r1Crash.reason}` : 'undefined'
+    );
+
     // Rule 3: clean workspace with only passing launch
     const r3Launch = selectRunForContext({
         schemaVersion: 1,
@@ -277,6 +296,67 @@ async function checkDiskSelection(tmpRoot) {
     fs.rmSync(launchRec.recordPath);
     const pickedGone = await readSelectedRunForContext(wsActive, runsBase);
     report(pickedGone === undefined, 'returns undefined cleanly when both record files are missing');
+
+    // Failed launch -> passing launch clears lastFailure on disk -> selects passing launch as 'latest'
+    const wsLaunch = path.join(tmpRoot, 'ws-launch');
+    fs.mkdirSync(wsLaunch, { recursive: true });
+    const lFail = startRun({
+        kind: 'launch',
+        workspacePath: wsLaunch,
+        projectFile: 'MyApp.xcodeproj',
+        schemeName: 'MyApp',
+        targetName: 'MyApp',
+        configuration: 'Debug',
+        destination: { type: 'mac', name: 'My Mac' },
+        bundleId: 'com.example.MyApp',
+        devBundleId: false,
+        runsBase,
+    });
+    await lFail.finish({ status: 'failed', exitCode: 1 });
+    const lPass = startRun({
+        kind: 'launch',
+        workspacePath: wsLaunch,
+        projectFile: 'MyApp.xcodeproj',
+        schemeName: 'MyApp',
+        targetName: 'MyApp',
+        configuration: 'Debug',
+        destination: { type: 'mac', name: 'My Mac' },
+        bundleId: 'com.example.MyApp',
+        devBundleId: false,
+        runsBase,
+    });
+    const lPassRec = await lPass.finish({ status: 'passed', exitCode: 0 });
+    const pickedAfterPass = await readSelectedRunForContext(wsLaunch, runsBase);
+    report(
+        pickedAfterPass?.record.id === lPassRec.id && pickedAfterPass.reason === 'latest',
+        'passing launch clears earlier launch lastFailure so disk selection returns latest',
+        pickedAfterPass ? `${pickedAfterPass.record.id}:${pickedAfterPass.reason}` : 'undefined'
+    );
+
+    // Paused-at-crash launch (status 'running' + updateMetadata({ crashReason })) selected immediately as 'failure'
+    const lCrash = startRun({
+        kind: 'launch',
+        workspacePath: wsLaunch,
+        projectFile: 'MyApp.xcodeproj',
+        schemeName: 'MyApp',
+        targetName: 'MyApp',
+        configuration: 'Debug',
+        destination: { type: 'mac', name: 'My Mac' },
+        bundleId: 'com.example.MyApp',
+        devBundleId: false,
+        runsBase,
+        debounceMs: 5000,
+    });
+    lCrash.updateMetadata({ crashReason: 'Fatal error: boom' });
+    await lCrash.flush();
+    const pickedCrash = await readSelectedRunForContext(wsLaunch, runsBase);
+    report(
+        pickedCrash?.record.id === lCrash.id && pickedCrash.reason === 'failure'
+            && pickedCrash.record.kind === 'launch' && pickedCrash.record.launch.crashReason === 'Fatal error: boom',
+        'paused-at-crash launch is immediately selected from disk as failure before finish()',
+        pickedCrash ? `${pickedCrash.record.status}:${pickedCrash.reason}:${pickedCrash.record.launch?.crashReason}` : 'undefined'
+    );
+    await lCrash.finish({ status: 'failed', exitCode: 1, crashReason: 'Fatal error: boom' });
 }
 
 // ── 4. formatFailureContext formatting & caps ────────────────────────────────
@@ -473,6 +553,28 @@ function checkFormatting() {
             && launchMd.includes('\n````\n')
             && launchMd.endsWith('\n````'),
         `formats launch record with PID, last ${MAX_LAUNCH_TAIL_LINES_IN_CONTEXT} lines, and safe 4-backtick fence`
+    );
+
+    // 4g. Paused-at-crash launch (status 'running' + multi-line crashReason) defaults to Failure and sanitizes Crash line
+    const pausedCrashRec = makeBaseRecord({
+        kind: 'launch',
+        status: 'running',
+        exitCode: undefined,
+        endedAt: undefined,
+        durationMs: undefined,
+        launch: {
+            pid: 54321,
+            crashReason: 'Fatal error: boom\nsecond line',
+            logLineCount: 2,
+            tailLines: ['starting up', 'about to crash'],
+        },
+    });
+    const pausedCrashMd = formatFailureContext(pausedCrashRec);
+    report(
+        pausedCrashMd.startsWith('## VSXcode Failure — App Launch')
+            && pausedCrashMd.includes('- Crash: Fatal error: boom second line')
+            && pausedCrashMd.includes('about to crash'),
+        'formats paused-at-crash launch as Failure by default and renders sanitized Crash line'
     );
 }
 

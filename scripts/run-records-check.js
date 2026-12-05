@@ -29,6 +29,7 @@ const {
     MAX_RETAINED_RUNS,
     RUN_RECORD_SCHEMA_VERSION,
     TRANSIENT_RESULT_PREFIX,
+    createDapAttachObserver,
     createDapLaunchObserver,
     createTransientResultBundlePath,
     parseBuildDiagnostics,
@@ -36,12 +37,14 @@ const {
     readLatestRunsIndex,
     readRunRecord,
     removeTransientResultBundle,
+    resolveLaunchOutcome,
     runsBasePath,
     runsPathForWorkspace,
     startRun,
     stripAnsi,
     stripLaunchTimestamp,
 } = require(path.join(OUT, 'utils', 'runRecords.js'));
+const { formatFailureContext, readSelectedRunForContext } = require(path.join(OUT, 'utils', 'failureContext.js'));
 const { currentXcodeToolchain } = require(path.join(OUT, 'utils', 'xcodeToolchain.js'));
 
 const MIN_XCODE_MAJOR = 27;
@@ -403,9 +406,43 @@ async function checkConcurrencyAndLifecycle(tmpRoot) {
             && idx.byKind.build?.id === passBuild.id && idx.byKind.build?.status === 'passed'
             && idx.byKind.launch?.id === launchRun.id && idx.byKind.launch?.status === 'passed'
             && idx.byKind.test?.id === cancelTest.id && idx.byKind.test?.status === 'cancelled'
-            && idx.lastFailure?.id === failBuild.id && idx.lastFailure?.status === 'failed',
-        'concurrent overlapping finishes preserve all byKind slots, monotonic latest, and keep lastFailure across running/cancelled/passed runs',
+            && idx.lastFailure === undefined,
+        'concurrent overlapping finishes preserve all byKind slots, monotonic latest, and clear lastFailure when a newer same-kind run passes',
         `latest=${idx?.latest.id}, lastFailure=${idx?.lastFailure?.id}`
+    );
+
+    // Out-of-order concurrent finish: newer passBuild2 commits BEFORE older failBuild1 -> lastFailure stays undefined
+    const failBuild1 = startRun(makeBaseOptions(ws, runsBase, { kind: 'build' }));
+    const passBuild2 = startRun(makeBaseOptions(ws, runsBase, { kind: 'build' }));
+    await passBuild2.finish({ status: 'passed', exitCode: 0 });
+    await failBuild1.finish({ status: 'failed', exitCode: 65 });
+    const idxOutOfOrder = await readLatestRunsIndex(ws, runsBase);
+    report(
+        idxOutOfOrder?.byKind.build?.id === passBuild2.id && idxOutOfOrder?.lastFailure === undefined,
+        'out-of-order finish where newer passing build commits before older failing build still keeps lastFailure cleared',
+        `byKind.build=${idxOutOfOrder?.byKind.build?.id}, lastFailure=${idxOutOfOrder?.lastFailure?.id}`
+    );
+
+    // Different-kind unresolved failure is preserved across another kind passing, then cleared by same-kind pass
+    const failTest = startRun(makeBaseOptions(ws, runsBase, { kind: 'test' }));
+    await failTest.finish({ status: 'failed', exitCode: 65, passed: 0, failed: 1, skipped: 0, failures: [], tests: [] });
+    const passBuildOther = startRun(makeBaseOptions(ws, runsBase, { kind: 'build' }));
+    await passBuildOther.finish({ status: 'passed', exitCode: 0 });
+    const idxDiffKind = await readLatestRunsIndex(ws, runsBase);
+    report(
+        idxDiffKind?.lastFailure?.id === failTest.id && idxDiffKind?.lastFailure?.kind === 'test',
+        'passing build preserves unresolved test lastFailure',
+        `lastFailure=${idxDiffKind?.lastFailure?.id}`
+    );
+    const passTestClear = startRun(makeBaseOptions(ws, runsBase, { kind: 'test' }));
+    await passTestClear.finish({ status: 'passed', exitCode: 0, passed: 1, failed: 0, skipped: 0, failures: [], tests: [] });
+    const cancelTestAfterPass = startRun(makeBaseOptions(ws, runsBase, { kind: 'test' }));
+    await cancelTestAfterPass.finish({ status: 'cancelled', exitCode: 15, passed: 0, failed: 0, skipped: 0, failures: [], tests: [] });
+    const idxClearedThenCancelled = await readLatestRunsIndex(ws, runsBase);
+    report(
+        idxClearedThenCancelled?.lastFailure === undefined,
+        'failed -> passed -> cancelled of same kind leaves lastFailure cleared (never resurfaces)',
+        `lastFailure=${idxClearedThenCancelled?.lastFailure?.id}`
     );
 
     const failedBuildTest = startRun(makeBaseOptions(ws, runsBase, { kind: 'test' }));
@@ -455,9 +492,10 @@ async function checkRetentionPruning(tmpRoot) {
         fs.writeFileSync(logPath, 'old log\n');
     }
 
-    const earlyFail = startRun(makeBaseOptions(ws, runsBase, { kind: 'build' }));
-    earlyFail.appendLog('/tmp/Fail.swift:1:1: error: fail\n');
-    await earlyFail.finish({ status: 'failed', exitCode: 65 });
+    // Use a failed 'test' run so 24 passing 'build' runs keep it as an unresolved lastFailure under retention pruning.
+    const earlyFail = startRun(makeBaseOptions(ws, runsBase, { kind: 'test' }));
+    earlyFail.appendLog('/tmp/FailTests.swift:1:1: error: fail\n');
+    await earlyFail.finish({ status: 'failed', exitCode: 65, passed: 0, failed: 1, skipped: 0, failures: [], tests: [] });
 
     const createdIds = [];
     for (let i = 0; i < MAX_RETAINED_RUNS + 4; i++) {
@@ -483,13 +521,22 @@ async function checkRetentionPruning(tmpRoot) {
     );
     report(
         fs.existsSync(earlyFail.recordPath) && fs.existsSync(earlyFail.logPath),
-        'retention pruning preserves the run referenced by latest.json lastFailure'
+        'retention pruning preserves the run referenced by latest.json unresolved lastFailure'
     );
     report(
         !fs.existsSync(path.join(runsDir, `${createdIds[0]}.json`)) && fs.existsSync(path.join(runsDir, `${createdIds[createdIds.length - 1]}.json`))
             && remaining.length <= MAX_RETAINED_RUNS + 3,
         'retention pruning drops older completed runs while keeping the newest ones intact',
         `${remaining.length} json files retained (including protected active/sibling/lastFailure)`
+    );
+
+    const resolveTest = startRun(makeBaseOptions(ws, runsBase, { kind: 'test' }));
+    await resolveTest.finish({ status: 'passed', exitCode: 0, passed: 1, failed: 0, skipped: 0, failures: [], tests: [] });
+    const idxAfterResolve = await readLatestRunsIndex(ws, runsBase);
+    report(
+        idxAfterResolve?.lastFailure === undefined,
+        'subsequent passing test clears lastFailure in latest.json',
+        `lastFailure=${idxAfterResolve?.lastFailure?.id}`
     );
 
     await activeLaunch.finish({ status: 'passed', exitCode: 0 });
@@ -580,6 +627,144 @@ async function checkNonFatalAndTransientBounds(tmpRoot) {
     );
 }
 
+// ── 6b. Launch outcome resolver, DAP attach/launch observers & immediate crash flush ──
+
+async function checkDapObserversAndLaunchOutcome(tmpRoot) {
+    console.log('launch outcome resolution, DAP attach/launch observers, and immediate crash flush');
+
+    // Pure resolveLaunchOutcome matrix
+    report(
+        resolveLaunchOutcome({ forcedFailed: true, userStopped: true, running: true, processExitCode: 0 }).status === 'failed'
+            && resolveLaunchOutcome({ forcedFailed: false, crashReason: 'Fatal error: boom', dapExitCode: 0, userStopped: true, running: true }).exitCode === 1
+            && resolveLaunchOutcome({ forcedFailed: false, dapExitCode: 0, userStopped: false, running: true }).status === 'passed'
+            && resolveLaunchOutcome({ forcedFailed: false, dapExitCode: 7, userStopped: false, running: true }).exitCode === 7
+            && resolveLaunchOutcome({ forcedFailed: false, userStopped: true, running: true }).status === 'passed'
+            && resolveLaunchOutcome({ forcedFailed: false, userStopped: true, running: false }).status === 'cancelled'
+            && resolveLaunchOutcome({ forcedFailed: false, userStopped: false, running: true, processExitCode: 0 }).status === 'passed'
+            && resolveLaunchOutcome({ forcedFailed: false, userStopped: false, running: true, processExitCode: undefined }).status === 'failed',
+        'resolveLaunchOutcome enforces precedence across forcedFailed, crashReason, dapExitCode, userStopped/running, and processExitCode'
+    );
+
+    // createDapAttachObserver: disconnect sets userStopped and suppresses teardown exited(9) and teardown stopped(SIGABRT)
+    let attachUserStops = 0;
+    const attachCrashes = [];
+    const attachExits = [];
+    let attachEndState;
+    const obsCleanStop = createDapAttachObserver({
+        onUserStop: () => { attachUserStops += 1; },
+        onCrash: (r) => attachCrashes.push(r),
+        onExited: (c) => attachExits.push(c),
+        onSessionEnd: (s) => { attachEndState = s; },
+    });
+    obsCleanStop.onClientMessage({ type: 'request', command: 'disconnect' });
+    obsCleanStop.onAdapterMessage({ type: 'event', event: 'exited', body: { exitCode: 9 } });
+    obsCleanStop.onStopped({ reason: 'exception', description: 'signal SIGABRT' });
+    obsCleanStop.onAdapterMessage({ type: 'event', event: 'terminated' });
+    obsCleanStop.onSessionEnd(); // idempotent second call
+    report(
+        attachUserStops === 1 && attachCrashes.length === 0 && attachExits.length === 0
+            && obsCleanStop.hasEnded === true
+            && attachEndState?.userStopped === true && attachEndState?.dapExitCode === undefined && attachEndState?.crashReason === undefined,
+        'createDapAttachObserver disconnect suppresses teardown exited(9) and stopped signals and settles idempotently'
+    );
+
+    // createDapAttachObserver: failed attach response followed by teardown disconnect -> attachFailed: true
+    let attachFailReason;
+    let attachFailEnd;
+    const obsAttachFail = createDapAttachObserver({
+        onAttachFailed: (r) => { attachFailReason = r; },
+        onSessionEnd: (s) => { attachFailEnd = s; },
+    });
+    obsAttachFail.onAdapterMessage({ type: 'response', command: 'attach', success: false, message: 'unable to attach to pid 99' });
+    obsAttachFail.onClientMessage({ type: 'request', command: 'disconnect' });
+    obsAttachFail.onAdapterMessage({ type: 'event', event: 'terminated' });
+    report(
+        attachFailReason === 'unable to attach to pid 99' && attachFailEnd?.attachFailed === true,
+        'createDapAttachObserver marks attachFailed on failed attach response even after teardown disconnect',
+        `reason=${attachFailReason}`
+    );
+
+    // createDapAttachObserver: pre-stop exited(1) + first-crash-wins (Fatal error beats follow-on EXC_BREAKPOINT)
+    const crashes2 = [];
+    const exits2 = [];
+    let end2;
+    const obsCrash = createDapAttachObserver({
+        onCrash: (r) => crashes2.push(r),
+        onExited: (c) => exits2.push(c),
+        onSessionEnd: (s) => { end2 = s; },
+    });
+    obsCrash.onStopped({ reason: 'breakpoint', description: 'Fatal error: boom' });
+    obsCrash.onStopped({ reason: 'exception', description: 'EXC_BREAKPOINT (code=1, subcode=0x1)' });
+    obsCrash.onAdapterMessage({ type: 'event', event: 'exited', body: { exitCode: 1 } });
+    obsCrash.onSessionEnd();
+    report(
+        crashes2.length === 1 && crashes2[0] === 'Fatal error: boom'
+            && exits2.length === 1 && exits2[0] === 1
+            && end2?.crashReason === 'Fatal error: boom' && end2?.dapExitCode === 1,
+        'createDapAttachObserver captures pre-stop exited(1) and keeps first crash reason across follow-on traps'
+    );
+
+    // createDapAttachObserver: unexpected end vs cancelled window shutdown end
+    let unexpEnd;
+    const obsUnexp = createDapAttachObserver({ onSessionEnd: (s) => { unexpEnd = s; } });
+    obsUnexp.onSessionEnd();
+    let shutStops = 0;
+    let shutEnd;
+    const obsShutdown = createDapAttachObserver({
+        onUserStop: () => { shutStops += 1; },
+        onSessionEnd: (s) => { shutEnd = s; },
+    });
+    obsShutdown.onSessionEnd({ cancelled: true });
+    report(
+        unexpEnd?.userStopped === false && unexpEnd?.attachFailed === false && unexpEnd?.dapExitCode === undefined
+            && shutStops === 1 && shutEnd?.userStopped === true,
+        'createDapAttachObserver distinguishes unexpected session end from cancelled window shutdown'
+    );
+
+    // createDapLaunchObserver: pre-running disconnect -> 'cancelled' preserving prior lastFailure; post-disconnect stopped ignored
+    const runsBase = path.join(tmpRoot, 'runs-dap-unit');
+    const ws = path.join(tmpRoot, 'ws-dap-unit');
+    const priorFail = startRun(makeBaseOptions(ws, runsBase, { kind: 'launch' }));
+    await priorFail.finish({ status: 'failed', exitCode: 1 });
+
+    const preRunning = startRun(makeBaseOptions(ws, runsBase, { kind: 'launch' }));
+    const obsPre = createDapLaunchObserver(preRunning);
+    obsPre.onClientMessage({ type: 'request', command: 'disconnect' });
+    obsPre.onAdapterMessage({ type: 'event', event: 'stopped', body: { reason: 'exception', description: 'signal SIGABRT' } });
+    obsPre.onAdapterMessage({ type: 'event', event: 'exited', body: { exitCode: 9 } });
+    const preRec = await obsPre.finalize();
+    const idxAfterPre = await readLatestRunsIndex(ws, runsBase);
+    report(
+        preRec.status === 'cancelled' && preRec.launch.crashReason === undefined
+            && idxAfterPre?.lastFailure?.id === priorFail.id,
+        'createDapLaunchObserver pre-running disconnect records cancelled, ignores teardown crash/exit, and preserves prior lastFailure',
+        `status=${preRec.status}, crash=${preRec.launch.crashReason}`
+    );
+
+    // Immediate crashReason flush bypasses 5000 ms mid-run debounce timer
+    const wsImm = path.join(tmpRoot, 'ws-imm-crash');
+    const immSession = startRun(makeBaseOptions(wsImm, runsBase, { kind: 'launch', debounceMs: 5000 }));
+    await immSession.flush();
+    immSession.updateMetadata({ crashReason: 'Fatal error: boom' });
+    immSession.updateMetadata({ crashReason: 'EXC_BREAKPOINT (second)' });
+    await immSession.flush();
+    const diskImmRec = await readRunRecord(immSession.recordPath);
+    const diskImmIdx = await readLatestRunsIndex(wsImm, runsBase);
+    const pickedImm = await readSelectedRunForContext(wsImm, runsBase);
+    const immMd = pickedImm ? formatFailureContext(pickedImm.record, { reason: pickedImm.reason }) : '';
+    report(
+        diskImmRec?.kind === 'launch' && diskImmRec.status === 'running'
+            && diskImmRec.launch.crashReason === 'Fatal error: boom'
+            && diskImmIdx?.latest.crashReason === 'Fatal error: boom'
+            && pickedImm?.reason === 'failure'
+            && immMd.startsWith('## VSXcode Failure — App Launch')
+            && immMd.includes('- Crash: Fatal error: boom'),
+        'updateMetadata({ crashReason }) flushes immediately past 5000 ms debounce (first-crash-wins) for live Copy Failure Context',
+        `diskCrash=${diskImmRec?.launch?.crashReason}, latestCrash=${diskImmIdx?.latest.crashReason}`
+    );
+    await immSession.finish({ status: 'failed', exitCode: 1, crashReason: 'Fatal error: boom' });
+}
+
 // ── 7. XcodeBuildTaskProvider integration (isolated HOME + stand-in tools) ───
 
 async function runTaskProviderChild(spec) {
@@ -620,7 +805,26 @@ async function runTaskProviderChild(spec) {
     require.cache.vscode = { id: 'vscode', filename: 'vscode', loaded: true, exports: vscodeStub };
 
     const { XcodeBuildTaskProvider } = require(path.join(OUT, 'providers', 'taskProvider.js'));
-    const { readLatestRunsIndex: readLatest, readRunRecord: readRec } = require(path.join(OUT, 'utils', 'runRecords.js'));
+    const {
+        createDapAttachObserver: makeAttachObserver,
+        readLatestRunsIndex: readLatest,
+        readRunRecord: readRec,
+    } = require(path.join(OUT, 'utils', 'runRecords.js'));
+    const {
+        formatFailureContext: fmtContext,
+        readSelectedRunForContext: readSelected,
+    } = require(path.join(OUT, 'utils', 'failureContext.js'));
+
+    const attachWire = (handle) => {
+        handle.arm();
+        return makeAttachObserver({
+            onUserStop: () => handle.markUserStop(),
+            onAttachFailed: (reason) => handle.markAttachFailed(reason),
+            onCrash: (reason) => handle.markCrashed(reason),
+            onExited: (code) => handle.markExited(code),
+            onSessionEnd: (state) => handle.markSessionEnded(state),
+        });
+    };
 
     const stateMap = new Map();
     const workspaceState = { get: (k) => stateMap.get(k) };
@@ -748,6 +952,233 @@ async function runTaskProviderChild(spec) {
         record: afterOom?.latest ? await readRec(afterOom.latest.recordPath) : null,
     };
 
+    // 7k. Producer->consumer Journey 1: failed launch -> clean Simulator launch + Stop Debugging -> 'passed', clears lastFailure
+    stateMap.set('buildTaskConfig', baseConfig);
+    process.env.MOCK_XCRUN_MODE = 'launch-sleep';
+    const j1FailTask = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim' });
+    await runTask(j1FailTask, () => {
+        setTimeout(() => {
+            provider.markActiveLaunchFailed();
+            provider.killConsoleProcess();
+        }, 80);
+    });
+    const j1AfterFail = await readLatest(spec.workspace);
+    const j1PassTask = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim' });
+    const j1PassDone = await runTask(j1PassTask, () => {
+        const handle = provider.attachActiveLaunch();
+        const obs = attachWire(handle);
+        handle.markRunning();
+        setTimeout(() => {
+            obs.onClientMessage({ type: 'request', command: 'disconnect' });
+            obs.onAdapterMessage({ type: 'event', event: 'exited', body: { exitCode: 9 } });
+            obs.onSessionEnd();
+            handle.killConsoleProcess();
+        }, 80);
+    });
+    const j1AfterPass = await readLatest(spec.workspace);
+    const j1Selected = await readSelected(spec.workspace);
+    results.journeyCleanStop = {
+        hadFailureBefore: j1AfterFail?.lastFailure?.kind === 'launch',
+        code: j1PassDone.code,
+        record: j1AfterPass?.latest ? await readRec(j1AfterPass.latest.recordPath) : null,
+        lastFailure: j1AfterPass?.lastFailure,
+        selectedReason: j1Selected?.reason,
+        markdown: j1Selected ? fmtContext(j1Selected.record, { reason: j1Selected.reason }) : '',
+    };
+
+    // 7l. Producer->consumer Journey 2: paused-at-crash immediately flushed + first-crash-wins + Stop Debugging -> 'failed'
+    process.env.MOCK_XCRUN_MODE = 'launch-sleep';
+    let j2PausedSelected;
+    let j2PausedMarkdown = '';
+    const j2Task = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim' });
+    const j2Done = await runTask(j2Task, () => {
+        const handle = provider.attachActiveLaunch();
+        const obs = attachWire(handle);
+        handle.markRunning();
+        setTimeout(async () => {
+            obs.onStopped({ reason: 'breakpoint', description: 'Fatal error: boom' });
+            obs.onStopped({ reason: 'exception', description: 'EXC_BREAKPOINT (follow-on)' });
+            await new Promise((r) => setTimeout(r, 80));
+            j2PausedSelected = await readSelected(spec.workspace);
+            j2PausedMarkdown = j2PausedSelected ? fmtContext(j2PausedSelected.record, { reason: j2PausedSelected.reason }) : '';
+            obs.onClientMessage({ type: 'request', command: 'disconnect' });
+            obs.onSessionEnd();
+            handle.killConsoleProcess();
+        }, 80);
+    });
+    const j2After = await readLatest(spec.workspace);
+    const j2Selected = await readSelected(spec.workspace);
+    results.journeyCrash = {
+        pausedReason: j2PausedSelected?.reason,
+        pausedStatus: j2PausedSelected?.record?.status,
+        pausedMarkdown: j2PausedMarkdown,
+        code: j2Done.code,
+        record: j2After?.latest ? await readRec(j2After.latest.recordPath) : null,
+        lastFailureId: j2After?.lastFailure?.id,
+        selectedReason: j2Selected?.reason,
+        markdown: j2Selected ? fmtContext(j2Selected.record, { reason: j2Selected.reason }) : '',
+    };
+
+    // 7m. Journey 3a & 3b: simctl-exit-0 race where DAP exited(1) or OOM terminated arrives 40 ms AFTER console exits 0
+    process.env.MOCK_XCRUN_MODE = 'launch-exit-0-fast';
+    const j3aTask = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim' });
+    await runTask(j3aTask, () => {
+        const handle = provider.attachActiveLaunch();
+        const obs = attachWire(handle);
+        handle.markRunning();
+        setTimeout(() => {
+            obs.onAdapterMessage({ type: 'event', event: 'exited', body: { exitCode: 1 } });
+            obs.onAdapterMessage({ type: 'event', event: 'terminated' });
+        }, 90);
+    });
+    const j3aAfter = await readLatest(spec.workspace);
+    const j3bTask = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim' });
+    await runTask(j3bTask, () => {
+        const handle = provider.attachActiveLaunch();
+        const obs = attachWire(handle);
+        handle.markRunning();
+        setTimeout(() => {
+            obs.onAdapterMessage({ type: 'event', event: 'terminated' });
+        }, 90);
+    });
+    const j3bAfter = await readLatest(spec.workspace);
+    results.journeySimctlRace = {
+        exit1Rec: j3aAfter?.latest ? await readRec(j3aAfter.latest.recordPath) : null,
+        oomRec: j3bAfter?.latest ? await readRec(j3bAfter.latest.recordPath) : null,
+    };
+
+    // 7n. Journey 3c: unclaimed attachActiveLaunch has no 500 ms stall; closed console keeps isSuperseded() === false until a newer launch starts
+    process.env.MOCK_XCRUN_MODE = 'launch-exit-0-fast';
+    const j3cStart = Date.now();
+    let j3cFirstHandle;
+    const j3cTask1 = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim' });
+    await runTask(j3cTask1, () => {
+        j3cFirstHandle = provider.attachActiveLaunch(); // intentionally NOT armed
+    });
+    const j3cElapsedMs = Date.now() - j3cStart;
+    const firstIsCurrentAfterOwnClose = j3cFirstHandle.isCurrent();
+    const firstIsSupersededAfterOwnClose = j3cFirstHandle.isSuperseded();
+    process.env.MOCK_XCRUN_MODE = 'launch-sleep';
+    const j3cTask2 = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim' });
+    let firstIsCurrentDuringSecond;
+    let firstIsSupersededDuringSecond;
+    await runTask(j3cTask2, (terminal) => {
+        firstIsCurrentDuringSecond = j3cFirstHandle.isCurrent();
+        firstIsSupersededDuringSecond = j3cFirstHandle.isSuperseded();
+        setTimeout(() => terminal.close(), 50);
+    });
+    results.journeyUnclaimedAndSuperseded = {
+        unclaimedElapsedMs: j3cElapsedMs,
+        firstIsCurrentAfterOwnClose,
+        firstIsSupersededAfterOwnClose,
+        firstIsCurrentDuringSecond,
+        firstIsSupersededDuringSecond,
+    };
+
+    // 7o. Journey 3d: terminal.close() sets stopping synchronously before SIGTERM so pre-close DAP teardown signals cannot poison the launch
+    process.env.MOCK_XCRUN_MODE = 'launch-sleep';
+    let j3dObs;
+    let j3dCloseStart = 0;
+    const j3dTask = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim' });
+    await runTask(j3dTask, (terminal) => {
+        const handle = provider.attachActiveLaunch();
+        j3dObs = attachWire(handle);
+        handle.markRunning();
+        setTimeout(() => {
+            j3dCloseStart = Date.now();
+            terminal.close();
+            // Fire synchronously on the next line (guaranteed before async child 'close') to prove onBeforeClose set entry.stopping before SIGTERM.
+            j3dObs.onStopped({ reason: 'exception', description: 'signal SIGTERM' });
+            j3dObs.onAdapterMessage({ type: 'event', event: 'exited', body: { exitCode: 9 } });
+            j3dObs.onSessionEnd();
+        }, 60);
+    });
+    const j3dElapsedMs = Date.now() - j3dCloseStart;
+    const j3dAfter = await readLatest(spec.workspace);
+    results.journeyTerminalClose = {
+        elapsedMs: j3dElapsedMs,
+        record: j3dAfter?.latest ? await readRec(j3dAfter.latest.recordPath) : null,
+    };
+
+    // 7p. Journey 3e: markTerminalStopping + killConsoleProcess after abnormal exit on exit-143 pipeline -> VS Code code 0, record 'failed'
+    process.env.MOCK_XCRUN_MODE = 'launch-stop-nonzero';
+    const j3eTask = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim' });
+    const j3eDone = await runTask(j3eTask, () => {
+        const handle = provider.attachActiveLaunch();
+        const obs = attachWire(handle);
+        handle.markRunning();
+        setTimeout(() => {
+            obs.onSessionEnd(); // unexpected termination (no userStopped, no exited(0))
+            handle.markTerminalStopping();
+            handle.killConsoleProcess();
+        }, 60);
+    });
+    const j3eAfter = await readLatest(spec.workspace);
+    results.journeyTerminalZeroOnAbnormal = {
+        code: j3eDone.code,
+        record: j3eAfter?.latest ? await readRec(j3eAfter.latest.recordPath) : null,
+    };
+
+    // 7q. Journey 4 & 6: failed attach response -> 'failed'; pre-running stop + late markCrashed('signal SIGTERM') -> 'cancelled' preserving lastFailure
+    process.env.MOCK_XCRUN_MODE = 'launch-sleep';
+    const j6Task = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim' });
+    await runTask(j6Task, () => {
+        const handle = provider.attachActiveLaunch();
+        const obs = attachWire(handle);
+        setTimeout(() => {
+            obs.onAdapterMessage({ type: 'response', command: 'attach', success: false, message: 'attach refused' });
+            obs.onClientMessage({ type: 'request', command: 'disconnect' });
+            obs.onSessionEnd();
+            handle.killConsoleProcess();
+        }, 60);
+    });
+    const j6After = await readLatest(spec.workspace);
+
+    const j4Task = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim' });
+    await runTask(j4Task, () => {
+        const handle = provider.attachActiveLaunch();
+        const obs = attachWire(handle);
+        setTimeout(() => {
+            provider.markActiveLaunchStopping();
+            obs.onStopped({ reason: 'exception', description: 'signal SIGTERM' });
+            handle.killConsoleProcess();
+        }, 60);
+    });
+    const j4After = await readLatest(spec.workspace);
+    results.journeyAttachFailAndPreRunningCancel = {
+        attachFailRec: j6After?.latest ? await readRec(j6After.latest.recordPath) : null,
+        preCancelRec: j4After?.latest ? await readRec(j4After.latest.recordPath) : null,
+        lastFailureAfterPreCancel: j4After?.lastFailure?.id,
+    };
+
+    // 7r. Journey 5: provider.cancelActiveRuns() (deactivate path) on (a) running clean, (b) crashed, (c) pre-running launches
+    const runDeactivateCase = async (setupFn) => {
+        process.env.MOCK_XCRUN_MODE = 'launch-sleep';
+        const task = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim' });
+        const term = await task.execution.callback();
+        term.open();
+        await new Promise((r) => setTimeout(r, 80));
+        const handle = provider.attachActiveLaunch();
+        const obs = attachWire(handle);
+        setupFn(handle, obs);
+        provider.markActiveLaunchStopping();
+        obs.onSessionEnd({ cancelled: true });
+        await provider.cancelActiveRuns();
+        const after = await readLatest(spec.workspace);
+        return {
+            record: after?.latest ? await readRec(after.latest.recordPath) : null,
+            activeLaunchCleared: provider.attachActiveLaunch() === undefined,
+        };
+    };
+    results.journeyDeactivate = {
+        runningClean: await runDeactivateCase((handle) => { handle.markRunning(); }),
+        crashed: await runDeactivateCase((handle, obs) => {
+            handle.markRunning();
+            obs.onStopped({ reason: 'breakpoint', description: 'Fatal error: before close' });
+        }),
+        preRunning: await runDeactivateCase(() => {}),
+    };
+
     // Verify no transient vsxcode-build-result-* dirs were leaked in tmpdir by this child
     const leftover = fs.readdirSync(fs.realpathSync.native(os.tmpdir())).filter((n) => n.startsWith(TRANSIENT_RESULT_PREFIX));
     results.leftover = leftover;
@@ -856,6 +1287,11 @@ if (mode === 'launch-sleep') {
     setTimeout(() => process.exit(0), 5000);
     return;
 }
+if (mode === 'launch-exit-0-fast') {
+    console.log('App exited cleanly from simctl perspective');
+    setTimeout(() => process.exit(0), 40);
+    return;
+}
 if (mode === 'launch-fail-42') {
     console.error('Device is locked');
     process.exit(42);
@@ -915,6 +1351,73 @@ process.exit(Number(process.env.MOCK_XCRUN_EXIT || '0'));
     report(Array.isArray(r.leftover) && r.leftover.length === 0,
         'all task provider transient .xcresult temp directories were cleaned up',
         `${(r.leftover || []).length} leftover`);
+    report(
+        r.journeyCleanStop.hadFailureBefore === true
+            && r.journeyCleanStop.code === 0
+            && r.journeyCleanStop.record?.status === 'passed' && r.journeyCleanStop.record?.exitCode === 0
+            && r.journeyCleanStop.lastFailure === undefined
+            && r.journeyCleanStop.selectedReason === 'latest'
+            && r.journeyCleanStop.markdown.startsWith('## VSXcode Latest run — App Launch'),
+        'Journey 1: clean Simulator stop after running records passed, clears lastFailure, and Copy Failure Context shows Latest run',
+        `status=${r.journeyCleanStop.record?.status}, reason=${r.journeyCleanStop.selectedReason}`
+    );
+    report(
+        r.journeyCrash.pausedReason === 'failure' && r.journeyCrash.pausedStatus === 'running'
+            && r.journeyCrash.pausedMarkdown.includes('- Crash: Fatal error: boom')
+            && r.journeyCrash.record?.status === 'failed' && r.journeyCrash.record?.exitCode === 1
+            && r.journeyCrash.record?.launch?.crashReason === 'Fatal error: boom'
+            && r.journeyCrash.lastFailureId === r.journeyCrash.record?.id
+            && r.journeyCrash.selectedReason === 'failure'
+            && r.journeyCrash.markdown.includes('- Crash: Fatal error: boom'),
+        'Journey 2: crashed Simulator launch flushes immediately while paused, keeps first crash reason, and records failed after Stop Debugging',
+        `paused=${r.journeyCrash.pausedStatus}:${r.journeyCrash.pausedReason}, final=${r.journeyCrash.record?.status}:${r.journeyCrash.record?.launch?.crashReason}`
+    );
+    report(
+        r.journeySimctlRace.exit1Rec?.status === 'failed' && r.journeySimctlRace.exit1Rec?.exitCode === 1
+            && r.journeySimctlRace.oomRec?.status === 'failed' && r.journeySimctlRace.oomRec?.exitCode === 1,
+        'Journey 3a/3b: simctl exit 0 waits for armed attach observer so delayed exited(1) and OOM terminated still record failed',
+        `exit1=${r.journeySimctlRace.exit1Rec?.status}:${r.journeySimctlRace.exit1Rec?.exitCode}, oom=${r.journeySimctlRace.oomRec?.status}`
+    );
+    report(
+        r.journeyUnclaimedAndSuperseded.unclaimedElapsedMs < 350
+            && r.journeyUnclaimedAndSuperseded.firstIsCurrentAfterOwnClose === false
+            && r.journeyUnclaimedAndSuperseded.firstIsSupersededAfterOwnClose === false
+            && r.journeyUnclaimedAndSuperseded.firstIsCurrentDuringSecond === false
+            && r.journeyUnclaimedAndSuperseded.firstIsSupersededDuringSecond === true,
+        'Journey 3c: unclaimed attachActiveLaunch incurs no 500 ms stall; closed console stays unsuperseded until a newer launch starts',
+        `elapsed=${r.journeyUnclaimedAndSuperseded.unclaimedElapsedMs}ms`
+    );
+    report(
+        r.journeyTerminalClose.elapsedMs < 350
+            && r.journeyTerminalClose.record?.status === 'passed'
+            && r.journeyTerminalClose.record?.launch?.crashReason === undefined,
+        'Journey 3d: terminal.close() sets stopping synchronously before SIGTERM so pre-close DAP teardown signals cannot poison the launch',
+        `elapsed=${r.journeyTerminalClose.elapsedMs}ms, status=${r.journeyTerminalClose.record?.status}`
+    );
+    report(
+        r.journeyTerminalZeroOnAbnormal.code === 0
+            && r.journeyTerminalZeroOnAbnormal.record?.status === 'failed',
+        'Journey 3e: markTerminalStopping + killConsoleProcess keeps VS Code exit code 0 while preserving failed Run Record',
+        `vsCodeExit=${r.journeyTerminalZeroOnAbnormal.code}, status=${r.journeyTerminalZeroOnAbnormal.record?.status}`
+    );
+    report(
+        r.journeyAttachFailAndPreRunningCancel.attachFailRec?.status === 'failed'
+            && r.journeyAttachFailAndPreRunningCancel.attachFailRec?.exitCode === 1
+            && r.journeyAttachFailAndPreRunningCancel.preCancelRec?.status === 'cancelled'
+            && r.journeyAttachFailAndPreRunningCancel.preCancelRec?.launch?.crashReason === undefined
+            && r.journeyAttachFailAndPreRunningCancel.lastFailureAfterPreCancel === r.journeyAttachFailAndPreRunningCancel.attachFailRec?.id,
+        'Journey 4 & 6: failed attach records failed; pre-running stop ignores teardown SIGTERM and preserves prior lastFailure',
+        `attachFail=${r.journeyAttachFailAndPreRunningCancel.attachFailRec?.status}, preCancel=${r.journeyAttachFailAndPreRunningCancel.preCancelRec?.status}`
+    );
+    report(
+        r.journeyDeactivate.runningClean.record?.status === 'passed' && r.journeyDeactivate.runningClean.activeLaunchCleared
+            && r.journeyDeactivate.crashed.record?.status === 'failed'
+            && r.journeyDeactivate.crashed.record?.launch?.crashReason === 'Fatal error: before close'
+            && r.journeyDeactivate.crashed.activeLaunchCleared
+            && r.journeyDeactivate.preRunning.record?.status === 'cancelled' && r.journeyDeactivate.preRunning.activeLaunchCleared,
+        'Journey 5: cancelActiveRuns() finalizes running->passed, crashed->failed(crashReason), pre-running->cancelled and clears activeLaunch',
+        `clean=${r.journeyDeactivate.runningClean.record?.status}, crashed=${r.journeyDeactivate.crashed.record?.status}, pre=${r.journeyDeactivate.preRunning.record?.status}`
+    );
 }
 
 // ── 8. XCTestController Run & Debug integration via extension-harness.js ─────
@@ -1081,7 +1584,7 @@ async function checkTestControllerIntegration(tmpRoot) {
 
 // ── 9. Live lldb-dap macOS launch observer check ─────────────────────────────
 
-async function runLldbDapScenario(lldbDapPath, program, args, session, { disconnectAfterMs } = {}) {
+async function runLldbDapScenario(lldbDapPath, program, args, session, { disconnectAfterMs, disconnectOnStopped, breakpoints } = {}) {
     const observer = createDapLaunchObserver(session);
     const proc = spawn(lldbDapPath, [], { stdio: ['pipe', 'pipe', 'pipe'] });
     let seq = 1;
@@ -1098,8 +1601,11 @@ async function runLldbDapScenario(lldbDapPath, program, args, session, { disconn
     let buf = Buffer.alloc(0);
     let sawTerminated = false;
     let sawConsoleEvent = false;
+    let sawStopped = false;
     let terminatedResolve;
+    let stoppedResolve;
     const terminatedDone = new Promise((resolve) => { terminatedResolve = resolve; });
+    const stoppedDone = new Promise((resolve) => { stoppedResolve = resolve; });
 
     proc.stdout.on('data', (chunk) => {
         buf = Buffer.concat([buf, chunk]);
@@ -1114,15 +1620,22 @@ async function runLldbDapScenario(lldbDapPath, program, args, session, { disconn
             if (buf.length < bodyEnd) { break; }
             const msg = JSON.parse(buf.subarray(sep + 4, bodyEnd).toString('utf8'));
             buf = buf.subarray(bodyEnd);
-            if (msg.type === 'response' && pendingResponses.has(msg.request_seq)) {
-                const res = pendingResponses.get(msg.request_seq);
-                pendingResponses.delete(msg.request_seq);
-                res(msg);
+            if (msg.type === 'response') {
+                observer.onAdapterMessage(msg);
+                if (pendingResponses.has(msg.request_seq)) {
+                    const res = pendingResponses.get(msg.request_seq);
+                    pendingResponses.delete(msg.request_seq);
+                    res(msg);
+                }
             } else if (msg.type === 'event') {
                 if (msg.event === 'output' && msg.body?.category === 'console') {
                     sawConsoleEvent = true;
                 }
                 observer.onAdapterMessage(msg);
+                if (msg.event === 'stopped' && !sawStopped) {
+                    sawStopped = true;
+                    stoppedResolve(msg.body);
+                }
                 if (msg.event === 'terminated') {
                     sawTerminated = true;
                     terminatedResolve();
@@ -1135,20 +1648,31 @@ async function runLldbDapScenario(lldbDapPath, program, args, session, { disconn
     try {
         await send('initialize', { adapterID: 'lldb-dap', linesStartAt1: true, columnsStartAt1: true, pathFormat: 'path' });
         await send('launch', { program, args, cwd: path.dirname(program), stopOnEntry: false });
+        if (breakpoints) {
+            await send('setBreakpoints', {
+                source: { path: breakpoints.path },
+                breakpoints: breakpoints.lines.map((line) => ({ line })),
+            });
+        }
         await send('configurationDone', {});
-        if (disconnectAfterMs !== undefined) {
+        if (disconnectOnStopped) {
+            await Promise.race([stoppedDone, terminatedDone, exited, new Promise((r) => setTimeout(r, 8000))]);
+            if (!sawTerminated) {
+                await Promise.race([send('disconnect', { terminateDebuggee: true }), new Promise((r) => setTimeout(r, 1500))]);
+            }
+        } else if (disconnectAfterMs !== undefined) {
             await new Promise((r) => setTimeout(r, disconnectAfterMs));
             await send('disconnect', { terminateDebuggee: true });
         }
         await Promise.race([terminatedDone, exited, new Promise((r) => setTimeout(r, 8000))]);
-        if (!sawTerminated && disconnectAfterMs === undefined) {
+        if (!sawTerminated && disconnectAfterMs === undefined && !disconnectOnStopped) {
             await Promise.race([send('disconnect', { terminateDebuggee: true }), new Promise((r) => setTimeout(r, 1500))]);
         }
     } finally {
         try { proc.kill('SIGTERM'); } catch { /* exited */ }
     }
     const record = await observer.finalize();
-    return { record, sawConsoleEvent };
+    return { record, sawConsoleEvent, sawStopped };
 }
 
 async function checkLiveDapLaunch(tmpRoot) {
@@ -1212,14 +1736,16 @@ async function checkLiveDapLaunch(tmpRoot) {
         `status=${resFail.record.status}, exit=${resFail.record.exitCode}`
     );
 
-    // 9c. Client disconnect while running -> status 'cancelled'
-    const sCancel = startRun(makeBaseOptions(ws, runsBase, { kind: 'launch', bundleId: 'com.example.macprobe' }));
-    const resCancel = await runLldbDapScenario(lldbDap, binPath, ['sleep'], sCancel, { disconnectAfterMs: 350 });
+    // 9c. Client disconnect while running -> clean stop records 'passed' and clears 9b's failed launch lastFailure
+    const sCleanStop = startRun(makeBaseOptions(ws, runsBase, { kind: 'launch', bundleId: 'com.example.macprobe' }));
+    const resCleanStop = await runLldbDapScenario(lldbDap, binPath, ['sleep'], sCleanStop, { disconnectAfterMs: 350 });
+    const idxAfterCleanStop = await readLatestRunsIndex(ws, runsBase);
     report(
-        resCancel.record.status === 'cancelled'
-            && typeof resCancel.record.launch.pid === 'number' && resCancel.record.launch.pid > 0,
-        'live lldb-dap client disconnect records cancelled launch',
-        `status=${resCancel.record.status}, exit=${resCancel.record.exitCode}, pid=${resCancel.record.launch.pid}`
+        resCleanStop.record.status === 'passed' && resCleanStop.record.exitCode === 0
+            && typeof resCleanStop.record.launch.pid === 'number' && resCleanStop.record.launch.pid > 0
+            && idxAfterCleanStop?.lastFailure === undefined,
+        'live lldb-dap client disconnect on running process records passed launch and clears prior launch lastFailure',
+        `status=${resCleanStop.record.status}, exit=${resCleanStop.record.exitCode}, pid=${resCleanStop.record.launch.pid}, lastFailure=${idxAfterCleanStop?.lastFailure?.id}`
     );
 
     // 9d. Rejected DAP launch response followed by VS Code teardown disconnect -> status 'failed' (not 'cancelled')
@@ -1236,6 +1762,65 @@ async function checkLiveDapLaunch(tmpRoot) {
             && idxRejected?.lastFailure?.id === recRejected.id,
         'rejected DAP launch response followed by teardown disconnect records failed launch and updates lastFailure',
         `status=${recRejected.status}, exit=${recRejected.exitCode}`
+    );
+
+    // 9e-9g. Live Swift binary under lldb-dap: fatalError, abort(), and user breakpoint + disconnect
+    const swiftSrcPath = path.join(binDir, 'crash_probe.swift');
+    const swiftBinPath = path.join(binDir, 'crash_probe');
+    fs.writeFileSync(swiftSrcPath, [
+        'import Foundation',
+        'let mode = CommandLine.arguments.dropFirst().first ?? "bp"',
+        'if mode == "fatal" { fatalError("boom") }',
+        'if mode == "abort" { abort() }',
+        'let x = 42',
+        'print("bp-line \\(x)")',
+        '',
+    ].join('\n'));
+    const sc = spawnSync('xcrun', ['swiftc', '-g', '-o', swiftBinPath, swiftSrcPath], { encoding: 'utf8' });
+    if (sc.status !== 0) {
+        report(false, 'compiled Swift crash/breakpoint probe binary for lldb-dap check', (sc.stderr || '').slice(0, 200));
+        return;
+    }
+
+    // 9e. Live fatalError("boom") + disconnect -> 'failed', crashReason 'Fatal error: boom', non-zero exitCode
+    const sFatal = startRun(makeBaseOptions(ws, runsBase, { kind: 'launch', bundleId: 'com.example.macprobe' }));
+    const resFatal = await runLldbDapScenario(lldbDap, swiftBinPath, ['fatal'], sFatal, { disconnectOnStopped: true });
+    const pickedFatal = await readSelectedRunForContext(ws, runsBase);
+    const fatalMd = pickedFatal ? formatFailureContext(pickedFatal.record, { reason: pickedFatal.reason }) : '';
+    report(
+        resFatal.sawStopped === true
+            && resFatal.record.status === 'failed' && resFatal.record.exitCode === 1
+            && resFatal.record.launch.crashReason === 'Fatal error: boom'
+            && fatalMd.includes('- Crash: Fatal error: boom'),
+        'live lldb-dap Swift fatalError("boom") + disconnect records failed with crashReason and surfaces Crash in Copy Failure Context',
+        `status=${resFatal.record.status}, exit=${resFatal.record.exitCode}, crash=${resFatal.record.launch.crashReason}`
+    );
+
+    // 9f. Live abort() + disconnect -> 'failed', crashReason 'signal SIGABRT', non-zero exitCode
+    const sAbort = startRun(makeBaseOptions(ws, runsBase, { kind: 'launch', bundleId: 'com.example.macprobe' }));
+    const resAbort = await runLldbDapScenario(lldbDap, swiftBinPath, ['abort'], sAbort, { disconnectOnStopped: true });
+    report(
+        resAbort.sawStopped === true
+            && resAbort.record.status === 'failed' && resAbort.record.exitCode === 1
+            && resAbort.record.launch.crashReason === 'signal SIGABRT',
+        'live lldb-dap Swift abort() + disconnect records failed with crashReason "signal SIGABRT"',
+        `status=${resAbort.record.status}, exit=${resAbort.record.exitCode}, crash=${resAbort.record.launch.crashReason}`
+    );
+
+    // 9g. Live user breakpoint hit + disconnect -> 'passed', no crashReason, clears prior launch lastFailure
+    const sBp = startRun(makeBaseOptions(ws, runsBase, { kind: 'launch', bundleId: 'com.example.macprobe' }));
+    const resBp = await runLldbDapScenario(lldbDap, swiftBinPath, ['bp'], sBp, {
+        breakpoints: { path: swiftSrcPath, lines: [5] },
+        disconnectOnStopped: true,
+    });
+    const idxAfterBp = await readLatestRunsIndex(ws, runsBase);
+    report(
+        resBp.sawStopped === true
+            && resBp.record.status === 'passed' && resBp.record.exitCode === 0
+            && resBp.record.launch.crashReason === undefined
+            && idxAfterBp?.lastFailure === undefined,
+        'live lldb-dap user breakpoint + disconnect records passed (not crash) and clears prior launch lastFailure',
+        `status=${resBp.record.status}, crash=${resBp.record.launch.crashReason}, lastFailure=${idxAfterBp?.lastFailure?.id}`
     );
 }
 
@@ -1367,6 +1952,7 @@ async function checkLiveXcode27(tmpRoot) {
         await checkConcurrencyAndLifecycle(tmpRoot);
         await checkRetentionPruning(tmpRoot);
         await checkNonFatalAndTransientBounds(tmpRoot);
+        await checkDapObserversAndLaunchOutcome(tmpRoot);
         checkTaskProviderIntegration(tmpRoot);
         await checkTestControllerIntegration(tmpRoot);
         await checkLiveDapLaunch(tmpRoot);

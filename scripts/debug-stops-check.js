@@ -21,7 +21,7 @@
 const path = require('path');
 
 const OUT = path.join(path.resolve(__dirname, '..'), 'out');
-const { classifyStop, pendingUserStopAfterRequest } = require(path.join(OUT, 'utils/debugStops.js'));
+const { classifyStop, crashStopDescription, pendingUserStopAfterRequest } = require(path.join(OUT, 'utils/debugStops.js'));
 
 let failures = 0;
 function report(ok, label, detail) {
@@ -67,6 +67,70 @@ report(pendingUserStopAfterRequest('continue', 'step') === null, 'continue clear
 report(pendingUserStopAfterRequest('reverseContinue', 'pause') === null, 'reverseContinue clears the mark');
 report(classifyStop({ reason: 'somethingnew' }, null).kind === 'unrecognized', 'unrecognized verdicts carry the kind the tracker logs on');
 report(pendingUserStopAfterRequest('threads', 'pause') === 'pause', 'an unrelated request leaves the mark');
+
+console.log('crashStopDescription classification');
+report(
+    crashStopDescription({ reason: 'breakpoint', description: 'Fatal error: boom crash' }) === 'Fatal error: boom crash',
+    'fatalError runtime trap returns description'
+);
+report(
+    crashStopDescription({ reason: 'breakpoint', description: 'Fatal error: Unexpectedly found nil while unwrapping an Optional value' })
+        === 'Fatal error: Unexpectedly found nil while unwrapping an Optional value',
+    'force-unwrap nil trap returns description'
+);
+report(
+    crashStopDescription({ reason: 'breakpoint', description: 'Fatal error: Index out of range' }) === 'Fatal error: Index out of range',
+    'array out-of-bounds trap returns description'
+);
+report(
+    crashStopDescription({ reason: 'breakpoint', description: 'Precondition failed: bad state' }) === 'Precondition failed: bad state',
+    'preconditionFailure trap returns description'
+);
+report(
+    crashStopDescription({ reason: 'breakpoint', description: 'Assertion failed: broken invariant' }) === 'Assertion failed: broken invariant',
+    'assert(false) trap returns description'
+);
+report(
+    crashStopDescription({ reason: 'breakpoint', description: 'AddressSanitizer: heap-use-after-free' }) === 'AddressSanitizer: heap-use-after-free',
+    'sanitizer runtime trap returns description'
+);
+report(
+    crashStopDescription({ reason: 'exception', description: 'signal SIGABRT' }) === 'signal SIGABRT',
+    'SIGABRT exception returns description'
+);
+report(
+    crashStopDescription({ reason: 'exception', description: 'EXC_BAD_ACCESS (code=1, address=0x10)' }) === 'EXC_BAD_ACCESS (code=1, address=0x10)',
+    'EXC_BAD_ACCESS exception returns description'
+);
+report(
+    crashStopDescription({ reason: 'exception' }) === 'exception',
+    'exception without description falls back to "exception"'
+);
+report(
+    crashStopDescription({ reason: 'breakpoint', description: 'breakpoint 1.1', hitBreakpointIds: [1] }) === undefined,
+    'user breakpoint with hitBreakpointIds returns undefined'
+);
+report(
+    crashStopDescription({ reason: 'breakpoint', description: 'breakpoint 1.1' }) === undefined,
+    'user breakpoint without hitBreakpointIds returns undefined'
+);
+report(
+    crashStopDescription({ reason: 'breakpoint', description: 'Fatal error: user bp', hitBreakpointIds: [1] }) === undefined,
+    'breakpoint carrying hitBreakpointIds is never classified as a runtime crash'
+);
+report(
+    crashStopDescription({ reason: 'exception', description: 'signal SIGSTOP' }) === undefined,
+    'SIGSTOP returns undefined'
+);
+report(
+    crashStopDescription({ reason: 'breakpoint', description: 'Main Thread Checker: UI API called on a background thread' }) === undefined,
+    'Main Thread Checker returns undefined'
+);
+report(
+    crashStopDescription({ reason: 'step', description: 'step over' }) === undefined
+        && crashStopDescription({ reason: 'pause' }) === undefined,
+    'step and pause return undefined'
+);
 
 if (failures > 0) {
     console.log(`\n${failures} debug-stop check failure(s).`);

@@ -33,7 +33,7 @@ export function selectRunForContext(index: LatestRunsIndex | undefined): Context
     if (!index || !index.latest) {
         return undefined;
     }
-    if (index.latest.status === 'failed') {
+    if (index.latest.status === 'failed' || index.latest.crashReason !== undefined) {
         return { summary: index.latest, reason: 'failure' };
     }
     if (index.lastFailure) {
@@ -66,7 +66,7 @@ export async function readSelectedRunForContext(
         if (fallback) {
             return {
                 record: fallback,
-                reason: index.latest.status === 'failed' ? 'failure' : 'latest',
+                reason: (index.latest.status === 'failed' || index.latest.crashReason !== undefined) ? 'failure' : 'latest',
             };
         }
     }
@@ -243,7 +243,8 @@ function enforceMaxBytes(text: string, maxBytes: number, record: RunRecord, fenc
 }
 
 export function formatFailureContext(record: RunRecord, options?: FormatFailureContextOptions): string {
-    const reason: ContextReason = options?.reason ?? (record.status === 'failed' ? 'failure' : 'latest');
+    const isLaunchCrash = record.kind === 'launch' && record.launch.crashReason !== undefined;
+    const reason: ContextReason = options?.reason ?? (record.status === 'failed' || isLaunchCrash ? 'failure' : 'latest');
     const maxBytes = options?.maxBytes ?? MAX_FAILURE_CONTEXT_BYTES;
     if (maxBytes <= 0) {
         return '';
@@ -350,8 +351,11 @@ export function formatFailureContext(record: RunRecord, options?: FormatFailureC
             }
         }
     } else {
-        const { pid, logLineCount, tailLines } = record.launch;
+        const { pid, crashReason, logLineCount, tailLines } = record.launch;
         lines.push('### App launch');
+        if (crashReason) {
+            lines.push(`- Crash: ${sanitizeInline(crashReason)}`);
+        }
         const launchParts: string[] = [];
         if (record.bundleId) {
             launchParts.push(`Bundle ID: ${sanitizeInlineCode(record.bundleId)}`);

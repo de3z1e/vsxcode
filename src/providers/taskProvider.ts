@@ -10,14 +10,15 @@ import { buildConfigurationOf, builtAppPath, DEFAULT_BUILD_CONFIGURATION, derive
 import { writeWorkspaceMarker } from '../utils/coreDataCodegen';
 import { resolveBundleIdForLaunch } from '../utils/bundleId';
 import { resolveProjectFile } from '../utils/projectFile';
-import { formatXcodeVersion, runDestinationFromConfig, startRun, tryCreateTransientResultBundlePath } from '../utils/runRecords';
-import type { BuildRunAction, RunMetadataUpdate, RunRecordSession } from '../utils/runRecords';
+import { formatXcodeVersion, resolveLaunchOutcome, runDestinationFromConfig, startRun, tryCreateTransientResultBundlePath } from '../utils/runRecords';
+import type { BuildRunAction, DapAttachEndState, RunMetadataUpdate, RunRecordSession } from '../utils/runRecords';
 import { ResultStreamReader, RunResults } from '../utils/testResultStream';
 import type { UserActivity, UserActivityBracket } from '../utils/userActivity';
 
 export const TASK_TYPE = 'xcode-build';
 const TASK_SOURCE = 'xcode';
 const STREAM_POLL_MS = 250;
+const ATTACH_SETTLE_TIMEOUT_MS = 500;
 
 // Colorize xcodebuild output: red errors, yellow warnings, green success
 const BUILD_COLORS: [RegExp, string][] = [
@@ -55,6 +56,8 @@ interface TaskTerminalOptions {
     activity?: UserActivity;
     /** Raw uncolorized stdout/stderr chunks received from the child process. */
     onOutput?: (rawChunk: string) => void;
+    /** Called synchronously in `close()` before sending SIGTERM so callers can mark stop state before child teardown signals race in. */
+    onBeforeClose?: () => void;
     /** Called once on terminal exit; if a Promise is returned, closeEmitter fires after it settles. */
     onClose?: (exitCode: number, info: TaskTerminalCloseInfo) => void | Promise<void>;
 }
@@ -70,7 +73,7 @@ export class TaskTerminal implements vscode.Pseudoterminal {
     /** Set by `close()`: a terminal closed while it waited to start never starts its process. */
     private closed = false;
     private killed = false;
-    /** Set before user-initiated shutdown (e.g. `simctl terminate`) so a non-zero child exit still closes cleanly as cancelled. */
+    /** Set before shutdown (e.g. `simctl terminate`) so a non-zero child exit still closes the task terminal with code 0. */
     private stopping = false;
     private settled = false;
 
@@ -212,20 +215,46 @@ export class TaskTerminal implements vscode.Pseudoterminal {
 
     close(): void {
         this.closed = true;
+        this.options?.onBeforeClose?.();
         this.killProcess();
     }
 }
 
+export interface ActiveLaunchAttachHandle {
+    /** Arms the settle barrier once a debug session attaches so `onClose` waits briefly for DAP exit/termination. */
+    arm(): void;
+    isCurrent(): boolean;
+    /** True only after a newer launch task has started (stays false when this launch's own console tab was merely closed). */
+    isSuperseded(): boolean;
+    markRunning(): void;
+    /** Silences non-zero shell pipeline exit codes on VS Code's task terminal without marking the Run Record user-stopped. */
+    markTerminalStopping(): void;
+    killConsoleProcess(): void;
+    markUserStop(): void;
+    markAttachFailed(reason?: string): void;
+    markCrashed(reason: string): void;
+    markExited(exitCode: number): void;
+    markSessionEnded(state: DapAttachEndState): void;
+}
+
 interface ActiveLaunchHandle {
+    generation: number;
     terminal: TaskTerminal;
     session: RunRecordSession;
+    running: boolean;
+    crashReason?: string;
+    dapExitCode?: number;
     forcedFailed: boolean;
     stopping: boolean;
+    unexpectedTermination: boolean;
+    attachSettled?: Promise<void>;
+    resolveAttachSettled?: () => void;
 }
 
 export class XcodeBuildTaskProvider implements vscode.TaskProvider {
     private activeConsoleTerminal?: TaskTerminal;
     private activeLaunch?: ActiveLaunchHandle;
+    private launchGeneration = 0;
     private readonly activeRunCleanups = new Set<() => Promise<void>>();
 
     constructor(
@@ -256,7 +285,65 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
         this.activeLaunch?.session.updateMetadata(update);
     }
 
-    /** Mark user-initiated stop before `simctl terminate` so a resulting console exit closes cleanly as cancelled. */
+    attachActiveLaunch(): ActiveLaunchAttachHandle | undefined {
+        const entry = this.activeLaunch;
+        if (!entry) {
+            return undefined;
+        }
+        return {
+            arm: () => {
+                if (!entry.attachSettled) {
+                    entry.attachSettled = new Promise<void>((resolve) => {
+                        entry.resolveAttachSettled = resolve;
+                    });
+                }
+            },
+            isCurrent: () => this.activeLaunch === entry,
+            isSuperseded: () => this.launchGeneration !== entry.generation,
+            markRunning: () => {
+                entry.running = true;
+            },
+            markTerminalStopping: () => {
+                entry.terminal.markStopping();
+            },
+            killConsoleProcess: () => {
+                entry.terminal.markStopping();
+                entry.terminal.killProcess();
+            },
+            markUserStop: () => {
+                entry.stopping = true;
+                entry.terminal.markStopping();
+            },
+            markAttachFailed: (reason?: string) => {
+                entry.forcedFailed = true;
+                if (reason) {
+                    entry.session.appendLog(`lldb-dap attach failed: ${reason}\n`);
+                }
+            },
+            markCrashed: (reason: string) => {
+                if (entry.stopping || entry.crashReason !== undefined) {
+                    return;
+                }
+                entry.crashReason = reason;
+                entry.session.updateMetadata({ crashReason: reason });
+            },
+            markExited: (exitCode: number) => {
+                if (!entry.stopping) {
+                    entry.dapExitCode = exitCode;
+                }
+            },
+            markSessionEnded: ({ userStopped, attachFailed, dapExitCode, crashReason }: DapAttachEndState) => {
+                if (attachFailed) {
+                    entry.forcedFailed = true;
+                } else if (!userStopped && !entry.stopping && dapExitCode !== 0 && !crashReason && !entry.crashReason) {
+                    entry.unexpectedTermination = true;
+                }
+                entry.resolveAttachSettled?.();
+            },
+        };
+    }
+
+    /** Mark user-initiated stop before termination so a clean running session ends as passed (or pre-running as cancelled). */
     markActiveLaunchStopping(): void {
         if (!this.activeLaunch) { return; }
         this.activeLaunch.stopping = true;
@@ -264,31 +351,18 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
     }
 
     /** Must be called before terminating the console task so exit records failure instead of cancellation. */
-    markActiveLaunchFailed(): void {
+    markActiveLaunchFailed(exitCode?: number): void {
         if (!this.activeLaunch) { return; }
         this.activeLaunch.forcedFailed = true;
-    }
-
-    finishActiveLaunch(status: 'cancelled' | 'failed'): Promise<void> {
-        const entry = this.activeLaunch;
-        if (!entry) { return Promise.resolve(); }
-        this.activeLaunch = undefined;
-        entry.stopping = status === 'cancelled';
-        entry.forcedFailed = status === 'failed';
-        entry.terminal.markStopping();
-        return entry.session.finish({
-            status,
-            ...(status === 'failed' ? { exitCode: 1 } : {}),
-        }).then(() => undefined);
+        if (exitCode !== undefined && this.activeLaunch.dapExitCode === undefined) {
+            this.activeLaunch.dapExitCode = exitCode;
+        }
     }
 
     async cancelActiveRuns(): Promise<void> {
         const cleanups = [...this.activeRunCleanups];
         this.activeRunCleanups.clear();
-        await Promise.allSettled([
-            this.finishActiveLaunch('cancelled'),
-            ...cleanups.map((cleanup) => cleanup()),
-        ]);
+        await Promise.allSettled(cleanups.map((cleanup) => cleanup()));
     }
 
     private createRecordedBuildTerminal(
@@ -369,36 +443,75 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
             log: this.log,
         });
         const entry: ActiveLaunchHandle = {
+            generation: ++this.launchGeneration,
             terminal: undefined as unknown as TaskTerminal,
             session,
+            running: false,
             forcedFailed: false,
             stopping: false,
+            unexpectedTermination: false,
         };
         let terminal!: TaskTerminal;
         const cleanup = async (): Promise<void> => {
             entry.stopping = true;
+            entry.terminal.markStopping();
+            if (this.activeConsoleTerminal === terminal) {
+                this.activeConsoleTerminal = undefined;
+            }
+            if (this.activeLaunch === entry) {
+                this.activeLaunch = undefined;
+            }
+            entry.resolveAttachSettled?.();
             await terminal.killAndWait();
-            await session.finish({ status: 'cancelled' });
+            await session.finish(resolveLaunchOutcome({
+                forcedFailed: entry.forcedFailed || entry.unexpectedTermination,
+                crashReason: entry.crashReason,
+                dapExitCode: entry.dapExitCode,
+                userStopped: true,
+                running: entry.running,
+            }));
         };
         this.activeRunCleanups.add(cleanup);
         terminal = new TaskTerminal(commandLine, cwd, {
             onOutput: (chunk) => session.appendLog(chunk),
+            onBeforeClose: () => {
+                entry.stopping = true;
+            },
             onClose: async (exitCode, info) => {
                 this.activeRunCleanups.delete(cleanup);
+                if (info.cancelled) {
+                    entry.stopping = true;
+                }
+                if (!entry.stopping && !info.cancelled && entry.attachSettled) {
+                    let timer: ReturnType<typeof setTimeout> | undefined;
+                    try {
+                        await Promise.race([
+                            entry.attachSettled,
+                            new Promise<void>((resolve) => {
+                                timer = setTimeout(resolve, ATTACH_SETTLE_TIMEOUT_MS);
+                                timer.unref?.();
+                            }),
+                        ]);
+                    } finally {
+                        if (timer !== undefined) {
+                            clearTimeout(timer);
+                        }
+                    }
+                }
                 if (this.activeConsoleTerminal === terminal) {
                     this.activeConsoleTerminal = undefined;
                 }
                 if (this.activeLaunch === entry) {
                     this.activeLaunch = undefined;
                 }
-                const cancelled = !entry.forcedFailed && (entry.stopping || info.cancelled);
-                const status = entry.forcedFailed
-                    ? 'failed'
-                    : cancelled
-                        ? 'cancelled'
-                        : (exitCode === 0 ? 'passed' : 'failed');
-                const finalExitCode = entry.forcedFailed ? (exitCode !== 0 ? exitCode : 1) : exitCode;
-                await session.finish({ status, exitCode: finalExitCode });
+                await session.finish(resolveLaunchOutcome({
+                    forcedFailed: entry.forcedFailed || entry.unexpectedTermination,
+                    crashReason: entry.crashReason,
+                    dapExitCode: entry.dapExitCode,
+                    userStopped: entry.stopping || info.cancelled,
+                    running: entry.running,
+                    processExitCode: exitCode,
+                }));
             },
         });
         entry.terminal = terminal;

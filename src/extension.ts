@@ -40,6 +40,7 @@ import { getDestinationType, builtAppPath, buildConfigurationOf, configurationFo
 import { currentXcodeToolchain, detectXcodeToolchain, revealSimulator, canPrepareDeviceSupport, needsNewerXcodeForJSON } from './utils/xcodeToolchain';
 import type { XcodeToolchain } from './utils/xcodeToolchain';
 import {
+    createDapAttachObserver,
     createDapLaunchObserver,
     formatXcodeVersion,
     runDestinationFromConfig,
@@ -47,7 +48,7 @@ import {
     runsPathForWorkspace,
     startRun,
 } from './utils/runRecords';
-import type { DapLaunchObserver, RunRecordSession } from './utils/runRecords';
+import type { DapAttachObserver, DapLaunchObserver, RunRecordSession } from './utils/runRecords';
 import {
     PROJECT_FILE_NAMES,
     describeResolution,
@@ -74,6 +75,7 @@ import {
 } from './utils/coreDataCodegen';
 import { removeUnusedWorkspaceTrees } from './utils/workspaceTrees';
 import { XcodeBuildTaskProvider, TASK_TYPE } from './providers/taskProvider';
+import type { ActiveLaunchAttachHandle } from './providers/taskProvider';
 import { devicectlUninstallArgs, editorBuildCommandLine, editorListingCommandLine, lldbQuoted, simctlTerminateArgs, simctlUninstallArgs, simulatorInstallCommandLine } from './generators/buildTasks';
 import { UserActivity } from './utils/userActivity';
 import { productNameGuess, resolveProductName } from './utils/productName';
@@ -1158,6 +1160,21 @@ interface PendingMacLaunch {
 }
 let pendingMacLaunch: PendingMacLaunch | undefined;
 const activeMacLaunches = new Map<string, DapLaunchObserver>();
+
+interface PendingAppAttach {
+    name: string;
+    config: BuildTaskConfig;
+    handle: ActiveLaunchAttachHandle;
+    observer?: DapAttachObserver;
+    claimedSession?: vscode.DebugSession;
+}
+interface ActiveAppAttachSession {
+    config: BuildTaskConfig;
+    handle: ActiveLaunchAttachHandle;
+    observer: DapAttachObserver;
+}
+let pendingAppAttach: PendingAppAttach | undefined;
+const activeAppAttachSessions = new Map<string, ActiveAppAttachSession>();
 
 interface SymbolPreparation {
     folderName: string;
@@ -3376,23 +3393,42 @@ export function activate(context: vscode.ExtensionContext): void {
             ]
         };
         log('[simulator-debug] starting debug session...');
-        // A cancel inside this await lands before the session registers, so only a captured reference can reap it.
+        const attachHandle = buildTaskProvider.attachActiveLaunch();
+        const pendingEntry: PendingAppAttach | undefined = attachHandle
+            ? { name: debugConfig.name, config, handle: attachHandle }
+            : undefined;
+        if (pendingEntry) {
+            pendingAppAttach = pendingEntry;
+        }
+        // A cancel inside this await lands before the session registers, so only an owned reference can reap it.
         let startedSession: vscode.DebugSession | undefined;
         const sessionCapture = vscode.debug.onDidStartDebugSession((session) => {
-            if (!startedSession && session.name === debugConfig.name) {
+            if (!startedSession && session.name === debugConfig.name
+                && ((pendingEntry && (pendingEntry.claimedSession === session || pendingAppAttach === pendingEntry))
+                    || (!pendingEntry && runId === currentRunId))) {
                 startedSession = session;
             }
         });
         let started = false;
         try {
             started = await vscode.debug.startDebugging(folder, debugConfig);
+        } catch (error) {
+            if (pendingEntry?.claimedSession) {
+                activeAppAttachSessions.delete(pendingEntry.claimedSession.id);
+                pendingEntry.observer?.onSessionEnd();
+            }
+            throw error;
         } finally {
             sessionCapture.dispose();
+            if (pendingEntry && pendingAppAttach === pendingEntry) {
+                pendingAppAttach = undefined;
+            }
         }
+        const debugSession = pendingEntry?.claimedSession ?? startedSession;
         if (runId !== currentRunId) {
-            if (startedSession) {
+            if (debugSession) {
                 log('[simulator-debug] run cancelled during attach — stopping orphaned session');
-                vscode.debug.stopDebugging(startedSession);
+                vscode.debug.stopDebugging(debugSession);
             }
             return;
         }
@@ -3400,12 +3436,17 @@ export function activate(context: vscode.ExtensionContext): void {
             log('[simulator-debug] debug session failed to start');
             buildTaskProvider.writeToConsole('\r\n\x1b[31m** APP LAUNCH FAILED **\x1b[0m\r\n\r\n');
             buildTaskProvider.markActiveLaunchFailed();
+            if (pendingEntry?.claimedSession) {
+                activeAppAttachSessions.delete(pendingEntry.claimedSession.id);
+                pendingEntry.observer?.onSessionEnd();
+            }
             consoleExecution?.terminate();
             consoleExecution = undefined;
-        } else {
+        } else if (!pendingEntry?.observer?.hasEnded) {
             log('[simulator-debug] debug session started');
             buildTaskProvider.writeToConsole('\r\n\x1b[32m** APP LAUNCH SUCCEEDED **\x1b[0m\r\n\r\n');
-            activeDebugSession = startedSession ?? vscode.debug.activeDebugSession;
+            attachHandle?.markRunning();
+            activeDebugSession = debugSession ?? vscode.debug.activeDebugSession;
             activeDebugConfig = config;
         }
     }
@@ -3523,7 +3564,7 @@ export function activate(context: vscode.ExtensionContext): void {
         }
         const ownedSession = pendingEntry.claimedSession ?? startedSession;
         if (runId !== currentRunId) {
-            // Superseded after launch: finalize as cancelled before stopping so teardown errors can't override status,
+            // Superseded after launch: finalize with user stop before stopping so teardown errors can't override status,
             // and stop only a session provably owned by this run (never a superseding run's session).
             if (pendingMacLaunch === pendingEntry) {
                 pendingMacLaunch = undefined;
@@ -3840,14 +3881,56 @@ export function activate(context: vscode.ExtensionContext): void {
             ],
         };
         log('[physical-debug] starting debug session...');
-        const started = await vscode.debug.startDebugging(folder, debugConfig);
+        const attachHandle = buildTaskProvider.attachActiveLaunch();
+        const pendingEntry: PendingAppAttach | undefined = attachHandle
+            ? { name: debugConfig.name, config, handle: attachHandle }
+            : undefined;
+        if (pendingEntry) {
+            pendingAppAttach = pendingEntry;
+        }
+        let startedSession: vscode.DebugSession | undefined;
+        const sessionCapture = vscode.debug.onDidStartDebugSession((session) => {
+            if (!startedSession && session.name === debugConfig.name
+                && ((pendingEntry && (pendingEntry.claimedSession === session || pendingAppAttach === pendingEntry))
+                    || (!pendingEntry && runId === currentRunId))) {
+                startedSession = session;
+            }
+        });
+        let started = false;
+        try {
+            started = await vscode.debug.startDebugging(folder, debugConfig);
+        } catch (error) {
+            if (pendingEntry?.claimedSession) {
+                activeAppAttachSessions.delete(pendingEntry.claimedSession.id);
+                pendingEntry.observer?.onSessionEnd();
+            }
+            throw error;
+        } finally {
+            sessionCapture.dispose();
+            if (pendingEntry && pendingAppAttach === pendingEntry) {
+                pendingAppAttach = undefined;
+            }
+        }
+        const debugSession = pendingEntry?.claimedSession ?? startedSession;
+        if (runId !== currentRunId) {
+            if (debugSession) {
+                log('[physical-debug] run cancelled during attach — stopping orphaned session');
+                vscode.debug.stopDebugging(debugSession);
+            }
+            return;
+        }
         if (!started) {
             log('[physical-debug] debug session failed to start');
             buildTaskProvider.writeToConsole('\r\n\x1b[33m** APP LAUNCH CANCELLED **\x1b[0m\r\n\r\n');
+            if (pendingEntry?.claimedSession) {
+                activeAppAttachSessions.delete(pendingEntry.claimedSession.id);
+                pendingEntry.observer?.onSessionEnd();
+            }
             consoleExecution?.terminate();
             consoleExecution = undefined;
-        } else {
-            activeDebugSession = vscode.debug.activeDebugSession;
+        } else if (!pendingEntry?.observer?.hasEnded) {
+            attachHandle?.markRunning();
+            activeDebugSession = debugSession ?? vscode.debug.activeDebugSession;
             activeDebugConfig = config;
         }
     }
@@ -4286,14 +4369,39 @@ export function activate(context: vscode.ExtensionContext): void {
             }
             let configDoneAck = false;
             let pending: PendingUserStop = null;
+            let observer: DapAttachObserver | undefined;
+            if (pendingAppAttach && session.name === pendingAppAttach.name) {
+                const claimed = pendingAppAttach;
+                pendingAppAttach = undefined;
+                claimed.handle.arm();
+                observer = createDapAttachObserver({
+                    onUserStop: () => claimed.handle.markUserStop(),
+                    onAttachFailed: (reason) => claimed.handle.markAttachFailed(reason),
+                    onCrash: (reason) => claimed.handle.markCrashed(reason),
+                    onExited: (code) => claimed.handle.markExited(code),
+                    onSessionEnd: (state) => claimed.handle.markSessionEnded(state),
+                });
+                claimed.observer = observer;
+                claimed.claimedSession = session;
+                activeAppAttachSessions.set(session.id, {
+                    config: claimed.config,
+                    handle: claimed.handle,
+                    observer,
+                });
+            }
+            const endAttachObserver = (): void => {
+                observer?.onSessionEnd();
+            };
             return {
                 onWillReceiveMessage(message: any) {
+                    observer?.onClientMessage(message);
                     // The tracker's own `continue` passes through here too and clears the mark, as intended.
                     if (message.type === 'request' && typeof message.command === 'string') {
                         pending = pendingUserStopAfterRequest(message.command, pending);
                     }
                 },
                 onDidSendMessage(message: any) {
+                    observer?.onAdapterMessage(message);
                     // Unlock auto-continue once lldb-dap confirms configurationDone.
                     if (message.type === 'response' && message.command === 'configurationDone' && message.success) {
                         configDoneAck = true;
@@ -4310,6 +4418,7 @@ export function activate(context: vscode.ExtensionContext): void {
                     // A mark applies to exactly the next stop.
                     pending = null;
                     if (verdict.action === 'leave') {
+                        observer?.onStopped(body);
                         if (verdict.kind === 'unrecognized') {
                             log(`[debug-tracker] leaving stop alone (${verdict.why})`);
                         }
@@ -4320,11 +4429,20 @@ export function activate(context: vscode.ExtensionContext): void {
                         threadId: body.threadId ?? 1,
                     })).catch(() => {});
                 },
+                onWillStopSession() {
+                    endAttachObserver();
+                },
+                onError() {
+                    endAttachObserver();
+                },
+                onExit() {
+                    endAttachObserver();
+                },
             };
         },
     });
 
-    // Read-only macOS launch observer, separate from dyldTracker so it never touches 'stopped' events.
+    // Read-only macOS launch observer, separate from dyldTracker so it never auto-continues 'stopped' events.
     const macLaunchTracker = vscode.debug.registerDebugAdapterTrackerFactory('lldb-dap', {
         createDebugAdapterTracker(session) {
             if (session.configuration.request !== 'launch') {
@@ -4373,15 +4491,25 @@ export function activate(context: vscode.ExtensionContext): void {
             activeMacLaunches.delete(session.id);
             void macObserver.finalize();
         }
-        if (session !== activeDebugSession) return;
-        activeDebugSession = undefined;
-        const runConfig = activeDebugConfig;
-        activeDebugConfig = undefined;
+        // Settle Simulator/Device attach observers before the activeDebugSession guard too so fast crashes/exits are recorded.
+        const attachEntry = activeAppAttachSessions.get(session.id);
+        if (attachEntry) {
+            activeAppAttachSessions.delete(session.id);
+            attachEntry.observer.onSessionEnd();
+        }
+        const isCurrentSession = session === activeDebugSession;
+        const runConfig = isCurrentSession ? activeDebugConfig : undefined;
+        if (isCurrentSession) {
+            activeDebugSession = undefined;
+            activeDebugConfig = undefined;
+        }
+        const shouldTeardown = isCurrentSession || (attachEntry !== undefined && attachEntry.handle.isCurrent());
+        if (!shouldTeardown) return;
 
         // Physical device: killing the console process (devicectl --console) terminates the app.
         // Next launch uses --terminate-existing as a safety net.
         // The run's own selection: one picked during the session names another products folder than the app it launched.
-        const config = runConfig ?? context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
+        const config = runConfig ?? attachEntry?.config ?? context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
         const dest = config ? getDestinationType(config) : 'simulator';
 
         // macOS: lldb-dap owns the launched process; ending the session already
@@ -4391,8 +4519,12 @@ export function activate(context: vscode.ExtensionContext): void {
             return;
         }
 
-        // Mark stopping before terminating so a non-zero console exit closes cleanly as cancelled, not failed.
-        buildTaskProvider.markActiveLaunchStopping();
+        // Silence non-zero pipeline teardown on the task terminal without setting entry.stopping when attachEntry already classified the exit.
+        if (attachEntry) {
+            attachEntry.handle.markTerminalStopping();
+        } else {
+            buildTaskProvider.markActiveLaunchStopping();
+        }
 
         // Simulator: terminate the app first, then kill the console process.
         // simctl terminate tells the simulator runtime to stop the app (which is
@@ -4407,7 +4539,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 configurationName: buildConfigurationOf(config),
                 devBundleId: config.devBundleId,
             });
-            if (resolved) {
+            if (resolved && (!attachEntry || !attachEntry.handle.isSuperseded())) {
                 const udid = config.simulatorUdid || config.simulatorDevice;
                 log(`[debug-end] terminating app "${resolved.bundleId}" on simulator`);
                 await execFile('xcrun', simctlTerminateArgs(udid, resolved.bundleId)).catch(() => undefined);
@@ -4415,7 +4547,11 @@ export function activate(context: vscode.ExtensionContext): void {
         }
 
         log('[debug-end] killing console process');
-        buildTaskProvider.killConsoleProcess();
+        if (attachEntry) {
+            attachEntry.handle.killConsoleProcess();
+        } else {
+            buildTaskProvider.killConsoleProcess();
+        }
     });
 
     const onDebugStart = vscode.debug.onDidStartDebugSession((session) => {
@@ -4467,6 +4603,11 @@ export function deactivate(): Promise<void> {
 
     // Terminate task handles before cancelling active run records so detached child processes exit before temp bundles are removed.
     provider?.markActiveLaunchStopping();
+    pendingAppAttach = undefined;
+    for (const entry of activeAppAttachSessions.values()) {
+        entry.observer.onSessionEnd({ cancelled: true });
+    }
+    activeAppAttachSessions.clear();
     if (consoleExecution) {
         consoleExecution.terminate();
         consoleExecution = undefined;
