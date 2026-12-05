@@ -1,12 +1,13 @@
 import * as vscode from 'vscode';
 import * as cp from 'child_process';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import type { BuildTaskConfig } from '../types/interfaces';
 import { buildCommandLine, buildForTestingCommandLine, buildInstallCommandLine, runAndDebugCommandLine, debugConsoleCommandLine, testCommandLine } from '../generators/buildTasks';
 import { currentXcodeToolchain, resultStreamMeasured } from '../utils/xcodeToolchain';
 import type { XcodeToolchain } from '../utils/xcodeToolchain';
-import { buildConfigurationOf, builtAppPath, DEFAULT_BUILD_CONFIGURATION, derivedDataWorkspacePath, getDestinationType } from '../utils/destination';
+import { buildConfigurationOf, builtAppPath, DEFAULT_BUILD_CONFIGURATION, derivedDataWorkspacePath, getDestinationType, testResultBundlePath } from '../utils/destination';
 import { writeWorkspaceMarker } from '../utils/coreDataCodegen';
 import { resolveBundleIdForLaunch } from '../utils/bundleId';
 import { resolveProjectFile } from '../utils/projectFile';
@@ -19,6 +20,8 @@ export const TASK_TYPE = 'xcode-build';
 const TASK_SOURCE = 'xcode';
 const STREAM_POLL_MS = 250;
 const ATTACH_SETTLE_TIMEOUT_MS = 500;
+const TEST_STREAM_PREFIX = 'vsxcode-test-stream-';
+let testResultBundleSeq = 0;
 
 // Colorize xcodebuild output: red errors, yellow warnings, green success
 const BUILD_COLORS: [RegExp, string][] = [
@@ -695,18 +698,46 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
             new vscode.CustomExecution(async () => {
                 await this.markDerivedDataWorkspace(cwd);
                 const toolchain = currentXcodeToolchain();
-                const transientBundle = tryCreateTransientResultBundlePath(this.log);
+                // Keep .xcresult under DerivedData/.../Logs/Test so UI-test screenshots and attachments persist after the run.
+                const now = new Date();
+                const two = (value: number): string => String(value).padStart(2, '0');
+                testResultBundleSeq += 1;
+                const stamp = `${now.getFullYear()}.${two(now.getMonth() + 1)}.${two(now.getDate())}_${two(now.getHours())}-${two(now.getMinutes())}-${two(now.getSeconds())}-${String(now.getMilliseconds()).padStart(3, '0')}-${testResultBundleSeq}`;
+                let resultBundlePath: string | undefined;
+                const candidateBundle = testResultBundlePath(cwd, config.schemeName, stamp);
+                try {
+                    fs.mkdirSync(path.dirname(candidateBundle), { recursive: true });
+                    resultBundlePath = candidateBundle;
+                } catch (error) {
+                    const message = (error as { message?: string }).message || String(error);
+                    this.log(`[run-records] could not prepare Test result bundle directory (omitting -resultBundlePath): ${message}`);
+                }
+                let streamDir: string | undefined;
                 let streamFile: string | undefined;
-                if (transientBundle && resultStreamMeasured(toolchain) && getDestinationType(config) !== 'device') {
-                    const candidate = path.join(path.dirname(transientBundle), 'results.stream');
+                // xcodebuild rejects -resultStreamPath without -resultBundlePath.
+                if (resultBundlePath && resultStreamMeasured(toolchain) && getDestinationType(config) !== 'device') {
                     try {
+                        streamDir = fs.mkdtempSync(path.join(os.tmpdir(), TEST_STREAM_PREFIX));
+                        const candidate = path.join(streamDir, 'results.stream');
                         fs.writeFileSync(candidate, '');
                         streamFile = candidate;
                     } catch (error) {
+                        if (streamDir) {
+                            try { fs.rmSync(streamDir, { recursive: true, force: true }); } catch { /* ignore */ }
+                            streamDir = undefined;
+                        }
                         const message = (error as { message?: string }).message || String(error);
                         this.log(`[run-records] could not create transient result stream (using console parser): ${message}`);
                     }
                 }
+                const disposeStreamDir = (): void => {
+                    if (!streamDir) { return; }
+                    const dir = streamDir;
+                    streamDir = undefined;
+                    try {
+                        fs.rmSync(dir, { recursive: true, force: true });
+                    } catch { /* best-effort cleanup */ }
+                };
                 const session = startRun({
                     kind: 'test',
                     workspacePath: cwd,
@@ -751,14 +782,18 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
                     return `${config.targetName}/${parts[parts.length - 1]}/${method}`;
                 };
                 let lineBuffer = '';
-                const cmdOptions = transientBundle
-                    ? { resultBundlePath: transientBundle, ...(streamFile ? { resultStreamPath: streamFile } : {}) }
+                const cmdOptions = resultBundlePath
+                    ? { resultBundlePath, ...(streamFile ? { resultStreamPath: streamFile } : {}) }
                     : undefined;
 
                 let terminal!: TaskTerminal;
                 const cleanup = async (): Promise<void> => {
                     if (streamTimer) { clearInterval(streamTimer); }
-                    await terminal.killAndWait();
+                    try {
+                        await terminal.killAndWait();
+                    } finally {
+                        disposeStreamDir();
+                    }
                     results.end([], true);
                     const summary = results.summary();
                     await session.finish({
@@ -766,7 +801,8 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
                         exitCode: 0,
                         ...summary,
                         includeBuildDiagnostics: false,
-                        resultBundlePath: transientBundle,
+                        resultBundlePath,
+                        keepResultBundle: true,
                     });
                 };
                 this.activeRunCleanups.add(cleanup);
@@ -790,7 +826,11 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
                             results.console(lineBuffer.replace(/\r$/, ''), consoleIdOf);
                             lineBuffer = '';
                         }
-                        readStream();
+                        try {
+                            readStream();
+                        } finally {
+                            disposeStreamDir();
+                        }
                         results.end([], info.cancelled);
                         const summary = results.summary();
                         const includeBuildDiagnostics = !info.cancelled && exitCode !== 0 && summary.failed === 0;
@@ -802,7 +842,8 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
                             exitCode,
                             ...summary,
                             includeBuildDiagnostics,
-                            resultBundlePath: transientBundle,
+                            resultBundlePath,
+                            keepResultBundle: true,
                         });
                     },
                 });

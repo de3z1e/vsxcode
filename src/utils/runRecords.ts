@@ -245,6 +245,8 @@ export interface FinishTestOptions {
     includeBuildDiagnostics?: boolean;
     xcresult?: XcresultBuildResults;
     resultBundlePath?: string;
+    /** Leave `resultBundlePath` on disk after reading diagnostics instead of removing it as a transient bundle. */
+    keepResultBundle?: boolean;
 }
 
 export interface FinishLaunchOptions {
@@ -1315,13 +1317,15 @@ export function startRun(options: StartRunOptions): RunRecordSession {
                                     xcresult = await readBuildResultBundle(opts.resultBundlePath, log);
                                 }
                             } finally {
-                                await removeTransientResultBundle(opts.resultBundlePath, log);
+                                if (!opts.keepResultBundle) {
+                                    await removeTransientResultBundle(opts.resultBundlePath, log);
+                                }
                             }
                         }
                         const parsed = parseBuildDiagnostics(rawLogChunks.join(''), xcresult);
                         if (parsed.errors.length > 0) { buildErrors = parsed.errors; }
                         if (parsed.warnings.length > 0) { buildWarnings = parsed.warnings; }
-                    } else if (opts.resultBundlePath) {
+                    } else if (opts.resultBundlePath && !opts.keepResultBundle) {
                         await removeTransientResultBundle(opts.resultBundlePath, log);
                     }
                     record = buildRecord(opts.status, {

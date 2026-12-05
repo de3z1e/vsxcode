@@ -1051,15 +1051,18 @@ function cleanDerivedData() {
     const ddBase = path.join(home, 'Library', 'Developer', 'VSCode', 'DerivedData');
     const indexBase = path.join(home, 'Library', 'Developer', 'VSCode', 'Index');
     const classesBase = path.join(home, 'Library', 'Developer', 'VSCode', 'DerivedSources');
+    const runsBase = path.join(home, 'Library', 'Developer', 'VSCode', 'Runs');
     const runInHome = (workspace, steps, standIn = {}, extra = {}) =>
         runSteps(workspace, steps, { ...extra, languageClient: standIn, environment: { HOME: home } });
 
     const SCHEMES_PICK = 'Clean "SyncApp"';
     const EDITORS_PICK = "Clean the Editor's Build Folder and Index";
+    const RUNS_PICK = 'Clean Run Records';
     const LEGACY_PICK = 'Clean Legacy Build Folders (2)';
     const cleanScheme = { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', inputs: [SCHEMES_PICK], answers: [{ answer: 'Delete', when: 'scheme "SyncApp"' }] };
     const cleanEditors = { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', inputs: [EDITORS_PICK], answers: [{ answer: 'Delete', when: "the editor's build folder and index" }] };
-    const cleanLegacy = { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', inputs: [LEGACY_PICK], answers: [{ answer: 'Delete', when: '2 legacy build folders from before workspace isolation' }] };
+    const cleanRuns = { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', inputs: [RUNS_PICK], answers: [{ answer: 'Delete', when: 'saved run records and logs for this workspace' }] };
+    const cleanLegacy = { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', inputs: [LEGACY_PICK], answers: [{ answer: 'Delete', when: '2 legacy build folders ("OldAppScheme", "OldKitScheme") from before workspace isolation' }] };
     const prepare = () => {
         const workspace = makeWorkspace();
         runInHome(workspace, [{ kind: 'activate' }]);
@@ -1126,29 +1129,76 @@ function cleanDerivedData() {
         "where the scheme has no build folder of the user's, the editor's pick is the first, or the only one, and removes the tree",
         listed.length === 0 ? 'the only pick: no list was shown' : `first of ${listed.length}`);
 
-    // Legacy pre-4.1.0 folders: decoupled pick leaving workspaces, codegen, and SourceKit-LSP untouched.
+    // Legacy pre-4.1.0 folders: positive DerivedData root evidence required; unmarked 4.1.0 workspace dirs and unrelated dirs stay untouched.
     ({ workspace, sentinel, built, wsDerived, schemeFolder } = prepare());
     const codegenDir = path.join(classesBase, workspaceKey(workspace.root), 'SyncApp');
     fs.mkdirSync(codegenDir, { recursive: true });
     fs.writeFileSync(path.join(codegenDir, 'Entity+CoreDataClass.swift'), '// generated\n');
     const otherWorkspacePath = path.join(home, 'nowhere', 'OtherWorktree');
     const otherWsDerived = path.join(ddBase, workspaceKey(otherWorkspacePath));
-    fs.mkdirSync(path.join(otherWsDerived, 'OtherScheme'), { recursive: true });
+    fs.mkdirSync(path.join(otherWsDerived, 'OtherScheme', 'Build'), { recursive: true });
     fs.writeFileSync(path.join(otherWsDerived, 'workspace.json'), JSON.stringify({ workspacePath: otherWorkspacePath, pid: process.pid }) + '\n');
+    // Unmarked 4.1.0 workspace dir (e.g. marker write failed; Build lives one level deeper under <scheme>/Build) and an unrelated folder.
+    const unmarkedWorkspaceDir = path.join(ddBase, 'UnmarkedWorktree-abcdef012345');
+    fs.mkdirSync(path.join(unmarkedWorkspaceDir, 'SomeScheme', 'Build'), { recursive: true });
+    const unrelatedDir = path.join(ddBase, 'OtherToolCache');
+    fs.mkdirSync(unrelatedDir, { recursive: true });
+    fs.writeFileSync(path.join(unrelatedDir, 'notes.txt'), 'keep');
     const legacyA = path.join(ddBase, 'OldAppScheme');
     const legacyB = path.join(ddBase, 'OldKitScheme');
-    fs.mkdirSync(legacyA, { recursive: true });
+    fs.mkdirSync(path.join(legacyA, 'Build'), { recursive: true });
     fs.mkdirSync(legacyB, { recursive: true });
-    fs.writeFileSync(path.join(legacyA, 'marker'), 'a');
-    fs.writeFileSync(path.join(legacyB, 'marker'), 'b');
+    fs.writeFileSync(path.join(legacyB, 'info.plist'), '<plist/>');
     results = runInHome(workspace, [{ kind: 'activate' }, cleanLegacy]);
     noCrash(results, 'clean, legacy build folders');
-    report(offered(results[1]).includes(LEGACY_PICK), 'legacy pre-4.1.0 folders (without workspace.json) are offered as a pick of their own', offered(results[1]).join(' | '));
-    report(!fs.existsSync(legacyA) && !fs.existsSync(legacyB) && fs.existsSync(schemeFolder) && fs.existsSync(otherWsDerived) && fs.existsSync(codegenDir) && fs.existsSync(sentinel),
-        'cleaning legacy folders deletes only the legacy folders and leaves this workspace, other marked workspaces, Core Data codegen and the index intact');
+    report(offered(results[1]).includes(LEGACY_PICK), 'legacy pre-4.1.0 folders (with positive DerivedData root evidence) are offered as a pick of their own', offered(results[1]).join(' | '));
+    report(!fs.existsSync(legacyA) && !fs.existsSync(legacyB)
+        && fs.existsSync(schemeFolder) && fs.existsSync(otherWsDerived)
+        && fs.existsSync(unmarkedWorkspaceDir) && fs.existsSync(unrelatedDir)
+        && fs.existsSync(codegenDir) && fs.existsSync(sentinel),
+        'cleaning legacy folders deletes only verified legacy roots and leaves unmarked 4.1.0 workspaces, unrelated folders, codegen, and index intact');
     report(stopsAndStarts(results[1]).length === 0 && !/Core Data codegen will be regenerated/.test(confirmation(results[1]))
+        && confirmation(results[1]).includes('("OldAppScheme", "OldKitScheme")')
         && (results[1].log || []).some((line) => line.includes('[clean-derived-data] removed 2 legacy build folder(s)')),
-        'cleaning legacy folders does not restart the language server or claim codegen is regenerated', confirmation(results[1]).slice(0, 180));
+        'cleaning legacy folders names concrete folders in confirmation and does not restart the language server', confirmation(results[1]).slice(0, 220));
+    fs.rmSync(unmarkedWorkspaceDir, { recursive: true, force: true });
+    fs.rmSync(unrelatedDir, { recursive: true, force: true });
+
+    // More than 5 legacy folders: confirmation lists the first 5 sorted names plus ", and N more".
+    const manyLegacy = ['Legacy06', 'Legacy02', 'Legacy05', 'Legacy01', 'Legacy04', 'Legacy03'].map((name) => {
+        const dir = path.join(ddBase, name);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'info.plist'), '<plist/>');
+        return dir;
+    });
+    const manyLegacyRes = runInHome(workspace, [
+        { kind: 'activate' },
+        {
+            kind: 'command',
+            id: 'vsxcode.sidebar.cleanDerivedData',
+            inputs: ['Clean Legacy Build Folders (6)'],
+            answers: [{ answer: 'Delete', when: '6 legacy build folders ("Legacy01", "Legacy02", "Legacy03", "Legacy04", "Legacy05", and 1 more)' }],
+        }
+    ]);
+    noCrash(manyLegacyRes, 'clean, > 5 legacy folders truncation');
+    report(manyLegacy.every((dir) => !fs.existsSync(dir))
+        && confirmation(manyLegacyRes[1]).includes('("Legacy01", "Legacy02", "Legacy03", "Legacy04", "Legacy05", and 1 more)'),
+        'legacy confirmation sorts and truncates > 5 folder names with "and N more" and removes all of them',
+        confirmation(manyLegacyRes[1]).slice(0, 220));
+
+    // Clean Run Records: removes Runs/<workspaceKey> while leaving DerivedData, Core Data codegen, and SourceKit-LSP untouched.
+    const runsDir = path.join(runsBase, workspaceKey(workspace.root));
+    fs.mkdirSync(runsDir, { recursive: true });
+    fs.writeFileSync(path.join(runsDir, 'latest.json'), '{"schemaVersion":1}\n');
+    const cleanRunsRes = runInHome(workspace, [{ kind: 'activate' }, cleanRuns]);
+    noCrash(cleanRunsRes, 'clean, run records');
+    report(offered(cleanRunsRes[1]).includes(RUNS_PICK)
+        && !fs.existsSync(runsDir)
+        && fs.existsSync(schemeFolder) && fs.existsSync(codegenDir) && fs.existsSync(sentinel)
+        && stopsAndStarts(cleanRunsRes[1]).length === 0
+        && (cleanRunsRes[1].log || []).some((line) => line.includes('[clean-derived-data] removed run records under')),
+        'Clean Run Records removes only Runs/<workspaceKey> without touching DerivedData, codegen, or restarting the language server',
+        offered(cleanRunsRes[1]).join(' | '));
 
     // When a workspace has Core Data codegen and legacy folders (but no workspace DerivedData or index), both Clean Core Data Codegen and Clean Legacy Build Folders are offered.
     const onlyCodegenAndLegacy = makeWorkspace();
@@ -1156,7 +1206,7 @@ function cleanDerivedData() {
     onlyCodegenAndLegacy.write(`${MODEL}/Model.xcdatamodel/contents`, model(['Item']));
     const onlyCodegenDir = path.join(classesBase, workspaceKey(onlyCodegenAndLegacy.root), 'SyncApp');
     const legacySolo = path.join(ddBase, 'SoloLegacyScheme');
-    fs.mkdirSync(legacySolo, { recursive: true });
+    fs.mkdirSync(path.join(legacySolo, 'Logs'), { recursive: true });
     const legacyOnlyRes = runSteps(onlyCodegenAndLegacy, [
         { kind: 'activate' },
         { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', inputs: ['Clean Legacy Build Folders (1)'], answers: [{ answer: 'Delete', when: 'legacy build folder "SoloLegacyScheme"' }] }
@@ -1168,7 +1218,7 @@ function cleanDerivedData() {
         offered(legacyOnlyRes[1]).join(' | '));
     // With nothing of this workspace at all (no scheme folder, no index, no codegen), a lone legacy folder is still cleanable (not reported as already clean).
     const loneLegacy = path.join(ddBase, 'LoneLegacyScheme');
-    fs.mkdirSync(loneLegacy, { recursive: true });
+    fs.mkdirSync(path.join(loneLegacy, 'ModuleCache.noindex'), { recursive: true });
     const bareWorkspace = makeWorkspace();
     bareWorkspace.write('Package.swift', '// swift-tools-version: 5.9\n// Managed by VSXcode — changes will be overwritten\n\nimport PackageDescription\n\nlet package = Package(name: "SyncApp")\n');
     const loneLegacyRes = runSteps(bareWorkspace, [
@@ -1177,6 +1227,17 @@ function cleanDerivedData() {
     ], { environment: { HOME: home } });
     noCrash(loneLegacyRes, 'clean, lone legacy folder');
     report(!fs.existsSync(loneLegacy), 'a lone legacy folder is still offered and deleted when this workspace has no DerivedData, index or codegen');
+
+    // A lone Runs/<workspaceKey> tree is also cleanable directly (not reported as already clean).
+    const loneRunsDir = path.join(runsBase, workspaceKey(bareWorkspace.root));
+    fs.mkdirSync(loneRunsDir, { recursive: true });
+    fs.writeFileSync(path.join(loneRunsDir, 'latest.json'), '{"schemaVersion":1}\n');
+    const loneRunsRes = runSteps(bareWorkspace, [
+        { kind: 'activate' },
+        { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', answers: [{ answer: 'Delete', when: 'saved run records and logs for this workspace' }] }
+    ], { environment: { HOME: home } });
+    noCrash(loneRunsRes, 'clean, lone run records folder');
+    report(!fs.existsSync(loneRunsDir), 'a lone Runs/<workspaceKey> tree is cleanable directly when no DerivedData, index, codegen, or legacy folders exist');
 
     ({ workspace, sentinel, built, wsDerived, schemeFolder } = prepare());
     results = runInHome(workspace, [{ kind: 'activate' }, cleanEditors], { processOutlivesStop: true, watch: sentinel });

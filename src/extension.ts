@@ -36,7 +36,7 @@ import { buildPackageSwift, formatPackageDependencyEntry } from './generators/pa
 import { listAvailableSimulators, replacementSimulator, listPhysicalDevices, devicectlInstall, checkDeviceReady, getMyMacDestination, listSimulatorAppProcesses, waitForNewSimulatorAppProcess } from './utils/simulator';
 import { findDeviceSymbols, deviceSupportFolderName, prepareDeviceSupport, PrepareAbortedError } from './utils/deviceSupport';
 import type { SimulatorAppQuery, SimulatorAppProcess, PhysicalDevice } from './utils/simulator';
-import { getDestinationType, builtAppPath, buildConfigurationOf, configurationForProject, DEFAULT_BUILD_CONFIGURATION, derivedDataBasePath, derivedDataWorkspacePath, editorDerivedDataPath, indexPathForWorkspace, schemeFolderName } from './utils/destination';
+import { getDestinationType, builtAppPath, buildConfigurationOf, configurationForProject, DEFAULT_BUILD_CONFIGURATION, derivedDataBasePath, derivedDataWorkspacePath, editorDerivedDataPath, indexPathForWorkspace, isLegacyDerivedDataRoot, schemeFolderName } from './utils/destination';
 import { currentXcodeToolchain, detectXcodeToolchain, revealSimulator, canPrepareDeviceSupport, needsNewerXcodeForJSON } from './utils/xcodeToolchain';
 import type { XcodeToolchain } from './utils/xcodeToolchain';
 import {
@@ -4059,11 +4059,10 @@ export function activate(context: vscode.ExtensionContext): void {
             try {
                 const topDirs = (await fsp.readdir(base, { withFileTypes: true }))
                     .filter((entry) => entry.isDirectory() && entry.name !== ownKey && !entry.name.endsWith('.gone'))
-                    .map((entry) => entry.name);
+                    .map((entry) => entry.name)
+                    .sort();
                 for (const dir of topDirs) {
-                    try {
-                        await fsp.access(path.join(base, dir, 'workspace.json'));
-                    } catch {
+                    if (await isLegacyDerivedDataRoot(path.join(base, dir))) {
                         legacyDirs.push(dir);
                     }
                 }
@@ -4084,7 +4083,14 @@ export function activate(context: vscode.ExtensionContext): void {
             try {
                 hasIndex = (await fsp.stat(indexTree)).isDirectory();
             } catch { /* nothing kept for this workspace's editor yet */ }
-            if (schemeDirs.length === 0 && legacyDirs.length === 0 && !hasDerivedSources && !hasIndex) {
+
+            const runsTree = runsPathForWorkspace(projectRoot);
+            let hasRuns = false;
+            try {
+                hasRuns = (await fsp.stat(runsTree)).isDirectory();
+            } catch { /* no saved run records for this workspace yet */ }
+
+            if (schemeDirs.length === 0 && legacyDirs.length === 0 && !hasDerivedSources && !hasIndex && !hasRuns) {
                 vscode.window.showInformationMessage('VSXcode DerivedData is already clean.');
                 return;
             }
@@ -4102,13 +4108,15 @@ export function activate(context: vscode.ExtensionContext): void {
                     ...schemeDirs.map((dir) => path.join(workspaceDerivedData, dir)),
                     ...legacyDirs.map((dir) => path.join(base, dir)),
                     ...(hasDerivedSources ? [derivedSourcesTree] : []),
-                    ...(hasIndex ? [indexTree] : [])
+                    ...(hasIndex ? [indexTree] : []),
+                    ...(hasRuns ? [runsTree] : [])
                 ])
             );
             const derivedSourcesBytes = hasDerivedSources ? sizes.get(derivedSourcesTree) : undefined;
+            const runsBytes = hasRuns ? sizes.get(runsTree) : undefined;
             const schemesBytes = schemeDirs.map((dir) => sizes.get(path.join(workspaceDerivedData, dir))).filter((bytes): bytes is number => bytes !== undefined);
             const legacyBytesList = legacyDirs.map((dir) => sizes.get(path.join(base, dir))).filter((bytes): bytes is number => bytes !== undefined);
-            // Workspace picks also wipe the codegen tree, so each carries its bytes; legacy picks leave codegen untouched.
+            // Workspace picks also wipe the codegen tree, so each carries its bytes; legacy and run-records picks leave codegen untouched.
             const withDerivedSourcesBytes = (bytes: number | undefined): number | undefined =>
                 bytes === undefined && derivedSourcesBytes === undefined
                     ? undefined
@@ -4116,7 +4124,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
             // The user's builds and the editor's are apart, so each pick removes only what it names: cleaning a scheme
             // to mend one's own build leaves the editor its modules and index, and the editor's tree is a pick of its own.
-            type CleanPickKind = 'workspace-schemes' | 'editor' | 'codegen' | 'legacy';
+            type CleanPickKind = 'workspace-schemes' | 'editor' | 'codegen' | 'legacy' | 'runs';
             type CleanPick = vscode.QuickPickItem & { cleanKind: CleanPickKind; schemes: string[]; legacyDirs: string[]; bytes: number | undefined; noun: string };
             const picks: CleanPick[] = [];
             if (currentSchemeFolder && currentSchemeDisplay) {
@@ -4163,7 +4171,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 });
             }
             if (schemeDirs.length === 0 && !hasIndex && hasDerivedSources) {
-                // Neither a workspace scheme folder nor anything of the editor's: the codegen tree alone (never hidden by legacy folders).
+                // Neither a workspace scheme folder nor anything of the editor's: the codegen tree alone (never hidden by legacy or run-records folders).
                 picks.push({
                     label: 'Clean Core Data Codegen',
                     description: derivedSourcesBytes === undefined ? undefined : formatBytes(derivedSourcesBytes),
@@ -4173,6 +4181,18 @@ export function activate(context: vscode.ExtensionContext): void {
                     legacyDirs: [],
                     bytes: derivedSourcesBytes,
                     noun: 'Core Data codegen',
+                });
+            }
+            if (hasRuns) {
+                picks.push({
+                    label: 'Clean Run Records',
+                    description: runsBytes === undefined ? undefined : formatBytes(runsBytes),
+                    detail: runsTree,
+                    cleanKind: 'runs',
+                    schemes: [],
+                    legacyDirs: [],
+                    bytes: runsBytes,
+                    noun: 'saved run records and logs for this workspace',
                 });
             }
             if (legacyDirs.length > 0) {
@@ -4193,15 +4213,24 @@ export function activate(context: vscode.ExtensionContext): void {
                 : await vscode.window.showQuickPick(picks, { placeHolder: 'Clean DerivedData for…' });
             if (!pick) { return; }
 
+            const formatLegacyList = (dirs: string[]): string => {
+                const shown = dirs.slice(0, 5).map((dir) => `"${dir}"`);
+                const rest = dirs.length - shown.length;
+                return rest > 0 ? `${shown.join(', ')}, and ${rest} more` : shown.join(', ');
+            };
             const sizeNote = pick.bytes === undefined ? '' : ` This frees ${formatBytes(pick.bytes)}.`;
             const codegenNote = hasDerivedSources ? ' Core Data codegen will be regenerated automatically.' : '';
             const question = pick.cleanKind === 'legacy'
-                ? `Delete ${pick.noun} from before workspace isolation?${sizeNote} Current workspaces' build folders and Core Data codegen stay.`
-                : pick.cleanKind === 'editor'
-                    ? `Delete ${pick.noun} of this workspace?${sizeNote}`
-                        + (inMemory ? ' The editor builds and indexes again.' : ` A window with ${OWN_SERVER_SUPPORT} left them; this window does not use them.`)
-                        + ` Your own build folders stay.${hasDerivedSources && !inMemory ? codegenNote : ''}`
-                    : `Delete DerivedData for ${pick.noun}?${sizeNote} The next build will start from scratch.${codegenNote}`;
+                ? (pick.legacyDirs.length === 1
+                    ? `Delete ${pick.noun} from before workspace isolation?${sizeNote} Current workspaces' build folders and Core Data codegen stay.`
+                    : `Delete ${pick.noun} (${formatLegacyList(pick.legacyDirs)}) from before workspace isolation?${sizeNote} Current workspaces' build folders and Core Data codegen stay.`)
+                : pick.cleanKind === 'runs'
+                    ? `Delete ${pick.noun}?${sizeNote} Your build folders, Core Data codegen, and editor index stay.`
+                    : pick.cleanKind === 'editor'
+                        ? `Delete ${pick.noun} of this workspace?${sizeNote}`
+                            + (inMemory ? ' The editor builds and indexes again.' : ` A window with ${OWN_SERVER_SUPPORT} left them; this window does not use them.`)
+                            + ` Your own build folders stay.${hasDerivedSources && !inMemory ? codegenNote : ''}`
+                        : `Delete DerivedData for ${pick.noun}?${sizeNote} The next build will start from scratch.${codegenNote}`;
             const confirmed = await vscode.window.showWarningMessage(question, { modal: true }, 'Delete');
             if (confirmed !== 'Delete') { return; }
 
@@ -4211,12 +4240,16 @@ export function activate(context: vscode.ExtensionContext): void {
                 return;
             }
 
-            const wipesCodegen = pick.cleanKind !== 'legacy' && hasDerivedSources;
+            const wipesCodegen = pick.cleanKind !== 'legacy' && pick.cleanKind !== 'runs' && hasDerivedSources;
             const deletions = async (): Promise<void> => {
                 if (pick.cleanKind === 'legacy') {
                     for (const dir of pick.legacyDirs) {
                         await fsp.rm(path.join(base, dir), { recursive: true, force: true });
                     }
+                    return;
+                }
+                if (pick.cleanKind === 'runs') {
+                    await fsp.rm(runsTree, { recursive: true, force: true });
                     return;
                 }
                 for (const scheme of pick.schemes) {
@@ -4244,7 +4277,7 @@ export function activate(context: vscode.ExtensionContext): void {
                     // In in-memory mode SourceKit-LSP holds the index, reads the codegen tree and a build of the editor's
                     // may be writing into its folder: for a deletion of any of these the language support is stopped and
                     // started again afterwards, which also generates the classes anew. A scheme's folder alone is the
-                    // user's, which nothing of the editor's reads, and legacy folders belong to no live workspace.
+                    // user's, which nothing of the editor's reads, and legacy/run-records folders belong to no live index.
                     () => (pick.cleanKind === 'editor' || wipesCodegen ? restartLanguageSupport(deletions) : deletions())
                 );
             } catch (error) {
@@ -4255,6 +4288,9 @@ export function activate(context: vscode.ExtensionContext): void {
             const freed = pick.bytes === undefined ? '' : ` — freed ${formatBytes(pick.bytes)}`;
             if (pick.cleanKind === 'legacy') {
                 log(`[clean-derived-data] removed ${pick.legacyDirs.length} legacy build folder(s) under ${base}`);
+                vscode.window.showInformationMessage(`Cleaned ${pick.noun}${freed}.`);
+            } else if (pick.cleanKind === 'runs') {
+                log(`[clean-derived-data] removed run records under ${runsTree}`);
                 vscode.window.showInformationMessage(`Cleaned ${pick.noun}${freed}.`);
             } else {
                 log(`[clean-derived-data] removed ${pick.schemes.length} scheme tree(s) under ${workspaceDerivedData}` +

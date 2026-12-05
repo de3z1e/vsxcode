@@ -805,6 +805,7 @@ async function runTaskProviderChild(spec) {
     require.cache.vscode = { id: 'vscode', filename: 'vscode', loaded: true, exports: vscodeStub };
 
     const { XcodeBuildTaskProvider } = require(path.join(OUT, 'providers', 'taskProvider.js'));
+    const { derivedDataPathForScheme } = require(path.join(OUT, 'utils', 'destination.js'));
     const {
         createDapAttachObserver: makeAttachObserver,
         readLatestRunsIndex: readLatest,
@@ -828,7 +829,8 @@ async function runTaskProviderChild(spec) {
 
     const stateMap = new Map();
     const workspaceState = { get: (k) => stateMap.get(k) };
-    const provider = new XcodeBuildTaskProvider(workspaceState);
+    const providerLogs = [];
+    const provider = new XcodeBuildTaskProvider(workspaceState, undefined, (m) => providerLogs.push(m));
 
     const runTask = async (task, hook) => {
         const terminal = await task.execution.callback();
@@ -886,13 +888,32 @@ async function runTaskProviderChild(spec) {
     const afterCancel = await readLatest(spec.workspace);
     results.cancelBuild = { code: cancelDone.code, latest: afterCancel?.latest, record: afterCancel?.latest ? await readRec(afterCancel.latest.recordPath) : null };
 
-    // 7e. Test task with space-bearing target name ('My App Tests'): both console XCTest + resultStream must unify without double-counting
+    // 7e. Test task with space-bearing target name ('My App Tests'): unifies console + stream AND keeps .xcresult in DerivedData/.../Logs/Test
     stateMap.set('buildTaskConfig', { ...baseConfig, targetName: 'My App Tests' });
     process.env.MOCK_XB_MODE = 'pass-test-stream';
     const testTask = provider.provideTasks().find((t) => t.name === 'Test');
     const testDone = await runTask(testTask);
     const afterTest = await readLatest(spec.workspace);
-    results.testStream = { code: testDone.code, latest: afterTest?.latest, record: afterTest?.latest ? await readRec(afterTest.latest.recordPath) : null };
+    const testLogsDir = path.join(derivedDataPathForScheme(spec.workspace, baseConfig.schemeName), 'Logs', 'Test');
+    const bundlesAfterPassTest = fs.existsSync(testLogsDir) ? fs.readdirSync(testLogsDir).filter((n) => n.endsWith('.xcresult')).sort() : [];
+    results.testStream = {
+        code: testDone.code,
+        latest: afterTest?.latest,
+        record: afterTest?.latest ? await readRec(afterTest.latest.recordPath) : null,
+        bundlesAfterPassTest,
+    };
+
+    // 7e2. Compile-failing Test task: extracts buildErrors AND keeps its .xcresult in DerivedData/.../Logs/Test
+    process.env.MOCK_XB_MODE = 'fail-bft';
+    const failTestTask = provider.provideTasks().find((t) => t.name === 'Test');
+    const failTestDone = await runTask(failTestTask);
+    const afterFailTest = await readLatest(spec.workspace);
+    const bundlesAfterFailTest = fs.existsSync(testLogsDir) ? fs.readdirSync(testLogsDir).filter((n) => n.endsWith('.xcresult')).sort() : [];
+    results.testCompileFail = {
+        code: failTestDone.code,
+        record: afterFailTest?.latest ? await readRec(afterFailTest.latest.recordPath) : null,
+        bundlesAfterFailTest,
+    };
 
     // 7f. Simulator Run and Debug + updateActiveLaunch({ pid }) + markActiveLaunchStopping() -> exit 0 to VS Code, 'cancelled' in record
     stateMap.set('buildTaskConfig', baseConfig);
@@ -1179,9 +1200,11 @@ async function runTaskProviderChild(spec) {
         preRunning: await runDeactivateCase(() => {}),
     };
 
-    // Verify no transient vsxcode-build-result-* dirs were leaked in tmpdir by this child
-    const leftover = fs.readdirSync(fs.realpathSync.native(os.tmpdir())).filter((n) => n.startsWith(TRANSIENT_RESULT_PREFIX));
-    results.leftover = leftover;
+    // Verify no transient vsxcode-build-result-* or vsxcode-test-stream-* dirs were leaked in tmpdir by this child
+    const tmpEntries = fs.readdirSync(fs.realpathSync.native(os.tmpdir()));
+    results.leftover = tmpEntries.filter((n) => n.startsWith(TRANSIENT_RESULT_PREFIX));
+    results.leftoverStreams = tmpEntries.filter((n) => n.startsWith('vsxcode-test-stream-'));
+    results.boundaryWarnings = providerLogs.filter((m) => m.includes('outside transient temp boundary'));
 
     process.stdout.write(`${JSON.stringify(results)}\n`);
 }
@@ -1325,9 +1348,16 @@ process.exit(Number(process.env.MOCK_XCRUN_EXIT || '0'));
     report(r.testStream.code === 0 && r.testStream.record?.kind === 'test' && r.testStream.record.status === 'passed'
         && r.testStream.record.test.passed === 2 && r.testStream.record.test.failed === 0
         && r.testStream.record.test.tests.some((t) => t.id === 'My App Tests/SmokeTests/testAdd')
-        && r.testStream.record.test.tests.some((t) => t.id === 'My App Tests/SwiftSuite/check()'),
-        'Test task unifies XCTest console + Swift Testing stream for space-bearing target name without double-counting',
-        `passed=${r.testStream.record?.test?.passed}, ids=${(r.testStream.record?.test?.tests || []).map((t) => t.id).join(', ')}`);
+        && r.testStream.record.test.tests.some((t) => t.id === 'My App Tests/SwiftSuite/check()')
+        && r.testStream.bundlesAfterPassTest.length === 1 && r.testStream.bundlesAfterPassTest[0].startsWith('Test-MyApp-'),
+        'Test task unifies XCTest console + Swift Testing stream without double-counting and keeps .xcresult in DerivedData/Logs/Test',
+        `passed=${r.testStream.record?.test?.passed}, bundles=${r.testStream.bundlesAfterPassTest.join(', ')}`);
+    report(r.testCompileFail.code === 65 && r.testCompileFail.record?.kind === 'test' && r.testCompileFail.record.status === 'failed'
+        && (r.testCompileFail.record.test.buildErrors?.length ?? 0) === 1
+        && r.testCompileFail.record.test.buildErrors[0].line === 12
+        && r.testCompileFail.bundlesAfterFailTest.length === 2,
+        'compile-failing Test task extracts buildErrors and keeps its .xcresult intact in DerivedData/Logs/Test',
+        `errors=${r.testCompileFail.record?.test?.buildErrors?.length}, bundles=${r.testCompileFail.bundlesAfterFailTest.length}`);
     report(r.simStop.code === 0 && r.simStop.record?.kind === 'launch' && r.simStop.record.status === 'cancelled'
         && r.simStop.record.launch.pid === 5555 && r.simStop.record.bundleId === 'com.example.sim'
         && r.simStop.record.launch.tailLines.some((l) => l === 'App started on simulator'),
@@ -1348,9 +1378,11 @@ process.exit(Number(process.env.MOCK_XCRUN_EXIT || '0'));
         && r.externalSigkill.record.status === 'failed' && r.externalSigkill.record.exitCode !== 0,
         'externally SIGKILL-ed Build records failed (not cancelled) with non-zero exitCode',
         `code=${r.externalSigkill.code}, status=${r.externalSigkill.record?.status}`);
-    report(Array.isArray(r.leftover) && r.leftover.length === 0,
-        'all task provider transient .xcresult temp directories were cleaned up',
-        `${(r.leftover || []).length} leftover`);
+    report(Array.isArray(r.leftover) && r.leftover.length === 0
+        && Array.isArray(r.leftoverStreams) && r.leftoverStreams.length === 0
+        && Array.isArray(r.boundaryWarnings) && r.boundaryWarnings.length === 0,
+        'all task provider transient .xcresult and test-stream temp directories were cleaned up with no boundary warnings',
+        `bundles=${(r.leftover || []).length}, streams=${(r.leftoverStreams || []).length}, warnings=${(r.boundaryWarnings || []).length}`);
     report(
         r.journeyCleanStop.hadFailureBefore === true
             && r.journeyCleanStop.code === 0

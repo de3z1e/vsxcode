@@ -1,3 +1,4 @@
+import { promises as fsp } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import type { BuildTaskConfig, DestinationType } from '../types/interfaces';
@@ -5,6 +6,24 @@ import { workspaceKey } from './coreDataCodegen';
 
 const DERIVED_DATA_SEGMENTS = ['Library', 'Developer', 'VSCode', 'DerivedData'];
 const INDEX_SEGMENTS = ['Library', 'Developer', 'VSCode', 'Index'];
+const LEGACY_DERIVED_DATA_DIRS = new Set(['Build', 'Logs', 'ModuleCache.noindex']);
+
+/** Positive root-entry check so an unmarked 4.1.0 workspace dir (whose scheme folders sit one level deeper) is never classified as legacy. */
+export async function isLegacyDerivedDataRoot(dirPath: string): Promise<boolean> {
+    let entries;
+    try {
+        entries = await fsp.readdir(dirPath, { withFileTypes: true });
+    } catch {
+        return false;
+    }
+    if (entries.some((entry) => entry.name === 'workspace.json')) {
+        return false;
+    }
+    return entries.some((entry) =>
+        (entry.isDirectory() && LEGACY_DERIVED_DATA_DIRS.has(entry.name))
+        || (entry.isFile() && entry.name === 'info.plist')
+    );
+}
 
 /** Absolute path to the root holding one DerivedData tree per workspace. */
 export function derivedDataBasePath(): string {
