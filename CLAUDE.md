@@ -186,11 +186,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 No test framework or linter is configured; the checks are plain Node scripts.
 
-**Version bumps**: When bumping the version number, update it in **all** locations: `package.json`, `README.md`, and any other files that reference the version. Search the repo to ensure nothing is missed. The README's **What's new in x.y.z** section describes only the current release: rewrite its heading and bullets for what changed since the last version, in user-facing terms, on every bump.
+**Version bumps**: When bumping the version number, update it in **all** locations: `package.json`, `README.md`, and any other files that reference the version. Search the repo to ensure nothing is missed. The README's **What's new in x.y.z** section describes only the current release: rewrite its heading and bullets for what changed since the last version, in plain user-facing terms (no internal keys, task action names, or implementation jargon), call out upgrade impacts such as clean first builds after cache layout changes, and disclose persistent on-disk storage bounds and how to clean them. New subsystems also get a `.claude/rules/<subsystem>.md` design note (with `paths:` frontmatter) linked from **Key Patterns** below, and new check bullets in this file wrap at ~120 chars to match the rest of the list.
 
 **Where VSXcode writes settings**: a setting that applies to VSXcode as a whole may be written at user level; anything specific to a project goes into the workspace's settings, relative and the same on every machine. The check harness holds it: a scenario fails when the extension writes a user-level setting not on its list of VSXcode-wide ones (`USER_LEVEL_SETTINGS` in `scripts/lib/extension-harness.js`, today the terminal's skip list).
 
-**Releases**: Publish only with `npm run release`, never a bare `npx vsce publish`, so every published version passed the package check and is tagged `v<version>` on the commit it was built from.
+**Releases**: Publish only with `npm run release`, never a bare `npx vsce publish`, so every published version passed the package check and is tagged `v<version>` on the commit it was built from. Before pushing or publishing a multi-commit release, run a whole-branch audit over `v<prev>..HEAD` (combined diff plus commit messages).
 
 **Important**: After every code change, always compile, package, and install the extension into VS Code:
 ```
