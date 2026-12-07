@@ -1438,10 +1438,16 @@ function extractDapFailureReason(msg: { message?: unknown; body?: Record<string,
 }
 
 export interface DapLaunchObserver {
+    readonly hasEnded: boolean;
     onClientMessage(message: unknown): void;
     onAdapterMessage(message: unknown): void;
+    markRunning(): void;
+    markFailed(reason?: string): void;
     finalize(options?: { cancelled?: boolean }): Promise<RunRecord>;
 }
+
+const STARTUP_LAUNCH_COMMANDS = new Set(['launch', 'initialize', 'configurationDone']);
+const STARTUP_ATTACH_COMMANDS = new Set(['attach', 'initialize', 'configurationDone']);
 
 /** Observes a macOS `lldb-dap` `launch` session into `session`, excluding LLDB `console` status lines. */
 export function createDapLaunchObserver(session: RunRecordSession): DapLaunchObserver {
@@ -1468,6 +1474,26 @@ export function createDapLaunchObserver(session: RunRecordSession): DapLaunchObs
     };
 
     return {
+        get hasEnded(): boolean {
+            return finalPromise !== undefined;
+        },
+
+        markRunning(): void {
+            if (!stopRequested) {
+                running = true;
+            }
+        },
+
+        markFailed(reason?: string): void {
+            if (stopRequested) {
+                return;
+            }
+            launchFailed = true;
+            if (reason) {
+                session.appendLog(`lldb-dap launch failed: ${reason}\n`);
+            }
+        },
+
         onClientMessage(message: unknown): void {
             if (!message || typeof message !== 'object') {
                 return;
@@ -1490,16 +1516,20 @@ export function createDapLaunchObserver(session: RunRecordSession): DapLaunchObs
                 event?: unknown;
                 body?: Record<string, unknown>;
             };
-            // A failed `launch` response causes VS Code to send `disconnect` during teardown; record it as failed, not cancelled.
-            if (msg.type === 'response' && msg.command === 'launch') {
+            // A failed startup response triggers VS Code's teardown `disconnect`; record failure unless stop came first.
+            if (msg.type === 'response' && typeof msg.command === 'string' && STARTUP_LAUNCH_COMMANDS.has(msg.command)) {
                 if (msg.success === false) {
-                    launchFailed = true;
-                    const reason = extractDapFailureReason(msg);
-                    if (reason) {
-                        session.appendLog(`lldb-dap launch failed: ${reason}\n`);
+                    if (!stopRequested) {
+                        launchFailed = true;
+                        const reason = extractDapFailureReason(msg);
+                        if (reason) {
+                            session.appendLog(`lldb-dap ${msg.command} failed: ${reason}\n`);
+                        }
                     }
-                } else if (msg.success === true) {
-                    running = true;
+                } else if (msg.command === 'launch' && msg.success === true) {
+                    if (!stopRequested) {
+                        running = true;
+                    }
                 }
                 return;
             }
@@ -1508,7 +1538,9 @@ export function createDapLaunchObserver(session: RunRecordSession): DapLaunchObs
             }
             const body = msg.body;
             if (msg.event === 'process') {
-                running = true;
+                if (!stopRequested) {
+                    running = true;
+                }
                 const pid = body?.systemProcessId;
                 if (typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0) {
                     session.updateMetadata({ pid });
@@ -1561,6 +1593,7 @@ export interface DapAttachEndState {
 export interface DapAttachObserverCallbacks {
     onUserStop?: () => void;
     onAttachFailed?: (reason?: string) => void;
+    onPid?: (pid: number) => void;
     onCrash?: (reason: string) => void;
     onExited?: (exitCode: number) => void;
     onSessionEnd?: (state: DapAttachEndState) => void;
@@ -1588,7 +1621,9 @@ export function createDapAttachObserver(callbacks: DapAttachObserverCallbacks): 
         ended = true;
         if (options?.cancelled === true && !userStopped) {
             userStopped = true;
-            callbacks.onUserStop?.();
+            if (!attachFailed) {
+                callbacks.onUserStop?.();
+            }
         }
         callbacks.onSessionEnd?.({
             userStopped,
@@ -1611,7 +1646,10 @@ export function createDapAttachObserver(callbacks: DapAttachObserverCallbacks): 
             if (msg.type === 'request' && (msg.command === 'disconnect' || msg.command === 'terminate')) {
                 if (!userStopped) {
                     userStopped = true;
-                    callbacks.onUserStop?.();
+                    // Suppress onUserStop after a startup failure so teardown disconnect does not mark the run cancelled.
+                    if (!attachFailed) {
+                        callbacks.onUserStop?.();
+                    }
                 }
             }
         },
@@ -1628,13 +1666,22 @@ export function createDapAttachObserver(callbacks: DapAttachObserverCallbacks): 
                 event?: unknown;
                 body?: Record<string, unknown>;
             };
-            // A failed `attach` response triggers VS Code's teardown `disconnect`; record it as failed, not cancelled.
-            if (msg.type === 'response' && msg.command === 'attach' && msg.success === false) {
-                attachFailed = true;
-                callbacks.onAttachFailed?.(extractDapFailureReason(msg));
+            // A failed startup response triggers VS Code's teardown `disconnect`; record failure unless stop came first.
+            if (msg.type === 'response' && typeof msg.command === 'string' && STARTUP_ATTACH_COMMANDS.has(msg.command) && msg.success === false) {
+                if (!userStopped) {
+                    attachFailed = true;
+                    callbacks.onAttachFailed?.(extractDapFailureReason(msg));
+                }
                 return;
             }
             if (msg.type !== 'event' || typeof msg.event !== 'string') {
+                return;
+            }
+            if (msg.event === 'process') {
+                const pid = msg.body?.systemProcessId;
+                if (typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0) {
+                    callbacks.onPid?.(pid);
+                }
                 return;
             }
             if (msg.event === 'exited') {

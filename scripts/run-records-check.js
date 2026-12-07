@@ -742,6 +742,98 @@ async function checkDapObserversAndLaunchOutcome(tmpRoot) {
         `status=${preRec.status}, crash=${preRec.launch.crashReason}`
     );
 
+    // createDapAttachObserver: failed attach/initialize/configurationDone + teardown disconnect suppresses onUserStop
+    for (const cmd of ['attach', 'initialize', 'configurationDone']) {
+        let userStops = 0;
+        let failReason;
+        let endState;
+        const obsFail = createDapAttachObserver({
+            onUserStop: () => { userStops += 1; },
+            onAttachFailed: (r) => { failReason = r; },
+            onSessionEnd: (s) => { endState = s; },
+        });
+        obsFail.onAdapterMessage({ type: 'response', command: cmd, success: false, message: `${cmd} rejected` });
+        obsFail.onClientMessage({ type: 'request', command: 'disconnect' });
+        obsFail.onAdapterMessage({ type: 'event', event: 'terminated' });
+        report(
+            userStops === 0 && failReason === `${cmd} rejected` && endState?.attachFailed === true,
+            `createDapAttachObserver failed ${cmd} suppresses teardown onUserStop and records attachFailed`,
+            `userStops=${userStops}, reason=${failReason}`
+        );
+    }
+
+    // createDapAttachObserver: disconnect FIRST suppresses late failed attach/handshake; process event filters valid PIDs
+    let cancelAttachFails = 0;
+    let cancelEndState;
+    const pidsSeen = [];
+    const obsCancelFirst = createDapAttachObserver({
+        onAttachFailed: () => { cancelAttachFails += 1; },
+        onPid: (p) => { pidsSeen.push(p); },
+        onSessionEnd: (s) => { cancelEndState = s; },
+    });
+    obsCancelFirst.onAdapterMessage({ type: 'event', event: 'process', body: { systemProcessId: 4321 } });
+    obsCancelFirst.onAdapterMessage({ type: 'event', event: 'process', body: { systemProcessId: 0 } });
+    obsCancelFirst.onAdapterMessage({ type: 'event', event: 'process', body: { systemProcessId: -5 } });
+    obsCancelFirst.onAdapterMessage({ type: 'event', event: 'process', body: { systemProcessId: 1.5 } });
+    obsCancelFirst.onAdapterMessage({ type: 'event', event: 'process', body: { systemProcessId: '42' } });
+    obsCancelFirst.onAdapterMessage({ type: 'event', event: 'process' });
+    obsCancelFirst.onClientMessage({ type: 'request', command: 'disconnect' });
+    obsCancelFirst.onAdapterMessage({ type: 'response', command: 'attach', success: false, message: 'late attach fail' });
+    obsCancelFirst.onAdapterMessage({ type: 'response', command: 'configurationDone', success: false, message: 'late cfg fail' });
+    obsCancelFirst.onSessionEnd();
+    report(
+        cancelAttachFails === 0 && cancelEndState?.attachFailed === false && cancelEndState?.userStopped === true
+            && JSON.stringify(pidsSeen) === JSON.stringify([4321]),
+        'createDapAttachObserver disconnect suppresses late startup failures and process event forwards only positive safe integer PIDs',
+        `fails=${cancelAttachFails}, pids=${JSON.stringify(pidsSeen)}`
+    );
+
+    // createDapLaunchObserver: disconnect first ignores late launch(false)/launch(true)/process/markRunning/markFailed
+    const obsCancelLaunch = createDapLaunchObserver(startRun(makeBaseOptions(ws, runsBase, { kind: 'launch' })));
+    const hasEndedBefore = obsCancelLaunch.hasEnded;
+    obsCancelLaunch.onClientMessage({ type: 'request', command: 'disconnect' });
+    obsCancelLaunch.onAdapterMessage({ type: 'response', command: 'launch', success: false, message: 'late launch fail' });
+    obsCancelLaunch.onAdapterMessage({ type: 'response', command: 'launch', success: true });
+    obsCancelLaunch.onAdapterMessage({ type: 'event', event: 'process', body: { systemProcessId: 7777 } });
+    obsCancelLaunch.markRunning();
+    obsCancelLaunch.markFailed('late thrown error');
+    const cancelLaunchPromise = obsCancelLaunch.finalize();
+    const hasEndedSync = obsCancelLaunch.hasEnded;
+    const cancelLaunchRec = await cancelLaunchPromise;
+    const idxAfterCancelLaunch = await readLatestRunsIndex(ws, runsBase);
+    report(
+        hasEndedBefore === false && hasEndedSync === true
+            && cancelLaunchRec.status === 'cancelled'
+            && idxAfterCancelLaunch?.lastFailure?.id === priorFail.id,
+        'createDapLaunchObserver sets hasEnded synchronously on finalize and ignores all late pass/fail transitions after disconnect',
+        `hasEnded=${hasEndedBefore}->${hasEndedSync}, status=${cancelLaunchRec.status}, lastFailure=${idxAfterCancelLaunch?.lastFailure?.id}`
+    );
+
+    // createDapLaunchObserver: markFailed(reason), markRunning(), and failed initialize/configurationDone + teardown disconnect
+    const sMarkFail = startRun(makeBaseOptions(ws, runsBase, { kind: 'launch' }));
+    const obsMarkFail = createDapLaunchObserver(sMarkFail);
+    obsMarkFail.markFailed('spawn EACCES');
+    const recMarkFail = await obsMarkFail.finalize({ cancelled: true });
+
+    const sInitFail = startRun(makeBaseOptions(ws, runsBase, { kind: 'launch' }));
+    const obsInitFail = createDapLaunchObserver(sInitFail);
+    obsInitFail.onAdapterMessage({ type: 'response', command: 'configurationDone', success: false, message: 'not stopped' });
+    obsInitFail.onClientMessage({ type: 'request', command: 'disconnect' });
+    const recInitFail = await obsInitFail.finalize();
+
+    const sMarkRun = startRun(makeBaseOptions(ws, runsBase, { kind: 'launch' }));
+    const obsMarkRun = createDapLaunchObserver(sMarkRun);
+    obsMarkRun.markRunning();
+    const recMarkRun = await obsMarkRun.finalize({ cancelled: true });
+
+    report(
+        recMarkFail.status === 'failed' && recMarkFail.launch.tailLines.some((l) => l.includes('spawn EACCES'))
+            && recInitFail.status === 'failed' && recInitFail.launch.tailLines.some((l) => l.includes('configurationDone failed: not stopped'))
+            && recMarkRun.status === 'passed',
+        'createDapLaunchObserver markFailed, failed handshake + disconnect, and markRunning resolve accurately',
+        `markFail=${recMarkFail.status}, initFail=${recInitFail.status}, markRun=${recMarkRun.status}`
+    );
+
     // Immediate crashReason flush bypasses 5000 ms mid-run debounce timer
     const wsImm = path.join(tmpRoot, 'ws-imm-crash');
     const immSession = startRun(makeBaseOptions(wsImm, runsBase, { kind: 'launch', debounceMs: 5000 }));
@@ -805,7 +897,7 @@ async function runTaskProviderChild(spec) {
     };
     require.cache.vscode = { id: 'vscode', filename: 'vscode', loaded: true, exports: vscodeStub };
 
-    const { XcodeBuildTaskProvider } = require(path.join(OUT, 'providers', 'taskProvider.js'));
+    const { XcodeBuildTaskProvider, TaskTerminal } = require(path.join(OUT, 'providers', 'taskProvider.js'));
     const { derivedDataPathForScheme } = require(path.join(OUT, 'utils', 'destination.js'));
     const {
         createDapAttachObserver: makeAttachObserver,
@@ -822,6 +914,7 @@ async function runTaskProviderChild(spec) {
         return makeAttachObserver({
             onUserStop: () => handle.markUserStop(),
             onAttachFailed: (reason) => handle.markAttachFailed(reason),
+            onPid: (pid) => handle.setPid(pid),
             onCrash: (reason) => handle.markCrashed(reason),
             onExited: (code) => handle.markExited(code),
             onSessionEnd: (state) => handle.markSessionEnded(state),
@@ -1223,6 +1316,143 @@ async function runTaskProviderChild(spec) {
         preRunning: await runDeactivateCase(() => {}),
     };
 
+    // 7s. TaskTerminal.silenceExit() called DURING async onClose wait silences VS Code close code to 0 while onClose sees cancelled: false
+    let midCloseInfo;
+    const midTerm = new TaskTerminal('exit 42', spec.workspace, {
+        onClose: async (code, info) => {
+            midCloseInfo = { code, cancelled: info.cancelled };
+            await new Promise((r) => setTimeout(r, 60));
+        },
+    });
+    const midTermCode = await new Promise((resolve) => {
+        midTerm.onDidClose((code) => resolve(code));
+        midTerm.open();
+        setTimeout(() => midTerm.silenceExit(), 25);
+    });
+    results.midCloseSilence = { code: midTermCode, onCloseInfo: midCloseInfo };
+
+    // 7t. markRunning() + markTerminalStopping() + killConsoleProcess() WITHOUT prior onSessionEnd() -> VS Code code 0, Run Record 'failed' (never 'passed')
+    process.env.MOCK_XCRUN_MODE = 'launch-stop-nonzero';
+    const orderFailTask = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim' });
+    const orderFailDone = await runTask(orderFailTask, () => {
+        const handle = provider.attachActiveLaunch();
+        attachWire(handle);
+        handle.markRunning();
+        setTimeout(() => {
+            handle.markTerminalStopping();
+            handle.killConsoleProcess();
+        }, 60);
+    });
+    const orderFailAfter = await readLatest(spec.workspace);
+    results.silenceBeforeSessionEnd = {
+        code: orderFailDone.code,
+        record: orderFailAfter?.latest ? await readRec(orderFailAfter.latest.recordPath) : null,
+        lastFailureId: orderFailAfter?.lastFailure?.id,
+    };
+
+    // 7u. Production-wired failed attach & configurationDone + teardown disconnect WITHOUT onAttachFailed wired -> 'failed' (not 'cancelled')
+    process.env.MOCK_XCRUN_MODE = 'launch-sleep';
+    const noCbFailTask = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim' });
+    await runTask(noCbFailTask, () => {
+        const handle = provider.attachActiveLaunch();
+        handle.arm();
+        const obs = makeAttachObserver({
+            onUserStop: () => handle.markUserStop(),
+            onSessionEnd: (state) => handle.markSessionEnded(state),
+        });
+        setTimeout(() => {
+            obs.onAdapterMessage({ type: 'response', command: 'configurationDone', success: false, message: 'handshake failed' });
+            obs.onClientMessage({ type: 'request', command: 'disconnect' });
+            obs.onSessionEnd();
+            handle.killConsoleProcess();
+        }, 60);
+    });
+    const noCbFailAfter = await readLatest(spec.workspace);
+    results.handshakeFailNoAttachCb = {
+        record: noCbFailAfter?.latest ? await readRec(noCbFailAfter.latest.recordPath) : null,
+        lastFailureId: noCbFailAfter?.lastFailure?.id,
+    };
+
+    // 7v. Pre-running cancel + late markRunning / markAttachFailed / markActiveLaunchFailed / markSessionEnded(attachFailed) -> 'cancelled', preserves lastFailure
+    process.env.MOCK_XCRUN_MODE = 'launch-sleep';
+    const cancelGuardTask = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim' });
+    await runTask(cancelGuardTask, () => {
+        const handle = provider.attachActiveLaunch();
+        attachWire(handle);
+        setTimeout(() => {
+            provider.markActiveLaunchStopping();
+            handle.markRunning();
+            handle.markAttachFailed('late attach fail');
+            provider.markActiveLaunchFailed(1);
+            handle.markSessionEnded({ userStopped: true, attachFailed: true });
+            handle.killConsoleProcess();
+        }, 60);
+    });
+    const cancelGuardAfter = await readLatest(spec.workspace);
+    results.cancelSiblingGuards = {
+        record: cancelGuardAfter?.latest ? await readRec(cancelGuardAfter.latest.recordPath) : null,
+        lastFailureId: cancelGuardAfter?.lastFailure?.id,
+    };
+
+    // 7w. DAP process event via onPid -> ActiveLaunchAttachHandle.setPid persists record.launch.pid end-to-end
+    process.env.MOCK_XCRUN_MODE = 'launch-sleep';
+    const pidTask = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim' });
+    await runTask(pidTask, () => {
+        const handle = provider.attachActiveLaunch();
+        const obs = attachWire(handle);
+        setTimeout(() => {
+            obs.onAdapterMessage({ type: 'event', event: 'process', body: { systemProcessId: 9876 } });
+            handle.markRunning();
+            obs.onClientMessage({ type: 'request', command: 'disconnect' });
+            obs.onSessionEnd();
+            handle.killConsoleProcess();
+        }, 60);
+    });
+    const pidAfter = await readLatest(spec.workspace);
+    results.dapPidEndToEnd = {
+        record: pidAfter?.latest ? await readRec(pidAfter.latest.recordPath) : null,
+    };
+
+    // 7x. expectsDebuggerAttach: (a) pre-attach exit 0 -> failed:1; (b) pre-attach cancel -> cancelled;
+    // (c) fast clean DAP exited(0) before markRunning -> passed:0; (d) manual task (no flag) exit 0 -> passed:0
+    process.env.MOCK_XCRUN_MODE = 'launch-exit-0-fast';
+    const expFailTask = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim', expectsDebuggerAttach: true });
+    await runTask(expFailTask);
+    const expFailAfter = await readLatest(spec.workspace);
+
+    process.env.MOCK_XCRUN_MODE = 'launch-sleep';
+    const expCancelTask = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim', expectsDebuggerAttach: true });
+    await runTask(expCancelTask, () => {
+        setTimeout(() => {
+            provider.markActiveLaunchStopping();
+            provider.killConsoleProcess();
+        }, 50);
+    });
+    const expCancelAfter = await readLatest(spec.workspace);
+
+    process.env.MOCK_XCRUN_MODE = 'launch-exit-0-fast';
+    const expCleanDapTask = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim', expectsDebuggerAttach: true });
+    await runTask(expCleanDapTask, () => {
+        const handle = provider.attachActiveLaunch();
+        const obs = attachWire(handle);
+        // Fast clean DAP exited(0) without markRunning() ever being called
+        obs.onAdapterMessage({ type: 'event', event: 'exited', body: { exitCode: 0 } });
+        obs.onAdapterMessage({ type: 'event', event: 'terminated' });
+    });
+    const expCleanDapAfter = await readLatest(spec.workspace);
+
+    process.env.MOCK_XCRUN_MODE = 'launch-exit-0-fast';
+    const manualExit0Task = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim' });
+    await runTask(manualExit0Task);
+    const manualExit0After = await readLatest(spec.workspace);
+
+    results.expectsAttachCases = {
+        preAttachExit0: expFailAfter?.latest ? await readRec(expFailAfter.latest.recordPath) : null,
+        preAttachCancel: expCancelAfter?.latest ? await readRec(expCancelAfter.latest.recordPath) : null,
+        fastCleanDapExit0: expCleanDapAfter?.latest ? await readRec(expCleanDapAfter.latest.recordPath) : null,
+        manualExit0: manualExit0After?.latest ? await readRec(manualExit0After.latest.recordPath) : null,
+    };
+
     // Verify no transient vsxcode-build-result-* or vsxcode-test-stream-* dirs were leaked in tmpdir by this child
     const tmpEntries = fs.readdirSync(fs.realpathSync.native(os.tmpdir()));
     results.leftover = tmpEntries.filter((n) => n.startsWith(TRANSIENT_RESULT_PREFIX));
@@ -1514,6 +1744,48 @@ process.exit(Number(process.env.MOCK_XCRUN_EXIT || '0'));
         'Journey 5: cancelActiveRuns() finalizes running->passed, crashed->failed(crashReason), pre-running->cancelled and clears activeLaunch',
         `clean=${r.journeyDeactivate.runningClean.record?.status}, crashed=${r.journeyDeactivate.crashed.record?.status}, pre=${r.journeyDeactivate.preRunning.record?.status}`
     );
+    report(
+        r.midCloseSilence.code === 0 && r.midCloseSilence.onCloseInfo?.code === 42 && r.midCloseSilence.onCloseInfo?.cancelled === false,
+        'TaskTerminal.silenceExit() during async onClose wait silences VS Code close code to 0 while keeping onClose cancelled=false',
+        JSON.stringify(r.midCloseSilence)
+    );
+    report(
+        r.silenceBeforeSessionEnd.code === 0
+            && r.silenceBeforeSessionEnd.record?.status === 'failed'
+            && r.silenceBeforeSessionEnd.lastFailureId === r.silenceBeforeSessionEnd.record?.id,
+        'markRunning + markTerminalStopping + killConsoleProcess without prior onSessionEnd keeps VS Code exit 0 and records failed',
+        `code=${r.silenceBeforeSessionEnd.code}, status=${r.silenceBeforeSessionEnd.record?.status}`
+    );
+    report(
+        r.handshakeFailNoAttachCb.record?.status === 'failed'
+            && r.handshakeFailNoAttachCb.lastFailureId === r.handshakeFailNoAttachCb.record?.id,
+        'failed DAP configurationDone + teardown disconnect with onUserStop wired (no onAttachFailed) records failed',
+        `status=${r.handshakeFailNoAttachCb.record?.status}`
+    );
+    report(
+        r.cancelSiblingGuards.record?.status === 'cancelled'
+            && r.cancelSiblingGuards.lastFailureId === r.handshakeFailNoAttachCb.record?.id,
+        'pre-running stop ignores late markRunning/markAttachFailed/markActiveLaunchFailed/attachFailed and preserves prior lastFailure',
+        `status=${r.cancelSiblingGuards.record?.status}, lastFailure=${r.cancelSiblingGuards.lastFailureId}`
+    );
+    report(
+        r.dapPidEndToEnd.record?.status === 'passed' && r.dapPidEndToEnd.record?.launch?.pid === 9876,
+        'createDapAttachObserver process event -> ActiveLaunchAttachHandle.setPid persists launch.pid end-to-end',
+        `status=${r.dapPidEndToEnd.record?.status}, pid=${r.dapPidEndToEnd.record?.launch?.pid}`
+    );
+    report(
+        r.expectsAttachCases.preAttachExit0?.status === 'failed' && r.expectsAttachCases.preAttachExit0?.exitCode === 1
+            && r.expectsAttachCases.preAttachCancel?.status === 'cancelled'
+            && r.expectsAttachCases.fastCleanDapExit0?.status === 'passed' && r.expectsAttachCases.fastCleanDapExit0?.exitCode === 0
+            && r.expectsAttachCases.manualExit0?.status === 'passed' && r.expectsAttachCases.manualExit0?.exitCode === 0,
+        'expectsDebuggerAttach fails pre-attach exit 0, cancels on pre-attach stop, passes on fast DAP exited(0), and leaves manual task unchanged',
+        JSON.stringify({
+            exit0: r.expectsAttachCases.preAttachExit0?.status,
+            cancel: r.expectsAttachCases.preAttachCancel?.status,
+            fastDap: r.expectsAttachCases.fastCleanDapExit0?.status,
+            manual: r.expectsAttachCases.manualExit0?.status,
+        })
+    );
 }
 
 // ── 8. XCTestController Run & Debug integration via extension-harness.js ─────
@@ -1763,13 +2035,13 @@ async function checkTestControllerIntegration(tmpRoot) {
         { kind: 'tests', profile: 'Debug', run: ['VSXcodeCheckTests'], noWait: true, quietMs: 200 },
         { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', quietMs: 100 },
         { kind: 'deactivate', asHost: true, quietMs: 150 },
-        { kind: 'wait', ms: 900, quietMs: 100 },
+        { kind: 'wait', ms: 2100, quietMs: 100 },
     ], {
         environment: env,
         languageClient: {
             buildForTestingOutput: { lines: ['** TEST BUILD SUCCEEDED **'], exitCode: 0 },
             testRunOutput: { lines: ['** TEST EXECUTE SUCCEEDED **'], ms: 200, linesMs: 100, exitCode: 0 },
-            interPhaseDelayMs: 800,
+            interPhaseDelayMs: 2000,
             stubSimulatorUI: true,
         },
     });

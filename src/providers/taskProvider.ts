@@ -76,8 +76,11 @@ export class TaskTerminal implements vscode.Pseudoterminal {
     /** Set by `close()`: a terminal closed while it waited to start never starts its process. */
     private closed = false;
     private killed = false;
-    /** Set before shutdown (e.g. `simctl terminate`) so a non-zero child exit still closes the task terminal with code 0. */
+    /** Set on user-initiated stop: silences non-zero child exit codes and marks `onClose` cancelled. */
     private stopping = false;
+    /** Silences non-zero child exit codes on VS Code's terminal without marking `onClose` cancelled. */
+    private exitSilenced = false;
+    private killTimer?: NodeJS.Timeout;
     private settled = false;
 
     constructor(
@@ -109,26 +112,32 @@ export class TaskTerminal implements vscode.Pseudoterminal {
             return;
         }
         this.settled = true;
+        if (this.killTimer) {
+            clearTimeout(this.killTimer);
+            this.killTimer = undefined;
+        }
         bracket?.end();
-        const terminalCode = this.stopping ? 0 : reportedExitCode;
+        const fireClose = (): void => {
+            this.closeEmitter.fire((this.stopping || this.exitSilenced) ? 0 : reportedExitCode);
+        };
         const onClose = this.options?.onClose;
         if (!onClose) {
-            this.closeEmitter.fire(terminalCode);
+            fireClose();
             return;
         }
         let result: void | Promise<void>;
         try {
             result = onClose(reportedExitCode, info);
         } catch {
-            this.closeEmitter.fire(terminalCode);
+            fireClose();
             return;
         }
         if (result && typeof (result as PromiseLike<void>).then === 'function') {
             void Promise.resolve(result)
                 .catch(() => {})
-                .finally(() => { this.closeEmitter.fire(terminalCode); });
+                .finally(fireClose);
         } else {
-            this.closeEmitter.fire(terminalCode);
+            fireClose();
         }
     }
 
@@ -175,16 +184,28 @@ export class TaskTerminal implements vscode.Pseudoterminal {
         this.stopping = true;
     }
 
-    killProcess(): void {
-        this.killed = true;
+    silenceExit(): void {
+        this.exitSilenced = true;
+    }
+
+    killProcess(options?: { userCancelled?: boolean }): void {
+        if (options?.userCancelled === false) {
+            this.exitSilenced = true;
+        } else {
+            this.killed = true;
+        }
         if (this.process?.pid) {
             try { process.kill(-this.process.pid, 'SIGTERM'); } catch { /* already exited */ }
             // SIGKILL fallback: simctl --console-pty busy-loops when the simulator
             // dies and ignores SIGTERM, so force-kill after a short grace period.
             const pid = this.process.pid;
-            setTimeout(() => {
-                try { process.kill(-pid, 'SIGKILL'); } catch { /* already exited */ }
-            }, 500).unref();
+            if (this.killTimer) { clearTimeout(this.killTimer); }
+            this.killTimer = setTimeout(() => {
+                if (!this.settled) {
+                    try { process.kill(-pid, 'SIGKILL'); } catch { /* already exited */ }
+                }
+            }, 500);
+            this.killTimer.unref();
         }
     }
 
@@ -230,6 +251,7 @@ export interface ActiveLaunchAttachHandle {
     /** True only after a newer launch task has started (stays false when this launch's own console tab was merely closed). */
     isSuperseded(): boolean;
     markRunning(): void;
+    setPid(pid: number): void;
     /** Silences non-zero shell pipeline exit codes on VS Code's task terminal without marking the Run Record user-stopped. */
     markTerminalStopping(): void;
     killConsoleProcess(): void;
@@ -304,20 +326,28 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
             isCurrent: () => this.activeLaunch === entry,
             isSuperseded: () => this.launchGeneration !== entry.generation,
             markRunning: () => {
+                if (entry.stopping) {
+                    return;
+                }
                 entry.running = true;
             },
+            setPid: (pid: number) => {
+                entry.session.updateMetadata({ pid });
+            },
             markTerminalStopping: () => {
-                entry.terminal.markStopping();
+                entry.terminal.silenceExit();
             },
             killConsoleProcess: () => {
-                entry.terminal.markStopping();
-                entry.terminal.killProcess();
+                entry.terminal.killProcess({ userCancelled: false });
             },
             markUserStop: () => {
                 entry.stopping = true;
                 entry.terminal.markStopping();
             },
             markAttachFailed: (reason?: string) => {
+                if (entry.stopping) {
+                    return;
+                }
                 entry.forcedFailed = true;
                 if (reason) {
                     entry.session.appendLog(`lldb-dap attach failed: ${reason}\n`);
@@ -336,7 +366,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
                 }
             },
             markSessionEnded: ({ userStopped, attachFailed, dapExitCode, crashReason }: DapAttachEndState) => {
-                if (attachFailed) {
+                if (attachFailed && !entry.stopping) {
                     entry.forcedFailed = true;
                 } else if (!userStopped && !entry.stopping && dapExitCode !== 0 && !crashReason && !entry.crashReason) {
                     entry.unexpectedTermination = true;
@@ -355,7 +385,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
 
     /** Must be called before terminating the console task so exit records failure instead of cancellation. */
     markActiveLaunchFailed(exitCode?: number): void {
-        if (!this.activeLaunch) { return; }
+        if (!this.activeLaunch || this.activeLaunch.stopping) { return; }
         this.activeLaunch.forcedFailed = true;
         if (exitCode !== undefined && this.activeLaunch.dapExitCode === undefined) {
             this.activeLaunch.dapExitCode = exitCode;
@@ -418,7 +448,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
         config: BuildTaskConfig,
         cwd: string,
         commandLine: string,
-        launchOptions?: { bundleId?: string }
+        launchOptions?: { bundleId?: string; expectsDebuggerAttach?: boolean }
     ): Promise<TaskTerminal> {
         const toolchain = currentXcodeToolchain();
         let bundleId = launchOptions?.bundleId;
@@ -492,7 +522,6 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
                             entry.attachSettled,
                             new Promise<void>((resolve) => {
                                 timer = setTimeout(resolve, ATTACH_SETTLE_TIMEOUT_MS);
-                                timer.unref?.();
                             }),
                         ]);
                     } finally {
@@ -507,8 +536,11 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
                 if (this.activeLaunch === entry) {
                     this.activeLaunch = undefined;
                 }
+                const preAttachCleanExitFailure = launchOptions?.expectsDebuggerAttach === true
+                    && !entry.running && !entry.stopping && !info.cancelled
+                    && entry.dapExitCode === undefined && entry.crashReason === undefined;
                 await session.finish(resolveLaunchOutcome({
-                    forcedFailed: entry.forcedFailed || entry.unexpectedTermination,
+                    forcedFailed: entry.forcedFailed || entry.unexpectedTermination || preAttachCleanExitFailure,
                     crashReason: entry.crashReason,
                     dapExitCode: entry.dapExitCode,
                     userStopped: entry.stopping || info.cancelled,
@@ -653,7 +685,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
         return task;
     }
 
-    createPhysicalDebugTask(config: BuildTaskConfig, folder: vscode.WorkspaceFolder, launchOptions?: { bundleId?: string }): vscode.Task {
+    createPhysicalDebugTask(config: BuildTaskConfig, folder: vscode.WorkspaceFolder, launchOptions?: { bundleId?: string; expectsDebuggerAttach?: boolean }): vscode.Task {
         const cwd = folder.uri.fsPath;
         const task = new vscode.Task(
             { type: TASK_TYPE, task: 'run-and-debug', dontTriggerTestDiscovery: true },
@@ -672,7 +704,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
     }
 
     /** The simulator's launch for a selection; Build & Run makes it from the selection its run began with. */
-    createRunAndDebugTask(config: BuildTaskConfig, folder: vscode.WorkspaceFolder, launchOptions?: { bundleId?: string }): vscode.Task {
+    createRunAndDebugTask(config: BuildTaskConfig, folder: vscode.WorkspaceFolder, launchOptions?: { bundleId?: string; expectsDebuggerAttach?: boolean }): vscode.Task {
         const cwd = folder.uri.fsPath;
         const task = new vscode.Task(
             { type: TASK_TYPE, task: 'run-and-debug', dontTriggerTestDiscovery: true },
