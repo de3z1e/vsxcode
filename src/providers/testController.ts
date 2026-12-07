@@ -49,28 +49,43 @@ interface ResultStreamFile {
 const STREAM_READ_MS = 250;
 let resultBundles = 0;
 
+function killProcessGroup(proc: cp.ChildProcess, signal: NodeJS.Signals): void {
+    if (proc.pid !== undefined) {
+        try {
+            process.kill(-proc.pid, signal);
+            return;
+        } catch {
+            // Process group already gone or not a group leader; fall back to direct child kill.
+        }
+    }
+    try { proc.kill(signal); } catch { /* already exited */ }
+}
+
 function killChildAndWait(proc: cp.ChildProcess | undefined, timeoutMs = 1500): Promise<void> {
     if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
         return Promise.resolve();
     }
     return new Promise<void>((resolve) => {
         let done = false;
+        let killTimer: NodeJS.Timeout | undefined;
         const settle = (): void => {
             if (done) { return; }
             done = true;
             clearTimeout(timer);
+            if (killTimer) { clearTimeout(killTimer); }
             resolve();
         };
         const timer = setTimeout(settle, timeoutMs);
         timer.unref();
         proc.once('close', settle);
         proc.once('error', settle);
-        try { proc.kill('SIGTERM'); } catch { settle(); return; }
-        setTimeout(() => {
+        killProcessGroup(proc, 'SIGTERM');
+        killTimer = setTimeout(() => {
             if (!done) {
-                try { proc.kill('SIGKILL'); } catch { /* already exited */ }
+                killProcessGroup(proc, 'SIGKILL');
             }
-        }, 500).unref();
+        }, 500);
+        killTimer.unref();
     });
 }
 
@@ -100,7 +115,10 @@ export class XCTestController implements vscode.Disposable {
     private testTargets: TestTargetInfo[] = [];
     private coverageReport: XccovReport | undefined;
     private coverageResultPath: string | undefined;
+    private activeRuns = 0;
     private activeSpawns = 0;
+    private disposed = false;
+    private cancelEpoch = 0;
     private readonly activeRunCleanups = new Set<() => Promise<void>>();
     private source: LanguageTestsSource | undefined;
     private readonly queue = new DiscoveryQueue(() => this.discover(), () => this.source?.active() ?? false);
@@ -111,9 +129,9 @@ export class XCTestController implements vscode.Disposable {
     /** The test targets of each module, for the module an XCTest console line names; the scan takes the module for the target. */
     private targetsOfModule = new Map<string, string[]>();
 
-    /** True while a test build/run child process is alive. */
+    /** True while any test run or child process is active (including inter-phase setup). */
     get isBusy(): boolean {
-        return this.activeSpawns > 0;
+        return this.activeRuns > 0 || this.activeSpawns > 0;
     }
 
     constructor(
@@ -127,21 +145,21 @@ export class XCTestController implements vscode.Disposable {
         this.controller.createRunProfile(
             'Run',
             vscode.TestRunProfileKind.Run,
-            (request, token) => this.asRun(() => this.runHandler(request, token)),
+            (request, token) => this.asRun(token, (startEpoch) => this.runHandler(request, token, startEpoch)),
             true
         );
 
         this.controller.createRunProfile(
             'Debug',
             vscode.TestRunProfileKind.Debug,
-            (request, token) => this.asRun(() => this.debugHandler(request, token)),
+            (request, token) => this.asRun(token, (startEpoch) => this.debugHandler(request, token, startEpoch)),
             true
         );
 
         const coverageProfile = this.controller.createRunProfile(
             'Run with Coverage',
             vscode.TestRunProfileKind.Coverage,
-            (request, token) => this.asRun(() => this.runHandler(request, token, { coverage: true })),
+            (request, token) => this.asRun(token, (startEpoch) => this.runHandler(request, token, startEpoch, { coverage: true })),
             true
         );
         coverageProfile.loadDetailedCoverage = (_run, fileCoverage, _token) => {
@@ -176,12 +194,14 @@ export class XCTestController implements vscode.Disposable {
     }
 
     async cancelActiveRuns(): Promise<void> {
+        this.cancelEpoch += 1;
         const cleanups = [...this.activeRunCleanups];
         this.activeRunCleanups.clear();
         await Promise.allSettled(cleanups.map((cleanup) => cleanup()));
     }
 
     dispose(): void {
+        this.disposed = true;
         this.controller.dispose();
     }
 
@@ -259,15 +279,19 @@ export class XCTestController implements vscode.Disposable {
             return undefined;
         }
         const file = path.join(folder, 'results.stream');
+        return {
+            file,
+            bundle: bundleNamed ? undefined : this.nextTestResultBundlePath(config.schemeName),
+            dispose: () => fs.rmSync(folder, { recursive: true, force: true })
+        };
+    }
+
+    private nextTestResultBundlePath(schemeName: string): string {
         const now = new Date();
         const two = (value: number): string => String(value).padStart(2, '0');
         resultBundles += 1;
         const stamp = `${now.getFullYear()}.${two(now.getMonth() + 1)}.${two(now.getDate())}_${two(now.getHours())}-${two(now.getMinutes())}-${two(now.getSeconds())}-${String(now.getMilliseconds()).padStart(3, '0')}-${resultBundles}`;
-        return {
-            file,
-            bundle: bundleNamed ? undefined : testResultBundlePath(this.rootPath, config.schemeName, stamp),
-            dispose: () => fs.rmSync(folder, { recursive: true, force: true })
-        };
+        return testResultBundlePath(this.rootPath, schemeName, stamp);
     }
 
     /** Applies a run's decisions: the items it creates, the states it sets, the messages it adds, the output it writes. */
@@ -332,21 +356,30 @@ export class XCTestController implements vscode.Disposable {
     // ── Test execution ───────────────────────────────────────────
 
     /** A run of the user's, from its start to its end: no discovery replaces the tree it holds meanwhile. */
-    private async asRun(run: () => Promise<void>): Promise<void> {
+    private async asRun(token: vscode.CancellationToken, run: (startEpoch: number) => Promise<void>): Promise<void> {
+        const startEpoch = this.cancelEpoch;
+        if (token.isCancellationRequested || this.disposed) {
+            return;
+        }
+        this.activeRuns++;
         this.queue.runStarted();
         try {
-            await this.asUserActivity(run);
+            await this.asUserActivity(token, startEpoch, () => run(startEpoch));
         } finally {
             this.queue.runEnded();
+            this.activeRuns--;
         }
     }
 
     /** The whole run counts as one build of the user's: between its build and its test run no process of its own is alive. */
-    private async asUserActivity(run: () => Promise<void>): Promise<void> {
+    private async asUserActivity(token: vscode.CancellationToken, startEpoch: number, run: () => Promise<void>): Promise<void> {
         const bracket = this.userActivity?.begin();
         try {
             if (bracket?.ready) {
                 await bracket.ready;
+            }
+            if (token.isCancellationRequested || this.disposed || this.cancelEpoch !== startEpoch) {
+                return;
             }
             await run();
         } finally {
@@ -365,6 +398,7 @@ export class XCTestController implements vscode.Disposable {
     private async runHandler(
         request: vscode.TestRunRequest,
         token: vscode.CancellationToken,
+        startEpoch: number,
         options?: { coverage?: boolean }
     ): Promise<void> {
         const config = this.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
@@ -373,7 +407,13 @@ export class XCTestController implements vscode.Disposable {
             return;
         }
 
+        let runCancelled = false;
+        const isCancelled = (): boolean => token.isCancellationRequested || runCancelled || this.disposed || this.cancelEpoch !== startEpoch;
+
         await this.markDerivedDataWorkspace();
+        if (isCancelled()) {
+            return;
+        }
         const run = this.controller.createTestRun(request);
         const toolchain = currentXcodeToolchain();
         const session = startRun({
@@ -389,8 +429,15 @@ export class XCTestController implements vscode.Disposable {
             log: this.log,
         });
         let activeProc: cp.ChildProcess | undefined;
+        let activeStream: ResultStreamFile | undefined;
+        let stopStreamTimer: (() => void) | undefined;
         const cleanup = async (): Promise<void> => {
+            runCancelled = true;
+            stopStreamTimer?.();
+            stopStreamTimer = undefined;
             await killChildAndWait(activeProc);
+            activeStream?.dispose();
+            activeStream = undefined;
             await session.finish({
                 status: 'cancelled',
                 exitCode: 0,
@@ -415,28 +462,46 @@ export class XCTestController implements vscode.Disposable {
                 : [];
 
             const leafItems = this.collectLeafItems(itemsToRun);
+            if (isCancelled()) {
+                return;
+            }
             const coverageBundle = options?.coverage ? path.join(derivedDataPathForScheme(this.rootPath, config.schemeName), 'coverage.xcresult') : undefined;
             if (coverageBundle !== undefined) {
                 this.coverageResultPath = coverageBundle;
             }
             const stream = this.resultStreamFor(config, run, coverageBundle !== undefined);
+            activeStream = stream;
+            const fallbackBundle = coverageBundle === undefined && stream?.bundle === undefined
+                ? this.nextTestResultBundlePath(config.schemeName)
+                : undefined;
             const commandLine = testingViewCommandLine(config, this.rootPath, {
                 action: 'test',
                 include: includeFilters,
                 exclude: excludeFilters,
                 coverageBundle,
+                resultBundlePath: fallbackBundle,
                 resultStream: stream && { file: stream.file, bundle: stream.bundle },
             }, toolchain);
-            const { results, exitCode } = await this.executeAndParse(run, commandLine, token, stream, (chunk) => session.appendLog(chunk), (proc) => { activeProc = proc; });
+            const { results, exitCode } = await this.executeAndParse(
+                run,
+                commandLine,
+                token,
+                isCancelled,
+                stream,
+                (chunk) => session.appendLog(chunk),
+                (proc) => { activeProc = proc; },
+                (stop) => { stopStreamTimer = stop; }
+            );
+            activeStream = undefined;
 
-            const cancelled = token.isCancellationRequested;
+            const cancelled = isCancelled();
             this.settle(run, results, leafItems, cancelled);
 
             const summary = results.summary();
             const includeBuildDiagnostics = !cancelled && exitCode !== 0 && summary.failed === 0;
             let xcresult = undefined;
             if (includeBuildDiagnostics) {
-                const bundle = coverageBundle ?? stream?.bundle;
+                const bundle = coverageBundle ?? stream?.bundle ?? fallbackBundle;
                 if (bundle) {
                     xcresult = await readBuildResultBundle(bundle, this.log);
                 }
@@ -452,14 +517,18 @@ export class XCTestController implements vscode.Disposable {
                 ...(xcresult !== undefined ? { xcresult } : {}),
             });
 
-            if (options?.coverage) {
+            if (options?.coverage && !isCancelled()) {
                 await this.loadCoverageResults(run);
             }
         } finally {
+            stopStreamTimer?.();
+            stopStreamTimer = undefined;
+            activeStream?.dispose();
+            activeStream = undefined;
             this.activeRunCleanups.delete(cleanup);
             await session.finish({
-                status: token.isCancellationRequested ? 'cancelled' : 'failed',
-                exitCode: 1,
+                status: isCancelled() ? 'cancelled' : 'failed',
+                exitCode: isCancelled() ? 0 : 1,
                 passed: 0,
                 failed: 0,
                 skipped: 0,
@@ -472,7 +541,8 @@ export class XCTestController implements vscode.Disposable {
 
     private async debugHandler(
         request: vscode.TestRunRequest,
-        token: vscode.CancellationToken
+        token: vscode.CancellationToken,
+        startEpoch: number
     ): Promise<void> {
         const config = this.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
         if (!config) {
@@ -480,7 +550,13 @@ export class XCTestController implements vscode.Disposable {
             return;
         }
 
+        let runCancelled = false;
+        const isCancelled = (): boolean => token.isCancellationRequested || runCancelled || this.disposed || this.cancelEpoch !== startEpoch;
+
         await this.markDerivedDataWorkspace();
+        if (isCancelled()) {
+            return;
+        }
         const run = this.controller.createTestRun(request);
         const toolchain = currentXcodeToolchain();
         const session = startRun({
@@ -497,8 +573,18 @@ export class XCTestController implements vscode.Disposable {
         });
         let buildBundlePath: string | undefined;
         let activeProc: cp.ChildProcess | undefined;
+        let activeStream: ResultStreamFile | undefined;
+        let stopStreamTimer: (() => void) | undefined;
+        const attachAbort = new AbortController();
+        let sessionCapture: vscode.Disposable | undefined;
         const cleanup = async (): Promise<void> => {
+            runCancelled = true;
+            attachAbort.abort();
+            stopStreamTimer?.();
+            stopStreamTimer = undefined;
             await killChildAndWait(activeProc);
+            activeStream?.dispose();
+            activeStream = undefined;
             const bundle = buildBundlePath;
             buildBundlePath = undefined;
             await session.finish({
@@ -526,6 +612,10 @@ export class XCTestController implements vscode.Disposable {
                 ? request.exclude.map(item => item.id)
                 : [];
 
+            if (isCancelled()) {
+                return;
+            }
+
             // 1. Build for testing
             buildBundlePath = tryCreateTransientResultBundlePath(this.log);
             const buildForTestingCmd = testingViewCommandLine(config, this.rootPath, {
@@ -536,12 +626,20 @@ export class XCTestController implements vscode.Disposable {
             }, toolchain);
 
             run.appendOutput('Building for testing...\r\n');
-            this.activeSpawns++;
             const buildExitCode = await new Promise<number>((resolve) => {
+                if (isCancelled()) {
+                    resolve(0);
+                    return;
+                }
+                this.activeSpawns++;
                 let settled = false;
+                let killTimer: NodeJS.Timeout | undefined;
+                let buildCancel: vscode.Disposable | undefined;
                 const settle = (code: number) => {
                     if (settled) { return; }
                     settled = true;
+                    if (killTimer) { clearTimeout(killTimer); }
+                    buildCancel?.dispose();
                     activeProc = undefined;
                     this.activeSpawns--;
                     resolve(code);
@@ -549,6 +647,7 @@ export class XCTestController implements vscode.Disposable {
                 const proc = cp.spawn('/bin/zsh', ['-c', buildForTestingCmd], {
                     cwd: this.rootPath,
                     env: process.env,
+                    detached: true,
                 });
                 activeProc = proc;
                 proc.stdout?.on('data', (data: Buffer) => {
@@ -563,30 +662,35 @@ export class XCTestController implements vscode.Disposable {
                 });
                 proc.on('close', (code) => settle(code ?? 1));
                 proc.on('error', () => settle(1));
-                const buildCancel = token.onCancellationRequested(() => {
-                    try { proc.kill('SIGTERM'); } catch { /* already exited */ }
+                buildCancel = token.onCancellationRequested(() => {
+                    killProcessGroup(proc, 'SIGTERM');
+                    killTimer = setTimeout(() => {
+                        if (!settled) { killProcessGroup(proc, 'SIGKILL'); }
+                    }, 500);
+                    killTimer.unref();
                 });
-                proc.on('close', () => buildCancel.dispose());
             });
 
-            if (buildExitCode !== 0 || token.isCancellationRequested) {
-                run.appendOutput('\r\nBuild for testing failed.\r\n');
-                const leafItems = this.collectLeafItems(itemsToRun);
-                for (const item of leafItems) {
-                    run.errored(item, new vscode.TestMessage('Build for testing failed'));
+            const phase1Cancelled = isCancelled();
+            if (buildExitCode !== 0 || phase1Cancelled) {
+                if (!phase1Cancelled) {
+                    run.appendOutput('\r\nBuild for testing failed.\r\n');
+                    const leafItems = this.collectLeafItems(itemsToRun);
+                    for (const item of leafItems) {
+                        run.errored(item, new vscode.TestMessage('Build for testing failed'));
+                    }
                 }
-                const cancelled = token.isCancellationRequested;
                 const failedBundle = buildBundlePath;
                 buildBundlePath = undefined;
                 await session.finish({
-                    status: cancelled ? 'cancelled' : 'failed',
-                    exitCode: buildExitCode,
+                    status: phase1Cancelled ? 'cancelled' : 'failed',
+                    exitCode: phase1Cancelled ? 0 : buildExitCode,
                     passed: 0,
                     failed: 0,
                     skipped: 0,
                     failures: [],
                     tests: [],
-                    includeBuildDiagnostics: !cancelled,
+                    includeBuildDiagnostics: !phase1Cancelled,
                     resultBundlePath: failedBundle,
                 });
                 return;
@@ -597,14 +701,19 @@ export class XCTestController implements vscode.Disposable {
                 buildBundlePath = undefined;
                 await removeTransientResultBundle(doneBundle, this.log);
             }
+            if (isCancelled()) {
+                return;
+            }
 
             // 2. Boot simulator
             if (getDestinationType(config) === 'simulator') {
                 const udid = config.simulatorUdid || config.simulatorDevice;
                 try {
                     await execFile('xcrun', ['simctl', 'boot', udid]).catch(() => {});
+                    if (isCancelled()) { return; }
                     await revealSimulator(udid);
                 } catch { /* already booted, or no simulator app to show */ }
+                if (isCancelled()) { return; }
             }
 
             // 3. Start test-without-building AND attach debugger simultaneously
@@ -614,7 +723,6 @@ export class XCTestController implements vscode.Disposable {
             // host process, so `--name` would match the same app on another booted simulator.
             // Nothing suspends the test host (xcodebuild owns the launch), so poll for the
             // new pid and rely on XCTest init idling long enough for the attach to land.
-            const attachAbort = new AbortController();
             let attachDone: Promise<void> | undefined;
             // Capture the session this run's attach starts, so the post-test stop can
             // reap exactly that session — stopDebugging() with no argument stops ALL
@@ -622,7 +730,7 @@ export class XCTestController implements vscode.Disposable {
             // unrelated debugging.
             const testSessionName = `Debug Tests (${config.productName})`;
             let testSession: vscode.DebugSession | undefined;
-            const sessionCapture = vscode.debug.onDidStartDebugSession((started) => {
+            sessionCapture = vscode.debug.onDidStartDebugSession((started) => {
                 if (!testSession && started.name === testSessionName) {
                     testSession = started;
                 }
@@ -633,13 +741,14 @@ export class XCTestController implements vscode.Disposable {
                 const preLaunchPids = new Set(
                     (await listSimulatorAppProcesses(query)).map((p) => p.pid)
                 );
+                if (isCancelled()) { return; }
                 attachDone = (async () => {
                     // xcodebuild may stage for minutes before launching the host; the abort ends the poll as soon as tests finish.
                     const proc = await waitForNewSimulatorAppProcess(query, preLaunchPids, {
                         timeoutMs: 600000,
                         signal: attachAbort.signal,
                     });
-                    if (!proc || token.isCancellationRequested) { return; }
+                    if (!proc || isCancelled()) { return; }
                     const debugConfig: vscode.DebugConfiguration = {
                         type: 'lldb-dap',
                         request: 'attach',
@@ -653,7 +762,7 @@ export class XCTestController implements vscode.Disposable {
                         await vscode.debug.startDebugging(folder, debugConfig);
                     } catch { /* surfaced by VS Code; tests keep running undebugged */ }
                 })();
-            } else if (folder && getDestinationType(config) !== 'mac') {
+            } else if (folder && getDestinationType(config) !== 'mac' && !isCancelled()) {
                 // A host-side ps poll cannot see on-device processes, so devices keep the name+waitfor attach.
                 const debugConfig: vscode.DebugConfiguration = {
                     type: 'lldb-dap',
@@ -667,24 +776,46 @@ export class XCTestController implements vscode.Disposable {
                 vscode.debug.startDebugging(folder, debugConfig);
             }
 
+            if (isCancelled()) {
+                attachAbort.abort();
+                if (attachDone) { await attachDone; }
+                return;
+            }
+
             // Run test-without-building (this launches the app, the attach catches it). The stream's file is made only now,
             // so nothing awaited before the run can leave it behind.
             const leafItems = this.collectLeafItems(itemsToRun);
             const stream = this.resultStreamFor(config, run, false);
+            activeStream = stream;
+            const fallbackBundle = stream?.bundle === undefined
+                ? this.nextTestResultBundlePath(config.schemeName)
+                : undefined;
             const testCmd = testingViewCommandLine(config, this.rootPath, {
                 action: 'test-without-building',
                 include: includeFilters,
                 exclude: excludeFilters,
+                resultBundlePath: fallbackBundle,
                 resultStream: stream && { file: stream.file, bundle: stream.bundle },
             }, toolchain);
-            const { results, exitCode } = await this.executeAndParse(run, testCmd, token, stream, (chunk) => session.appendLog(chunk), (proc) => { activeProc = proc; });
+            const { results, exitCode } = await this.executeAndParse(
+                run,
+                testCmd,
+                token,
+                isCancelled,
+                stream,
+                (chunk) => session.appendLog(chunk),
+                (proc) => { activeProc = proc; },
+                (stop) => { stopStreamTimer = stop; }
+            );
+            activeStream = undefined;
 
             // Let an in-flight attach settle so the stop below sees a registered session.
             attachAbort.abort();
             if (attachDone) { await attachDone; }
             sessionCapture.dispose();
+            sessionCapture = undefined;
 
-            const cancelled = token.isCancellationRequested;
+            const cancelled = isCancelled();
             this.settle(run, results, leafItems, cancelled);
 
             // Stop exactly the session this run started, if any. mac runs (and runs
@@ -694,6 +825,14 @@ export class XCTestController implements vscode.Disposable {
             }
 
             const summary = results.summary();
+            const includeBuildDiagnostics = !cancelled && exitCode !== 0 && summary.failed === 0;
+            let xcresult = undefined;
+            if (includeBuildDiagnostics) {
+                const bundle = stream?.bundle ?? fallbackBundle;
+                if (bundle) {
+                    xcresult = await readBuildResultBundle(bundle, this.log);
+                }
+            }
             const status = cancelled
                 ? 'cancelled'
                 : (exitCode === 0 && summary.failed === 0 ? 'passed' : 'failed');
@@ -701,16 +840,24 @@ export class XCTestController implements vscode.Disposable {
                 status,
                 exitCode,
                 ...summary,
-                includeBuildDiagnostics: false,
+                includeBuildDiagnostics,
+                ...(xcresult !== undefined ? { xcresult } : {}),
             });
         } finally {
+            attachAbort.abort();
+            sessionCapture?.dispose();
+            sessionCapture = undefined;
+            stopStreamTimer?.();
+            stopStreamTimer = undefined;
+            activeStream?.dispose();
+            activeStream = undefined;
             this.activeRunCleanups.delete(cleanup);
             if (buildBundlePath) {
                 await removeTransientResultBundle(buildBundlePath, this.log);
             }
             await session.finish({
-                status: token.isCancellationRequested ? 'cancelled' : 'failed',
-                exitCode: 1,
+                status: isCancelled() ? 'cancelled' : 'failed',
+                exitCode: isCancelled() ? 0 : 1,
                 passed: 0,
                 failed: 0,
                 skipped: 0,
@@ -725,12 +872,18 @@ export class XCTestController implements vscode.Disposable {
         run: vscode.TestRun,
         commandLine: string,
         token: vscode.CancellationToken,
+        isCancelled: () => boolean,
         stream?: ResultStreamFile,
         onOutput?: (rawChunk: string) => void,
-        onProcess?: (proc: cp.ChildProcess | undefined) => void
+        onProcess?: (proc: cp.ChildProcess | undefined) => void,
+        onStreamTimer?: (stop: (() => void) | undefined) => void
     ): Promise<{ results: RunResults; exitCode: number }> {
-        this.activeSpawns++;
         const results = new RunResults(this.index.keys());
+        if (isCancelled()) {
+            stream?.dispose();
+            return Promise.resolve({ results, exitCode: 0 });
+        }
+        this.activeSpawns++;
         // The stream is read on from where the last read ended while the run goes, and once more when it has ended.
         const reader = new ResultStreamReader();
         let offset = 0;
@@ -755,15 +908,25 @@ export class XCTestController implements vscode.Disposable {
             }
         };
         const streamTimer = stream ? setInterval(readStream, STREAM_READ_MS) : undefined;
+        streamTimer?.unref();
+        const stopTimer = (): void => { if (streamTimer) { clearInterval(streamTimer); } };
+        onStreamTimer?.(stopTimer);
         return new Promise<{ results: RunResults; exitCode: number }>((resolve) => {
             const proc = cp.spawn('/bin/zsh', ['-c', commandLine], {
                 cwd: this.rootPath,
                 env: process.env,
+                detached: true,
             });
             onProcess?.(proc);
 
+            let killTimer: NodeJS.Timeout | undefined;
+            let finished = false;
             const cancelListener = token.onCancellationRequested(() => {
-                try { proc.kill('SIGTERM'); } catch { /* already exited */ }
+                killProcessGroup(proc, 'SIGTERM');
+                killTimer = setTimeout(() => {
+                    if (!finished) { killProcessGroup(proc, 'SIGKILL'); }
+                }, 500);
+                killTimer.unref();
             });
 
             let currentTestItem: vscode.TestItem | undefined;
@@ -783,23 +946,24 @@ export class XCTestController implements vscode.Disposable {
             proc.stdout?.on('data', handleData);
             proc.stderr?.on('data', handleData);
 
-            let finished = false;
             const done = (exitCode: number) => {
                 if (finished) { return; }
                 finished = true;
+                if (killTimer) { clearTimeout(killTimer); }
                 onProcess?.(undefined);
+                onStreamTimer?.(undefined);
                 this.activeSpawns--;
                 cancelListener.dispose();
                 if (buffer.length > 0) {
                     this.parseLine(run, buffer, results, currentTestItem);
                 }
-                if (streamTimer) { clearInterval(streamTimer); }
+                stopTimer();
                 readStream();
                 stream?.dispose();
                 resolve({ results, exitCode });
             };
 
-            proc.on('close', (code, signal) => done(signal === 'SIGTERM' && token.isCancellationRequested ? 0 : (code ?? 1)));
+            proc.on('close', (code, signal) => done((signal === 'SIGTERM' || signal === 'SIGKILL') && isCancelled() ? 0 : (code ?? 1)));
             proc.on('error', () => done(1));
         });
     }

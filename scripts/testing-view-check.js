@@ -573,6 +573,123 @@ function checkRuns() {
         'RunResults.summary() returns counts, 1-based failure lines, NSNotFound guard, and crash fallback',
         JSON.stringify({ passed: summary.passed, failed: summary.failed, skipped: summary.skipped, failLine: failEntry?.messages[0]?.line, badLine: badLineEntry?.messages[0]?.line })
     );
+
+    // Real raw.stream fed into RunResults([]) preserves issue-before-finished messages & 1-based lines (not 'Test failed').
+    const rawStreamBytes = fs.readFileSync(path.join(RUNS, 'raw.stream'));
+    const unlistedReader = new ResultStreamReader();
+    const unlistedRaw = new RunResults([], { defaultTarget: T });
+    for (const event of unlistedReader.push(rawStreamBytes)) {
+        unlistedRaw.stream(event);
+    }
+    unlistedRaw.end([], false);
+    const rawFailLine = lineOf('probe', 'RawTests.swift', '    #expect(Bool(false))');
+    const unlistedRawSummary = unlistedRaw.summary();
+    const unlistedFailsThenWaits = unlistedRawSummary.failures.find((f) => f.id === `${T}/failsThenWaits()`);
+    report(
+        unlistedFailsThenWaits !== undefined
+            && unlistedFailsThenWaits.messages.length === 1
+            && unlistedFailsThenWaits.messages[0].text !== 'Test failed'
+            && unlistedFailsThenWaits.messages[0].file?.endsWith('RawTests.swift')
+            && unlistedFailsThenWaits.messages[0].line === rawFailLine + 1,
+        'RunResults([]) buffers real raw.stream issue-before-finished for failsThenWaits() with file and 1-based line',
+        JSON.stringify(unlistedFailsThenWaits)
+    );
+
+    // Nested suite issue-before-finished in RunResults([]).
+    const nestedUnlisted = new RunResults([], { defaultTarget: T });
+    nestedUnlisted.stream({ kind: 'started', identifier: 'Outer/Inner/nestedFails()' });
+    const nestedIssueOut = nestedUnlisted.stream({ kind: 'issue', name: 'Inner/nestedFails()', message: 'nested expectation failed', file: '/check/N.swift', line: 14 });
+    nestedUnlisted.stream({ kind: 'finished', target: T, path: 'Outer/Inner/nestedFails()', status: 'Failure', durationMs: 4, args: undefined, iteration: 1, repeating: false });
+    nestedUnlisted.end([], false);
+    const nestedEntry = nestedUnlisted.summary().failures.find((f) => f.id === `${T}/Outer/Inner/nestedFails()`);
+    report(
+        nestedIssueOut.length === 0 && nestedEntry?.messages.length === 1
+            && nestedEntry.messages[0].text === 'nested expectation failed' && nestedEntry.messages[0].line === 15,
+        'RunResults([]) routes nested suite issue-before-finished to Outer/Inner/nestedFails()',
+        JSON.stringify({ nestedIssueOut, nestedEntry })
+    );
+
+    // Free function ping() vs suite method Net/ping(): exact path-after-target precedes suffix across all stores.
+    const freeVsSuitePending = new RunResults([], { defaultTarget: T });
+    freeVsSuitePending.stream({ kind: 'started', identifier: 'Net/ping()' });
+    freeVsSuitePending.stream({ kind: 'issue', name: 'Net/ping()', message: 'suite failed', file: '/check/P.swift', line: 4 });
+    freeVsSuitePending.stream({ kind: 'finished', target: T, path: 'Net/ping()', status: 'Failure', durationMs: 2, args: undefined, iteration: 1, repeating: false });
+    freeVsSuitePending.stream({ kind: 'started', identifier: 'ping()' });
+    freeVsSuitePending.stream({ kind: 'issue', name: 'ping()', message: 'free failed', file: '/check/P.swift', line: 19 });
+    freeVsSuitePending.stream({ kind: 'finished', target: T, path: 'ping()', status: 'Failure', durationMs: 3, args: undefined, iteration: 1, repeating: false });
+    freeVsSuitePending.end([], false);
+    const pendingSum = freeVsSuitePending.summary();
+    const pendingSuiteMsgs = pendingSum.failures.find((f) => f.id === `${T}/Net/ping()`)?.messages.map((m) => m.text);
+    const pendingFreeMsgs = pendingSum.failures.find((f) => f.id === `${T}/ping()`)?.messages.map((m) => m.text);
+    report(
+        JSON.stringify(pendingSuiteMsgs) === JSON.stringify(['suite failed'])
+            && JSON.stringify(pendingFreeMsgs) === JSON.stringify(['free failed']),
+        'already-failed T/Net/ping() in failedOrder does not steal concurrent pending free ping() issue',
+        JSON.stringify({ pendingSuiteMsgs, pendingFreeMsgs })
+    );
+
+    const freeVsSuiteListed = new RunResults([`${T}/Net/ping()`, `${T}/ping()`]);
+    freeVsSuiteListed.stream({ kind: 'started', identifier: 'Net/ping()' });
+    freeVsSuiteListed.stream({ kind: 'started', identifier: 'ping()' });
+    freeVsSuiteListed.stream({ kind: 'issue', name: 'Net/ping()', message: 'suite failed', file: '/check/P.swift', line: 4 });
+    freeVsSuiteListed.stream({ kind: 'finished', target: T, path: 'Net/ping()', status: 'Failure', durationMs: 2, args: undefined, iteration: 1, repeating: false });
+    freeVsSuiteListed.stream({ kind: 'issue', name: 'ping()', message: 'free failed', file: '/check/P.swift', line: 19 });
+    freeVsSuiteListed.stream({ kind: 'finished', target: T, path: 'ping()', status: 'Failure', durationMs: 3, args: undefined, iteration: 1, repeating: false });
+    freeVsSuiteListed.end([`${T}/Net/ping()`, `${T}/ping()`], false);
+    const listedSum = freeVsSuiteListed.summary();
+    const listedSuiteMsgs = listedSum.failures.find((f) => f.id === `${T}/Net/ping()`)?.messages.map((m) => m.text);
+    const listedFreeMsgs = listedSum.failures.find((f) => f.id === `${T}/ping()`)?.messages.map((m) => m.text);
+    report(
+        JSON.stringify(listedSuiteMsgs) === JSON.stringify(['suite failed'])
+            && JSON.stringify(listedFreeMsgs) === JSON.stringify(['free failed']),
+        'already-failed T/Net/ping() in failedOrder does not steal listed free T/ping() issue',
+        JSON.stringify({ listedSuiteMsgs, listedFreeMsgs })
+    );
+
+    // Concurrent pending Net/ping() and ping(): finishing Net/ping() must not drain ping()'s queued issue.
+    const bothPending = new RunResults([], { defaultTarget: T });
+    bothPending.stream({ kind: 'started', identifier: 'Net/ping()' });
+    bothPending.stream({ kind: 'started', identifier: 'ping()' });
+    bothPending.stream({ kind: 'issue', name: 'ping()', message: 'free only', file: '/check/P.swift', line: 22 });
+    bothPending.stream({ kind: 'finished', target: T, path: 'Net/ping()', status: 'Success', durationMs: 1, args: undefined, iteration: 1, repeating: false });
+    bothPending.stream({ kind: 'finished', target: T, path: 'ping()', status: 'Failure', durationMs: 2, args: undefined, iteration: 1, repeating: false });
+    bothPending.end([], false);
+    const bothSum = bothPending.summary();
+    report(
+        bothSum.passed === 1 && bothSum.failed === 1
+            && bothSum.failures[0]?.id === `${T}/ping()`
+            && bothSum.failures[0]?.messages[0]?.text === 'free only',
+        'concurrent pending Net/ping() finishing does not drain or steal free ping() issue',
+        JSON.stringify(bothSum)
+    );
+
+    // Mid-test Swift Testing crash in RunResults([]): records failure without root-level create decisions; cancelled skips.
+    const crashDefault = new RunResults([], { defaultTarget: T });
+    crashDefault.stream({ kind: 'started', identifier: 'Suite/crashed()' });
+    const crashDefaultDecisions = crashDefault.end([], false);
+    const crashDefaultSum = crashDefault.summary();
+    report(
+        crashDefaultDecisions.every((d) => d.kind !== 'create')
+            && crashDefaultSum.failed === 1
+            && crashDefaultSum.failures[0]?.id === `${T}/Suite/crashed()`
+            && /did not finish/.test(crashDefaultSum.failures[0]?.messages[0]?.text || ''),
+        'RunResults([], { defaultTarget }) records unfinished started test as failed without create decisions',
+        JSON.stringify({ kinds: crashDefaultDecisions.map((d) => d.kind), summary: crashDefaultSum })
+    );
+
+    const crashTargetless = new RunResults([]);
+    crashTargetless.stream({ kind: 'started', identifier: 'freeCrash()' });
+    const crashTargetlessDecisions = crashTargetless.end([], false);
+    report(
+        crashTargetlessDecisions.every((d) => d.kind !== 'create') && crashTargetless.counts().failed === 1,
+        'targetless RunResults([]) records mid-test crash in counts() without emitting create decisions',
+        JSON.stringify({ kinds: crashTargetlessDecisions.map((d) => d.kind), counts: crashTargetless.counts() })
+    );
+
+    const crashCancelled = new RunResults([], { defaultTarget: T });
+    crashCancelled.stream({ kind: 'started', identifier: 'Suite/interrupted()' });
+    crashCancelled.end([], true);
+    report(crashCancelled.counts().failed === 0, 'RunResults([]) cancelled run does not fail pending started tests', JSON.stringify(crashCancelled.counts()));
 }
 
 function checkScan() {

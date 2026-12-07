@@ -703,19 +703,12 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
                 const two = (value: number): string => String(value).padStart(2, '0');
                 testResultBundleSeq += 1;
                 const stamp = `${now.getFullYear()}.${two(now.getMonth() + 1)}.${two(now.getDate())}_${two(now.getHours())}-${two(now.getMinutes())}-${two(now.getSeconds())}-${String(now.getMilliseconds()).padStart(3, '0')}-${testResultBundleSeq}`;
-                let resultBundlePath: string | undefined;
-                const candidateBundle = testResultBundlePath(cwd, config.schemeName, stamp);
-                try {
-                    fs.mkdirSync(path.dirname(candidateBundle), { recursive: true });
-                    resultBundlePath = candidateBundle;
-                } catch (error) {
-                    const message = (error as { message?: string }).message || String(error);
-                    this.log(`[run-records] could not prepare Test result bundle directory (omitting -resultBundlePath): ${message}`);
-                }
+                // xcodebuild creates Logs/Test/ on demand; skipping eager mkdir avoids empty scheme folders on early cancel.
+                const resultBundlePath = testResultBundlePath(cwd, config.schemeName, stamp);
                 let streamDir: string | undefined;
                 let streamFile: string | undefined;
                 // xcodebuild rejects -resultStreamPath without -resultBundlePath.
-                if (resultBundlePath && resultStreamMeasured(toolchain) && getDestinationType(config) !== 'device') {
+                if (resultStreamMeasured(toolchain) && getDestinationType(config) !== 'device') {
                     try {
                         streamDir = fs.mkdtempSync(path.join(os.tmpdir(), TEST_STREAM_PREFIX));
                         const candidate = path.join(streamDir, 'results.stream');
@@ -750,7 +743,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
                     xcodeVersion: formatXcodeVersion(toolchain),
                     log: this.log,
                 });
-                const results = new RunResults([]);
+                const results = new RunResults([], { defaultTarget: config.targetName });
                 const reader = new ResultStreamReader();
                 let streamOffset = 0;
                 const readStream = (): void => {

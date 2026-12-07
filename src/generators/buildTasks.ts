@@ -267,7 +267,7 @@ export interface TestingViewRun {
     coverageBundle?: string;
     /** The result stream's file, and the bundle a run names for it when Coverage names none. */
     resultStream?: { file: string; bundle?: string };
-    /** Optional transient bundle for `build-for-testing` when neither `coverageBundle` nor `resultStream.bundle` is set. */
+    /** Optional bundle for `build-for-testing` or non-stream test runs when neither `coverageBundle` nor `resultStream.bundle` is set. */
     resultBundlePath?: string;
 }
 

@@ -21,6 +21,7 @@ const { pathToFileURL } = require('url');
 const REPO = path.resolve(__dirname, '..');
 const OUT = path.join(REPO, 'out');
 const { runSteps } = require('./lib/extension-harness.js');
+const { workspaceKey } = require(path.join(OUT, 'utils', 'coreDataCodegen.js'));
 
 const {
     MAX_LAUNCH_TAIL_LINES,
@@ -915,6 +916,28 @@ async function runTaskProviderChild(spec) {
         bundlesAfterFailTest,
     };
 
+    // 7e3. Test task with real Xcode 27.2 raw.stream (issue-before-finished): preserves failsThenWaits() message & 1-based line
+    process.env.MOCK_XB_MODE = 'raw-stream-test';
+    const rawStreamTask = provider.provideTasks().find((t) => t.name === 'Test');
+    const rawStreamDone = await runTask(rawStreamTask);
+    const afterRawStream = await readLatest(spec.workspace);
+    const rawSelected = await readSelected(spec.workspace);
+    results.testRawStream = {
+        code: rawStreamDone.code,
+        record: afterRawStream?.latest ? await readRec(afterRawStream.latest.recordPath) : null,
+        markdown: rawSelected ? fmtContext(rawSelected.record, { reason: rawSelected.reason }) : '',
+    };
+
+    // 7e4. Test task with mid-test Swift Testing crash (started without finished): records failed === 1 under targetName
+    process.env.MOCK_XB_MODE = 'crash-test-stream';
+    const crashStreamTask = provider.provideTasks().find((t) => t.name === 'Test');
+    const crashStreamDone = await runTask(crashStreamTask);
+    const afterCrashStream = await readLatest(spec.workspace);
+    results.testCrashStream = {
+        code: crashStreamDone.code,
+        record: afterCrashStream?.latest ? await readRec(afterCrashStream.latest.recordPath) : null,
+    };
+
     // 7f. Simulator Run and Debug + updateActiveLaunch({ pid }) + markActiveLaunchStopping() -> exit 0 to VS Code, 'cancelled' in record
     stateMap.set('buildTaskConfig', baseConfig);
     process.env.MOCK_XCRUN_MODE = 'launch-stop-nonzero';
@@ -1290,6 +1313,24 @@ if (mode === 'pass-test-stream') {
     console.log('** TEST SUCCEEDED **');
     process.exit(0);
 }
+if (mode === 'raw-stream-test') {
+    if (streamPath && process.env.MOCK_RAW_STREAM_FILE) {
+        fs.writeFileSync(streamPath, fs.readFileSync(process.env.MOCK_RAW_STREAM_FILE));
+    }
+    console.log('** TEST FAILED **');
+    process.exit(65);
+}
+if (mode === 'crash-test-stream') {
+    if (streamPath) {
+        const startedEv = JSON.stringify({
+            name: { _value: 'testStarted' },
+            structuredPayload: { testIdentifier: { identifier: { _value: 'Suite/crashedMidTest()' } } }
+        });
+        fs.appendFileSync(streamPath, startedEv + '\\n');
+    }
+    console.log('** TEST FAILED **');
+    process.exit(65);
+}
 process.exit(0);
 `, { mode: 0o755 });
 
@@ -1322,10 +1363,13 @@ if (mode === 'launch-fail-42') {
 process.exit(Number(process.env.MOCK_XCRUN_EXIT || '0'));
 `, { mode: 0o755 });
 
+    const rawStreamFixture = path.join(__dirname, 'fixtures', 'testing-view', 'runs', 'raw.stream');
+    const expectedRawFailLine = 16;
+
     const child = spawnSync(process.execPath, [__filename, '--task-provider-child', JSON.stringify({ workspace })], {
         encoding: 'utf8',
         timeout: 30000,
-        env: { ...process.env, HOME: fakeHome, TMPDIR: fakeTmp, PATH: `${fakeBin}:${process.env.PATH}` },
+        env: { ...process.env, HOME: fakeHome, TMPDIR: fakeTmp, PATH: `${fakeBin}:${process.env.PATH}`, MOCK_RAW_STREAM_FILE: rawStreamFixture },
     });
     if (child.status !== 0) {
         report(false, 'taskProvider child completed', `exit=${child.status} stderr=${(child.stderr || '').slice(0, 400)}`);
@@ -1358,6 +1402,26 @@ process.exit(Number(process.env.MOCK_XCRUN_EXIT || '0'));
         && r.testCompileFail.bundlesAfterFailTest.length === 2,
         'compile-failing Test task extracts buildErrors and keeps its .xcresult intact in DerivedData/Logs/Test',
         `errors=${r.testCompileFail.record?.test?.buildErrors?.length}, bundles=${r.testCompileFail.bundlesAfterFailTest.length}`);
+    const rawFailRec = r.testRawStream.record?.test?.failures?.find((f) => f.id === 'ProbeTests/failsThenWaits()');
+    report(
+        r.testRawStream.code === 65 && r.testRawStream.record?.status === 'failed'
+            && rawFailRec?.messages?.length === 1
+            && rawFailRec.messages[0].text !== 'Test failed'
+            && rawFailRec.messages[0].file?.endsWith('RawTests.swift')
+            && rawFailRec.messages[0].line === expectedRawFailLine
+            && r.testRawStream.markdown.includes(`RawTests.swift:${expectedRawFailLine}`),
+        'Test task with real raw.stream preserves failsThenWaits() issue-before-finished file, 1-based line, and Copy Failure Context',
+        JSON.stringify(rawFailRec)
+    );
+    const crashTestRec = r.testCrashStream.record?.test;
+    report(
+        r.testCrashStream.code === 65 && r.testCrashStream.record?.status === 'failed'
+            && crashTestRec?.failed === 1
+            && crashTestRec.failures?.[0]?.id === 'My App Tests/Suite/crashedMidTest()'
+            && /did not finish/.test(crashTestRec.failures?.[0]?.messages?.[0]?.text || ''),
+        'Test task records mid-test Swift Testing crash (started without finished) as failed under targetName',
+        JSON.stringify(crashTestRec)
+    );
     report(r.simStop.code === 0 && r.simStop.record?.kind === 'launch' && r.simStop.record.status === 'cancelled'
         && r.simStop.record.launch.pid === 5555 && r.simStop.record.bundleId === 'com.example.sim'
         && r.simStop.record.launch.tailLines.some((l) => l === 'App started on simulator'),
@@ -1611,6 +1675,222 @@ async function checkTestControllerIntegration(tmpRoot) {
             && leftover8d.length === 0,
         'Testing view Debug 2-phase run writes a single passing TestRunRecord and removes phase-1 transient bundle',
         rec8d?.test ? `newRecords=${jsonCountAfter - jsonCountBefore}, passed=${rec8d.test.passed}, leftover=${leftover8d.length}` : 'missing record'
+    );
+
+    const countProcessesByMarker = (marker) => {
+        const res = spawnSync('pgrep', ['-f', marker], { encoding: 'utf8' });
+        if (res.status !== 0 || !res.stdout) { return 0; }
+        return res.stdout.split('\n').filter(Boolean).map(Number).filter((id) => id !== process.pid && id !== process.ppid).length;
+    };
+
+    // 8e. Run profile deactivate({ asHost: true }) mid-run: records 'cancelled', does not pollute lastFailure, kills detached child process group, cleans stream dir
+    const runMarker8e = `vsxcode-u1-run-child-${process.pid}`;
+    const steps8e = runSteps({ root: ws, statePath }, [
+        { kind: 'activate', resolveTestsAfterMs: 0, untilLog: '\\[tests\\] the Testing view lists', quietMs: 200 },
+        { kind: 'tests', run: ['VSXcodeCheckTests'], noWait: true, quietMs: 150 },
+        { kind: 'wait', ms: 200, quietMs: 50 },
+        { kind: 'deactivate', asHost: true, quietMs: 300 },
+    ], {
+        environment: env,
+        languageClient: {
+            testRunOutput: {
+                lines: ["Test Case '-[VSXcodeCheckTests.KitTests testShout]' started."],
+                ms: 5000,
+                linesMs: 100,
+                childMarker: runMarker8e,
+                exitCode: 0,
+            },
+        },
+    });
+    const idx8e = await readLatestRunsIndex(ws, runsBase);
+    const rec8e = idx8e?.latest ? await readRunRecord(idx8e.latest.recordPath) : undefined;
+    const leftoverStream8e = fs.readdirSync(fakeTmp).filter((n) => n.startsWith('vsxcode-test-run-'));
+    const orphaned8e = countProcessesByMarker(runMarker8e);
+    const deactErrors8e = steps8e[3].events.filter((e) => e.type === 'rejection' || e.type === 'deactivate timeout');
+    report(
+        rec8e?.kind === 'test' && rec8e.status === 'cancelled'
+            && idx8e?.lastFailure === undefined
+            && orphaned8e === 0 && leftoverStream8e.length === 0 && deactErrors8e.length === 0,
+        'Testing view Run deactivate({ asHost: true }) records cancelled without polluting lastFailure, kills process group, and removes stream dir',
+        `status=${rec8e?.status}, lastFailure=${idx8e?.lastFailure?.id}, orphaned=${orphaned8e}, streams=${leftoverStream8e.length}, errors=${deactErrors8e.length}`
+    );
+
+    // 8f. Debug profile Phase 1 deactivate({ asHost: true }) mid-build: records 'cancelled', kills child group, cleans transient bundle, skips Phase 2
+    const dbgMarker8f = `vsxcode-u1-dbg-child-${process.pid}`;
+    const steps8f = runSteps({ root: ws, statePath }, [
+        { kind: 'activate', resolveTestsAfterMs: 0, untilLog: '\\[tests\\] the Testing view lists', quietMs: 200 },
+        { kind: 'tests', profile: 'Debug', run: ['VSXcodeCheckTests'], noWait: true, quietMs: 150 },
+        { kind: 'wait', ms: 200, quietMs: 50 },
+        { kind: 'deactivate', asHost: true, quietMs: 300 },
+    ], {
+        environment: env,
+        languageClient: {
+            buildForTestingOutput: { lines: ['Building phase 1...'], ms: 5000, childMarker: dbgMarker8f, exitCode: 0 },
+        },
+    });
+    const idx8f = await readLatestRunsIndex(ws, runsBase);
+    const rec8f = idx8f?.latest ? await readRunRecord(idx8f.latest.recordPath) : undefined;
+    const leftoverBft8f = fs.readdirSync(fakeTmp).filter((n) => n.startsWith(TRANSIENT_RESULT_PREFIX));
+    const orphaned8f = countProcessesByMarker(dbgMarker8f);
+    const phase2Spawned8f = steps8f.flatMap((s) => s.events).some((e) => e.type === 'shell' && /\btest-without-building\b/.test(e.commandLine || ''));
+    report(
+        rec8f?.kind === 'test' && rec8f.status === 'cancelled'
+            && idx8f?.lastFailure === undefined
+            && orphaned8f === 0 && leftoverBft8f.length === 0 && !phase2Spawned8f,
+        'Testing view Debug Phase 1 deactivate({ asHost: true }) records cancelled, kills child group, cleans transient bundle, and skips Phase 2',
+        `status=${rec8f?.status}, lastFailure=${idx8f?.lastFailure?.id}, orphaned=${orphaned8f}, leftover=${leftoverBft8f.length}, phase2=${phase2Spawned8f}`
+    );
+
+    // 8g. Debug profile inter-phase (simctl boot hold, activeSpawns === 0, activeRuns === 1):
+    // (a) Clean DerivedData sees isBusy === true and aborts; (b) deactivate({ asHost: true }) cancels cleanly and never spawns Phase 2 or creates stream dir.
+    const simStatePath = path.join(tmpRoot, 'tc-sim-state.json');
+    fs.writeFileSync(simStatePath, JSON.stringify({
+        buildTaskConfig: {
+            projectFile: 'VSXcodeCheck.xcodeproj',
+            schemeName: 'VSXcodeCheckMain',
+            targetName: 'VSXcodeCheckMain',
+            productName: 'VSXcodeCheckMain',
+            simulatorDevice: 'iPhone 16',
+            simulatorUdid: '00000000-0000-0000-0000-000000000001',
+            destinationType: 'simulator',
+            devBundleId: false,
+        },
+    }));
+    const plantedDdBuild = path.join(fakeHome, 'Library', 'Developer', 'VSCode', 'DerivedData', workspaceKey(ws), 'VSXcodeCheckMain', 'Build');
+    fs.mkdirSync(plantedDdBuild, { recursive: true });
+    const steps8g = runSteps({ root: ws, statePath: simStatePath }, [
+        { kind: 'activate', resolveTestsAfterMs: 0, untilLog: '\\[tests\\] the Testing view lists', quietMs: 150 },
+        { kind: 'tests', profile: 'Debug', run: ['VSXcodeCheckTests'], noWait: true, quietMs: 200 },
+        { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', quietMs: 100 },
+        { kind: 'deactivate', asHost: true, quietMs: 150 },
+        { kind: 'wait', ms: 900, quietMs: 100 },
+    ], {
+        environment: env,
+        languageClient: {
+            buildForTestingOutput: { lines: ['** TEST BUILD SUCCEEDED **'], exitCode: 0 },
+            testRunOutput: { lines: ['** TEST EXECUTE SUCCEEDED **'], ms: 200, linesMs: 100, exitCode: 0 },
+            interPhaseDelayMs: 800,
+            stubSimulatorUI: true,
+        },
+    });
+    const allEvents8g = steps8g.flatMap((s) => s.events);
+    const sawSimctlBoot8g = allEvents8g.some((e) => e.type === 'simctl boot');
+    const busyNotice8g = steps8g[2].events.some((e) => e.type === 'notice' && /Cannot clean DerivedData while a build, test run, or debug session is active/.test(e.message || ''));
+    const phase2Spawned8g = allEvents8g.some((e) => e.type === 'shell' && /\btest-without-building\b/.test(e.commandLine || ''));
+    const leftoverStream8g = fs.readdirSync(fakeTmp).filter((n) => n.startsWith('vsxcode-test-run-'));
+    const idx8g = await readLatestRunsIndex(ws, runsBase);
+    const rec8g = idx8g?.latest ? await readRunRecord(idx8g.latest.recordPath) : undefined;
+    report(
+        sawSimctlBoot8g && busyNotice8g && fs.existsSync(plantedDdBuild),
+        'XCTestController.isBusy stays true during Debug inter-phase gap and blocks Clean DerivedData',
+        `simctlBoot=${sawSimctlBoot8g}, busyNotice=${busyNotice8g}, ddExists=${fs.existsSync(plantedDdBuild)}`
+    );
+    report(
+        rec8g?.kind === 'test' && rec8g.status === 'cancelled'
+            && idx8g?.lastFailure === undefined
+            && !phase2Spawned8g && leftoverStream8g.length === 0,
+        'Testing view Debug inter-phase deactivate({ asHost: true }) cancels cleanly without spawning Phase 2 or leaking stream dirs',
+        `status=${rec8g?.status}, lastFailure=${idx8g?.lastFailure?.id}, phase2=${phase2Spawned8g}, streams=${leftoverStream8g.length}`
+    );
+
+    // 8h. Pre-cancelled token on Run and Debug spawns zero child processes and writes zero run records
+    const jsonCountBefore8h = fs.readdirSync(runsDir).filter((f) => f.endsWith('.json') && f !== 'latest.json' && f !== 'workspace.json').length;
+    const steps8h = runSteps({ root: ws, statePath }, [
+        { kind: 'activate', resolveTestsAfterMs: 0, untilLog: '\\[tests\\] the Testing view lists', quietMs: 150 },
+        { kind: 'tests', profile: 'Run', run: ['VSXcodeCheckTests'], preCancelled: true, quietMs: 100 },
+        { kind: 'tests', profile: 'Debug', run: ['VSXcodeCheckTests'], preCancelled: true, quietMs: 100 },
+    ], {
+        environment: env,
+        languageClient: {
+            buildForTestingOutput: { lines: ['should not run'], exitCode: 0 },
+            testRunOutput: { lines: ['should not run'], ms: 100, linesMs: 50, exitCode: 0 },
+        },
+    });
+    const shells8h = [...steps8h[1].events, ...steps8h[2].events].filter((e) => e.type === 'shell' && /\bxcodebuild\b/.test(e.commandLine || ''));
+    const jsonCountAfter8h = fs.readdirSync(runsDir).filter((f) => f.endsWith('.json') && f !== 'latest.json' && f !== 'workspace.json').length;
+    report(
+        shells8h.length === 0 && jsonCountAfter8h === jsonCountBefore8h,
+        'pre-cancelled Run and Debug tokens spawn zero child processes and write zero run records',
+        `shells=${shells8h.length}, newRecords=${jsonCountAfter8h - jsonCountBefore8h}`
+    );
+
+    // 8i. Debug profile Phase 2 runner/signing error (exit 65, 0 test failures, empty-of-errors stdout) reads xcresulttool diagnostics
+    const steps8i = runSteps({ root: ws, statePath }, [
+        { kind: 'activate', resolveTestsAfterMs: 0, untilLog: '\\[tests\\] the Testing view lists', quietMs: 150 },
+        { kind: 'tests', profile: 'Debug', run: ['VSXcodeCheckTests'], untilLog: '\\[tests\\] the run ended', quietMs: 200 },
+    ], {
+        environment: env,
+        languageClient: {
+            buildForTestingOutput: { lines: ['** TEST BUILD SUCCEEDED **'], exitCode: 0 },
+            testRunOutput: { lines: ['** TEST EXECUTE FAILED **'], ms: 150, linesMs: 60, exitCode: 65, createBundle: true },
+            xcresultJson: {
+                status: 'failed',
+                errorCount: 1,
+                warningCount: 0,
+                errors: [{ issueType: 'Test Runner Error', message: 'Runner launch failed on host', sourceURL: `${pathToFileURL(path.join(ws, 'Tests', 'KitTests.swift')).href}#StartingLineNumber=4` }],
+                warnings: [],
+            },
+        },
+    });
+    const xcEvents8i = steps8i.flatMap((s) => s.events).filter((e) => e.type === 'xcresulttool');
+    const idx8i = await readLatestRunsIndex(ws, runsBase);
+    const rec8i = idx8i?.latest ? await readRunRecord(idx8i.latest.recordPath) : undefined;
+    report(
+        xcEvents8i.length === 1 && rec8i?.kind === 'test' && rec8i.status === 'failed'
+            && rec8i.test.buildErrors?.length === 1
+            && rec8i.test.buildErrors[0].message === 'Runner launch failed on host'
+            && rec8i.test.buildErrors[0].issueType === 'Test Runner Error',
+        'Testing view Debug Phase 2 runner error invokes xcresulttool and populates xcresult-only buildErrors',
+        `xcCalls=${xcEvents8i.length}, buildErrors=${JSON.stringify(rec8i?.test?.buildErrors)}`
+    );
+
+    // 8j. Physical-device Run profile failure passes persistent -resultBundlePath under Logs/Test and reads xcresult-only diagnostics
+    const devStatePath = path.join(tmpRoot, 'tc-dev-state.json');
+    fs.writeFileSync(devStatePath, JSON.stringify({
+        buildTaskConfig: {
+            projectFile: 'VSXcodeCheck.xcodeproj',
+            schemeName: 'VSXcodeCheckMain',
+            targetName: 'VSXcodeCheckMain',
+            productName: 'VSXcodeCheckMain',
+            simulatorDevice: 'My iPhone',
+            simulatorUdid: '00008130-0011223344556677',
+            destinationType: 'device',
+            devBundleId: false,
+        },
+    }));
+    const steps8j = runSteps({ root: ws, statePath: devStatePath }, [
+        { kind: 'activate', resolveTestsAfterMs: 0, untilLog: '\\[tests\\] the Testing view lists', quietMs: 150 },
+        { kind: 'tests', profile: 'Run', run: ['VSXcodeCheckTests'], untilLog: '\\[tests\\] the run ended', quietMs: 200 },
+    ], {
+        environment: env,
+        languageClient: {
+            testRunOutput: { lines: ['** TEST FAILED **'], ms: 150, linesMs: 60, exitCode: 65, createBundle: true },
+            xcresultJson: {
+                status: 'failed',
+                errorCount: 1,
+                warningCount: 0,
+                errors: [{ issueType: 'Provisioning Error', message: 'Device profile expired', sourceURL: `${pathToFileURL(path.join(ws, 'Tests', 'KitTests.swift')).href}#StartingLineNumber=10` }],
+                warnings: [],
+            },
+        },
+    });
+    const events8j = steps8j.flatMap((s) => s.events);
+    const devShell8j = events8j.find((e) => e.type === 'shell' && /\bxcodebuild\b/.test(e.commandLine || ''));
+    const devBundlePath8j = (/-resultBundlePath '([^']+)'/.exec(devShell8j?.commandLine || '') || [])[1];
+    const xcEvents8j = events8j.filter((e) => e.type === 'xcresulttool');
+    const idx8j = await readLatestRunsIndex(ws, runsBase);
+    const rec8j = idx8j?.latest ? await readRunRecord(idx8j.latest.recordPath) : undefined;
+    report(
+        typeof devBundlePath8j === 'string' && devBundlePath8j.includes(path.join('VSXcodeCheckMain', 'Logs', 'Test', 'Test-VSXcodeCheckMain-'))
+            && !(devShell8j?.commandLine || '').includes('-resultStreamPath')
+            && fs.existsSync(devBundlePath8j)
+            && xcEvents8j.length === 1 && xcEvents8j[0].path === devBundlePath8j
+            && rec8j?.kind === 'test' && rec8j.status === 'failed'
+            && rec8j.test.buildErrors?.length === 1
+            && rec8j.test.buildErrors[0].message === 'Device profile expired'
+            && rec8j.test.buildErrors[0].issueType === 'Provisioning Error',
+        'physical-device Testing view Run passes persistent Logs/Test -resultBundlePath, keeps it on disk, and populates xcresult-only buildErrors',
+        `bundle=${devBundlePath8j}, kept=${devBundlePath8j ? fs.existsSync(devBundlePath8j) : false}, xcCalls=${xcEvents8j.length}, buildErrors=${JSON.stringify(rec8j?.test?.buildErrors)}`
     );
 }
 

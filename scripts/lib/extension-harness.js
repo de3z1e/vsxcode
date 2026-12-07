@@ -609,8 +609,13 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                 return spawnProcess.call(this, '/bin/sh', ['-c', script], ...rest);
             }
             if (answeredBuildForTesting && /\bxcodebuild\b/.test(line) && /\sbuild-for-testing(\s|$)/.test(line)) {
+                const ms = answeredBuildForTesting.ms || 0;
+                const waitCmd = answeredBuildForTesting.childMarker
+                    ? `${process.execPath} -e '/* ${answeredBuildForTesting.childMarker} */ setTimeout(() => {}, ${Math.max(100, ms)})'`
+                    : (ms > 0 ? `sleep ${(ms / 1000).toFixed(3)}` : undefined);
                 const script = [
                     ...(answeredBuildForTesting.lines || []).map((text) => `printf '%s\\n' '${text.replace(/'/g, "'\\''")}'`),
+                    ...(waitCmd ? [waitCmd] : []),
                     `exit ${answeredBuildForTesting.exitCode ?? 0}`
                 ].join('; ');
                 return spawnProcess.call(this, '/bin/sh', ['-c', script], ...rest);
@@ -621,9 +626,16 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                 const linesMs = Math.min(answeredTestRun.linesMs || answeredTestRun.ms, answeredTestRun.ms);
                 const pause = (linesMs / 1000 / Math.max(1, answeredTestRun.lines.length)).toFixed(3);
                 const remainder = ((answeredTestRun.ms - linesMs) / 1000).toFixed(3);
+                const bundlePath = (/-resultBundlePath '([^']+)'/.exec(line) || [])[1];
+                if (answeredTestRun.createBundle && bundlePath) {
+                    fs.mkdirSync(bundlePath, { recursive: true });
+                }
+                const holdCmd = answeredTestRun.childMarker
+                    ? `${process.execPath} -e '/* ${answeredTestRun.childMarker} */ setTimeout(() => {}, ${Math.max(100, answeredTestRun.ms)})'`
+                    : `sleep ${remainder}`;
                 const script = [
                     ...answeredTestRun.lines.map((line) => `printf '%s\\n' '${line.replace(/'/g, "'\\''")}'; sleep ${pause}`),
-                    `sleep ${remainder}`,
+                    holdCmd,
                     ...(answeredTestRun.exitCode !== undefined ? [`exit ${answeredTestRun.exitCode}`] : [])
                 ].join('; ');
                 // The recorded stream, written in steps over the run's time to the file the command names, as xcodebuild does.
@@ -649,6 +661,50 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
         }
         return spawnProcess.call(this, command, args, ...rest);
     };
+    if (languageClient && (languageClient.xcresultJson !== undefined || languageClient.interPhaseDelayMs !== undefined || languageClient.stubSimulatorUI)) {
+        const util = require('util');
+        const origExecFile = childProcess.execFile;
+        const origPromisified = origExecFile[util.promisify.custom] || util.promisify(origExecFile);
+        const matchIntercept = (file, args) => {
+            const list = Array.isArray(args) ? args : [];
+            if (languageClient.xcresultJson !== undefined && file === 'xcrun' && list[0] === 'xcresulttool') {
+                const pathIdx = list.indexOf('--path');
+                record('xcresulttool', { path: pathIdx >= 0 ? list[pathIdx + 1] : undefined });
+                return async () => ({ stdout: JSON.stringify(languageClient.xcresultJson), stderr: '' });
+            }
+            if (languageClient.interPhaseDelayMs !== undefined && file === 'xcrun' && list[0] === 'simctl' && list[1] === 'boot') {
+                record('simctl boot', { udid: list[2] });
+                return async () => {
+                    await new Promise((resolve) => setTimeout(resolve, languageClient.interPhaseDelayMs));
+                    return { stdout: '', stderr: '' };
+                };
+            }
+            if ((languageClient.interPhaseDelayMs !== undefined || languageClient.stubSimulatorUI) && (file === 'open' || file === 'ps')) {
+                return async () => ({ stdout: '', stderr: '' });
+            }
+            return undefined;
+        };
+        const stubExecFile = function (file, args, options, callback) {
+            let argList = args;
+            let cb = callback;
+            if (typeof args === 'function') { cb = args; argList = []; }
+            else if (typeof options === 'function') { cb = options; }
+            const handler = matchIntercept(file, argList);
+            if (!handler) {
+                return origExecFile.apply(this, arguments);
+            }
+            handler().then(
+                (res) => { if (typeof cb === 'function') { cb(null, res.stdout, res.stderr); } },
+                (err) => { if (typeof cb === 'function') { cb(err, '', ''); } }
+            );
+            return {};
+        };
+        stubExecFile[util.promisify.custom] = function (file, args, options) {
+            const handler = matchIntercept(file, args);
+            return handler ? handler() : origPromisified.call(this, file, args, options);
+        };
+        childProcess.execFile = stubExecFile;
+    }
 
     const context = {
         subscriptions: [],
@@ -852,8 +908,13 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
                     if (step.run) {
                         const profile = testController.profiles.get(step.profile || 'Run');
                         if (step.refreshAfterMs !== undefined) { setTimeout(refreshTests, step.refreshAfterMs); }
-                        await profile.handler({ include: step.run.map(testItem), exclude: undefined },
-                            { isCancellationRequested: false, onCancellationRequested: () => disposable });
+                        const token = { isCancellationRequested: Boolean(step.preCancelled), onCancellationRequested: () => disposable };
+                        const running = Promise.resolve(profile.handler({ include: step.run.map(testItem), exclude: undefined }, token));
+                        if (step.noWait) {
+                            running.then(() => record('tests run done', {}), (error) => record('tests run done', { error: String(error) }));
+                        } else {
+                            await running;
+                        }
                     }
                 }
                 if (step.untilLog) {

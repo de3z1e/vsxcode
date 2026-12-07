@@ -294,6 +294,23 @@ interface TestState {
     shown?: 'started' | Result;
 }
 
+function stripEmptyCall(value: string): string {
+    return value.endsWith('()') ? value.slice(0, -2) : value;
+}
+
+function pathAfterTarget(id: string): string | undefined {
+    const slash = id.indexOf('/');
+    return slash >= 0 ? id.slice(slash + 1) : undefined;
+}
+
+function sameTestPath(left: string, right: string): boolean {
+    return left === right || stripEmptyCall(left) === stripEmptyCall(right);
+}
+
+function endsWithPath(id: string, name: string): boolean {
+    return stripEmptyCall(id).endsWith(`/${stripEmptyCall(name)}`);
+}
+
 /**
  * One run's decisions from XCTest's console lines and the result stream. When some argument ran again after passing
  * (fixed iterations, until-failure) any failed iteration fails a test, else each argument's last iteration decides; VS
@@ -301,9 +318,13 @@ interface TestState {
  */
 export class RunResults {
     private readonly ids: Set<string>;
+    private readonly defaultTarget?: string;
     private readonly tests = new Map<string, TestState>();
-    /** Tests in the order a slot of theirs failed: an issue goes to the latest whose path ends with its name. */
+    /** Tests in the order a slot of theirs failed: exact path-after-target matches precede `/`-suffix matches. */
     private readonly failedOrder: string[] = [];
+    /** Unlisted stream `started` identifiers awaiting `finished`, and any `issue` messages buffered for them. */
+    private readonly pendingStarted = new Set<string>();
+    private readonly pendingIssues = new Map<string, RunMessage[]>();
     /** Console failure lines of the iteration under way, per `Module.Class/method`. */
     private readonly consoleDetails = new Map<string, RunMessage[]>();
     private readonly consoleIteration = new Map<string, number>();
@@ -312,8 +333,23 @@ export class RunResults {
     private repeatsAfterPass = false;
     private ended = false;
 
-    constructor(ids: Iterable<string>) {
+    constructor(ids: Iterable<string>, options?: { defaultTarget?: string }) {
         this.ids = new Set(ids);
+        this.defaultTarget = options?.defaultTarget;
+    }
+
+    private drainPending(path: string, target: TestState): void {
+        for (const pending of [...this.pendingStarted]) {
+            if (!sameTestPath(pending, path)) {
+                continue;
+            }
+            this.pendingStarted.delete(pending);
+            const queued = this.pendingIssues.get(pending);
+            if (queued) {
+                target.issueMessages.push(...queued);
+                this.pendingIssues.delete(pending);
+            }
+        }
     }
 
     private test(id: string): TestState {
@@ -516,6 +552,10 @@ export class RunResults {
             const iteration = parsed.iteration ?? 1;
             this.consoleIteration.set(id, iteration);
             const test = this.test(id);
+            const afterTarget = pathAfterTarget(id);
+            if (afterTarget !== undefined) {
+                this.drainPending(afterTarget, test);
+            }
             this.slot(test, '', iteration).started = true;
             this.noteRepeats(test.argumentsOf.get('')!);
             return { parsed, id, decisions: this.started(id) };
@@ -536,10 +576,25 @@ export class RunResults {
     stream(event: StreamEvent): RunDecision[] {
         switch (event.kind) {
             case 'started': {
-                const asGiven = `/${event.identifier}`;
-                const withoutCall = event.identifier.endsWith('()') ? `/${event.identifier.slice(0, -2)}` : undefined;
-                const matches = [...this.ids].filter((id) => id.endsWith(asGiven) || (withoutCall !== undefined && id.endsWith(withoutCall)));
-                return matches.length === 1 ? this.started(matches[0]) : [];
+                const exactId = (id: string): boolean => {
+                    const afterTarget = pathAfterTarget(id);
+                    return afterTarget !== undefined && sameTestPath(afterTarget, event.identifier);
+                };
+                const matches = [...this.ids].filter(exactId);
+                if (matches.length === 1) {
+                    return this.started(matches[0]);
+                }
+                if (matches.length > 1) {
+                    return [];
+                }
+                const existing = [...this.tests.keys()].filter(exactId);
+                if (existing.length === 1) {
+                    return this.started(existing[0]);
+                }
+                if (existing.length === 0) {
+                    this.pendingStarted.add(event.identifier);
+                }
+                return [];
             }
             case 'finished': {
                 const id = `${event.target}/${event.path}`;
@@ -548,6 +603,7 @@ export class RunResults {
                     this.repeating = true;
                 }
                 const test = this.test(id);
+                this.drainPending(event.path, test);
                 test.started = true;
                 if (event.args !== undefined) {
                     test.parameterized = true;
@@ -560,34 +616,55 @@ export class RunResults {
             }
             case 'issue': {
                 const message: RunMessage = { text: event.message, file: event.file, line: event.line };
-                const ends = (id: string): boolean => id.endsWith(`/${event.name}`)
-                    || (event.name.endsWith('()') && id.endsWith(`/${event.name.slice(0, -2)}`));
-                for (let index = this.failedOrder.length - 1; index >= 0; index--) {
-                    const id = this.failedOrder[index];
-                    if (ends(id)) {
-                        this.test(id).issueMessages.push(message);
-                        return this.show(id);
+                const exactId = (id: string): boolean => {
+                    const afterTarget = pathAfterTarget(id);
+                    return afterTarget !== undefined && sameTestPath(afterTarget, event.name);
+                };
+                const matchStores = (
+                    matchId: (id: string) => boolean,
+                    matchPending: (pending: string) => boolean
+                ): RunDecision[] | undefined => {
+                    for (let index = this.failedOrder.length - 1; index >= 0; index--) {
+                        const id = this.failedOrder[index];
+                        if (matchId(id)) {
+                            this.test(id).issueMessages.push(message);
+                            return this.show(id);
+                        }
                     }
-                }
-                // Its test has started and can still fail: no result yet, or another argument or iteration can still run.
-                let candidate: TestState | undefined;
-                for (const [id, test] of this.tests) {
-                    if (!ends(id) || !test.started) {
-                        continue;
+                    let candidate: TestState | undefined;
+                    for (const [id, test] of this.tests) {
+                        if (!matchId(id) || !test.started) {
+                            continue;
+                        }
+                        if (this.verdict(test, false) === undefined) {
+                            test.issueMessages.push(message);
+                            return [];
+                        }
+                        if (test.parameterized || this.repeating) {
+                            candidate = test;
+                        }
                     }
-                    if (this.verdict(test, false) === undefined) {
-                        test.issueMessages.push(message);
+                    if (candidate) {
+                        candidate.issueMessages.push(message);
                         return [];
                     }
-                    if (test.parameterized || this.repeating) {
-                        candidate = test;
+                    const pendingList = [...this.pendingStarted];
+                    for (let index = pendingList.length - 1; index >= 0; index--) {
+                        const pending = pendingList[index];
+                        if (matchPending(pending)) {
+                            const queued = this.pendingIssues.get(pending) ?? [];
+                            queued.push(message);
+                            this.pendingIssues.set(pending, queued);
+                            return [];
+                        }
                     }
-                }
-                if (candidate) {
-                    candidate.issueMessages.push(message);
-                    return [];
-                }
-                return [{ kind: 'output', text: `${event.name}: ${event.message}` }];
+                    return undefined;
+                };
+                // Exact path-after-target precedes `/`-suffix so a free function never loses issues to a suite method.
+                const matched =
+                    matchStores(exactId, (pending) => sameTestPath(pending, event.name))
+                    ?? matchStores((id) => endsWithPath(id, event.name), (pending) => endsWithPath(pending, event.name));
+                return matched ?? [{ kind: 'output', text: `${event.name}: ${event.message}` }];
             }
         }
     }
@@ -610,6 +687,25 @@ export class RunResults {
                 }
             }
         }
+        for (const pending of this.pendingStarted) {
+            const covered = [...this.tests.keys()].some((id) => {
+                const afterTarget = pathAfterTarget(id);
+                return afterTarget !== undefined && sameTestPath(afterTarget, pending);
+            });
+            if (covered || cancelled) {
+                continue;
+            }
+            const id = this.defaultTarget ? `${this.defaultTarget}/${pending}` : pending;
+            const test = this.test(id);
+            test.started = true;
+            const queued = this.pendingIssues.get(pending);
+            if (queued) {
+                test.issueMessages.push(...queued);
+            }
+            decisions.push(...this.give(id, test, 'failed', true));
+        }
+        this.pendingStarted.clear();
+        this.pendingIssues.clear();
         for (const id of leaves) {
             const test = this.test(id);
             if (test.shown === undefined || test.shown === 'started') {
