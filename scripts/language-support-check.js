@@ -25,10 +25,10 @@
  * reach Package.swift as before.
  *
  * The folders of workspaces no longer opened, under a temp home, so that none of the user's is touched: of
- * trees planted under ~/Library/Developer/VSCode/Index, DerivedSources and DerivedData, those whose marker is older than
+ * trees planted under ~/Library/Developer/VSCode/Index, DerivedSources, DerivedData and Runs, those whose marker is older than
  * 30 days and whose writer is gone are removed once per window and every other one (including unmarked legacy DerivedData
  * folders) stays; a window in package mode removes nothing; and a window refreshes its Core Data and existing DerivedData
- * markers when it starts. The check's other cases run under the real home, where the same pass runs: the check says at its
+ * and Runs markers when it starts (including SwiftPM-kept workspaces). The check's other cases run under the real home, where the same pass runs: the check says at its
  * end how many folders it removed there.
  *
  * The editor's builds, and what VSXcode keeps of the compiler arguments Xcode prints, are checked on a temp copy of
@@ -252,7 +252,7 @@ const runSteps = (workspace, steps, options = {}) => {
     if (!(options.environment && options.environment.HOME)) {
         for (const result of results) {
             for (const line of result.log || []) {
-                const removed = /\[workspace-trees\] removed the editor's folders of (\d+) workspace/.exec(line);
+                const removed = /\[workspace-trees\] removed (\d+) unused tree\(s\) for (\d+) workspace\(s\)/.exec(line);
                 if (removed) { removedUnderTheRealHome += Number(removed[1]); }
             }
         }
@@ -1107,6 +1107,11 @@ function cleanDerivedData() {
     report(!fs.existsSync(sentinel) && !fs.existsSync(built) && fs.existsSync(schemeFolder), "the editor's pick removes the editor's build folder and index and leaves the user's build folder");
     report(/The editor builds and indexes again\. Your own build folders stay\./.test(confirmation(results[1])), 'its confirmation says what follows and what stays', confirmation(results[1]).slice(0, 200));
     report(same(stopsAndStarts(results[1]), ['stop', 'starting', 'started']), 'between one stop of the language support and one new start', events(results[1]).map((event) => event.what).join(', '));
+    report(
+        (results[1].log || []).some((line) => line.includes("[clean-derived-data] removed the editor's build folder and index") && !line.includes('0 scheme tree')),
+        "the editor's clean logs only what it removed (no '0 scheme tree(s)')",
+        (results[1].log || []).filter((line) => line.includes('[clean-derived-data]')).join(' | ')
+    );
 
     // In package mode, where VSXcode's manifest is in the folder: a tree an earlier in-memory window left is offered too.
     ({ workspace, sentinel, built, wsDerived, schemeFolder } = prepare());
@@ -1164,6 +1169,27 @@ function cleanDerivedData() {
     fs.rmSync(unmarkedWorkspaceDir, { recursive: true, force: true });
     fs.rmSync(unrelatedDir, { recursive: true, force: true });
 
+    // Pre-4.1.0 folders that failed during SPM resolution (holding only SourcePackages/ or Index.noindex/) are positively detected, while unmarked 4.1.0 workspace dirs remain spared.
+    const legacySpm = path.join(ddBase, 'LegacySpmScheme');
+    const legacyIdx = path.join(ddBase, 'LegacyIndexScheme');
+    const unmarkedSpmWs = path.join(ddBase, 'UnmarkedSpm-abcdef012345');
+    fs.mkdirSync(path.join(legacySpm, 'SourcePackages'), { recursive: true });
+    fs.mkdirSync(path.join(legacyIdx, 'Index.noindex'), { recursive: true });
+    fs.mkdirSync(path.join(unmarkedSpmWs, 'SomeScheme', 'SourcePackages'), { recursive: true });
+    const spmLegacyRes = runInHome(workspace, [
+        { kind: 'activate' },
+        {
+            kind: 'command',
+            id: 'vsxcode.sidebar.cleanDerivedData',
+            inputs: ['Clean Legacy Build Folders (2)'],
+            answers: [{ answer: 'Delete', when: '2 legacy build folders ("LegacyIndexScheme", "LegacySpmScheme")' }],
+        }
+    ]);
+    noCrash(spmLegacyRes, 'clean, SourcePackages and Index.noindex legacy folders');
+    report(!fs.existsSync(legacySpm) && !fs.existsSync(legacyIdx) && fs.existsSync(unmarkedSpmWs),
+        'SourcePackages and Index.noindex legacy roots are cleaned while unmarked 4.1.0 workspace dirs stay untouched');
+    fs.rmSync(unmarkedSpmWs, { recursive: true, force: true });
+
     // More than 5 legacy folders: confirmation lists the first 5 sorted names plus ", and N more".
     const manyLegacy = ['Legacy06', 'Legacy02', 'Legacy05', 'Legacy01', 'Legacy04', 'Legacy03'].map((name) => {
         const dir = path.join(ddBase, name);
@@ -1216,6 +1242,19 @@ function cleanDerivedData() {
         && !fs.existsSync(legacySolo) && fs.existsSync(onlyCodegenDir),
         'legacy folders never hide Clean Core Data Codegen, and cleaning them leaves the codegen tree alone',
         offered(legacyOnlyRes[1]).join(' | '));
+    const staleCodegenMarker = path.join(onlyCodegenDir, 'stale-marker.txt');
+    fs.writeFileSync(staleCodegenMarker, 'stale');
+    const cleanCodegenRes = runSteps(onlyCodegenAndLegacy, [
+        { kind: 'activate' },
+        { kind: 'command', id: 'vsxcode.sidebar.cleanDerivedData', answers: [{ answer: 'Delete', when: 'Core Data codegen' }] }
+    ], { environment: { HOME: home } });
+    noCrash(cleanCodegenRes, 'clean, codegen alone in package mode');
+    report(
+        !fs.existsSync(staleCodegenMarker) && fs.existsSync(onlyCodegenDir)
+            && (cleanCodegenRes[1].log || []).some((line) => line.includes('[clean-derived-data] removed the Core Data codegen tree') && !line.includes('0 scheme tree')),
+        "Clean Core Data Codegen wipes and regenerates the codegen tree and logs only what it removed (no '0 scheme tree(s)')",
+        (cleanCodegenRes[1].log || []).filter((line) => line.includes('[clean-derived-data]')).join(' | ')
+    );
     // With nothing of this workspace at all (no scheme folder, no index, no codegen), a lone legacy folder is still cleanable (not reported as already clean).
     const loneLegacy = path.join(ddBase, 'LoneLegacyScheme');
     fs.mkdirSync(path.join(loneLegacy, 'ModuleCache.noindex'), { recursive: true });
@@ -3059,8 +3098,14 @@ function unusedTrees() {
     report(fs.lstatSync(path.join(index, path.basename(linked))).isSymbolicLink(), 'and so does the link');
     report(!fs.existsSync(leftover), 'a folder that a pass left behind is removed');
     const said = (open.log || []).filter((line) => line.includes('[workspace-trees]'));
-    report(said.length === 1 && /of 5 workspace\(s\)/.test(said[0]) && goes.every(([, tree]) => said[0].includes(path.basename(tree))),
-        'the log names the five trees that went, once', said.map((line) => line.replace(/^\[[^\]]*\] /, '').slice(0, 90)).join(' | '));
+    const uniqueGone = [...new Set(goes.map(([, tree]) => path.basename(tree)))];
+    report(
+        said.length === 1
+            && /removed 5 unused tree\(s\) for 2 workspace\(s\)/.test(said[0])
+            && uniqueGone.every((key) => said[0].split(key).length - 1 === 1),
+        'the log reports 5 unused trees across 2 unique workspaces, naming each workspace once',
+        said.map((line) => line.replace(/^\[[^\]]*\] /, '').slice(0, 120)).join(' | ')
+    );
     let ownMarker = {};
     try { ownMarker = JSON.parse(fs.readFileSync(path.join(index, workspaceKey(workspace.root), 'workspace.json'), 'utf8')); } catch { /* reported below */ }
     report(ownMarker.workspacePath === workspace.root && Number.isInteger(ownMarker.pid) && ownMarker.pid > 0 && ownMarker.pid !== process.pid,
@@ -3130,6 +3175,57 @@ function unusedTrees() {
             `opening a workspace in ${modeLabel} refreshes a 31-day-old Runs marker without running a build`,
             `the marker is ${(runsAgeMs / DAY).toFixed(1)} day(s) old`);
     }
+
+    // SwiftPM-kept workspaces also refresh existing DerivedData and Runs markers without writing inside the workspace or creating missing dirs.
+    const makeSwiftPMWorkspace = () => {
+        const spmRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-language-support-')));
+        const spmWs = { root: spmRoot, statePath: path.join(spmRoot, '..', `${path.basename(spmRoot)}-state.json`) };
+        workspaces.push(spmWs);
+        fs.mkdirSync(path.join(spmRoot, 'SampleKit.xcodeproj'), { recursive: true });
+        fs.mkdirSync(path.join(spmRoot, 'Sources', 'SampleKit'), { recursive: true });
+        fs.writeFileSync(path.join(spmRoot, 'SampleKit.xcodeproj', 'project.xcproj'),
+            fs.readFileSync(path.join(__dirname, 'fixtures', 'xcproj', 'generated-ids.xcproj.txt'), 'utf8'));
+        fs.writeFileSync(path.join(spmRoot, 'Sources', 'SampleKit', 'SampleKit.swift'), 'public struct SampleKit {}\n');
+        fs.writeFileSync(path.join(spmRoot, 'Package.swift'),
+            '// swift-tools-version:5.9\nimport PackageDescription\n\nlet package = Package(name: "SampleKit", targets: [.target(name: "SampleKit")])\n');
+        fs.writeFileSync(spmWs.statePath, JSON.stringify({ swiftPMProjectChoices: { 'SampleKit.xcodeproj': 'keep' } }));
+        return spmWs;
+    };
+    const spmWs = makeSwiftPMWorkspace();
+    const spmDdTree = path.join(derived, workspaceKey(spmWs.root));
+    const spmDdMarker = path.join(spmDdTree, 'workspace.json');
+    fs.mkdirSync(path.join(spmDdTree, 'SampleKit'), { recursive: true });
+    fs.writeFileSync(spmDdMarker, JSON.stringify({ workspacePath: spmWs.root, pid: ended }));
+    dated(spmDdMarker, 31);
+    const spmRunsTree = path.join(runs, workspaceKey(spmWs.root));
+    const spmRunsMarker = path.join(spmRunsTree, 'workspace.json');
+    fs.mkdirSync(spmRunsTree, { recursive: true });
+    fs.writeFileSync(spmRunsMarker, JSON.stringify({ workspacePath: spmWs.root, pid: ended }));
+    dated(spmRunsMarker, 31);
+    const [spmReopened] = runSteps(spmWs, [{ kind: 'activate' }], underHome);
+    noCrash([spmReopened], 'unused trees, SwiftPM-kept marker refresh');
+    let spmDdAfter = {};
+    try { spmDdAfter = JSON.parse(fs.readFileSync(spmDdMarker, 'utf8')); } catch { /* reported below */ }
+    let spmRunsAfter = {};
+    try { spmRunsAfter = JSON.parse(fs.readFileSync(spmRunsMarker, 'utf8')); } catch { /* reported below */ }
+    const spmDdAgeMs = Date.now() - fs.statSync(spmDdMarker).mtimeMs;
+    const spmRunsAgeMs = Date.now() - fs.statSync(spmRunsMarker).mtimeMs;
+    report(
+        spmDdAgeMs < 10 * 60 * 1000 && spmDdAfter.workspacePath === spmWs.root && Number.isInteger(spmDdAfter.pid) && spmDdAfter.pid !== ended
+            && spmRunsAgeMs < 10 * 60 * 1000 && spmRunsAfter.workspacePath === spmWs.root && Number.isInteger(spmRunsAfter.pid) && spmRunsAfter.pid !== ended
+            && written([spmReopened], []).length === 0,
+        'opening a SwiftPM-kept workspace refreshes existing 31-day-old DerivedData and Runs markers without writing inside the workspace',
+        `ddAge=${(spmDdAgeMs / DAY).toFixed(1)}d, runsAge=${(spmRunsAgeMs / DAY).toFixed(1)}d, written=${written([spmReopened], []).join(', ')}`
+    );
+    const spmCleanWs = makeSwiftPMWorkspace();
+    const [spmCleanOpen] = runSteps(spmCleanWs, [{ kind: 'activate' }], underHome);
+    noCrash([spmCleanOpen], 'unused trees, SwiftPM-kept without existing dirs');
+    report(
+        !fs.existsSync(path.join(derived, workspaceKey(spmCleanWs.root)))
+            && !fs.existsSync(path.join(runs, workspaceKey(spmCleanWs.root)))
+            && written([spmCleanOpen], []).length === 0,
+        'opening a SwiftPM-kept workspace without existing DerivedData or Runs dirs creates neither directory'
+    );
 }
 
 function main() {

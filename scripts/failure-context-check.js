@@ -89,9 +89,11 @@ function checkManifest() {
     const cmds = pkg.contributes?.commands || [];
     const copyFailureCmd = cmds.find((c) => c.command === 'vsxcode.copyFailureContext');
     report(
-        copyFailureCmd && copyFailureCmd.title === 'VSXcode: Copy Failure Context for AI Agent',
-        'contributes vsxcode.copyFailureContext command with expected title',
-        copyFailureCmd ? copyFailureCmd.title : 'missing'
+        copyFailureCmd
+            && copyFailureCmd.title === 'VSXcode: Copy Failure Context for AI Agent'
+            && copyFailureCmd.shortTitle === 'Copy Failure Context for AI Agent',
+        'contributes vsxcode.copyFailureContext command with expected title and shortTitle',
+        copyFailureCmd ? `title=${copyFailureCmd.title}, shortTitle=${copyFailureCmd.shortTitle}` : 'missing'
     );
     const copyPromptCmd = cmds.find((c) => c.command === 'vsxcode.sidebar.copyAgentPrompt');
     report(Boolean(copyPromptCmd), 'preserves vsxcode.sidebar.copyAgentPrompt command');

@@ -60,7 +60,7 @@ const FIXTURE = path.join(__dirname, 'fixtures', 'pbxproj', 'xcode27-swiftui.txt
 /** The fixture's project needs the iOS 27 SDK. */
 const FIXTURE_MIN_XCODE_MAJOR = 27;
 
-const { builtAppPath, configurationForProject, derivedDataPathForScheme, derivedDataWorkspacePath, productDirForDestination, schemeFolderName, xcodebuildDestinationArgs } = require(path.join(OUT, 'utils/destination.js'));
+const { builtAppPath, configurationForProject, decodeSchemeFolderName, derivedDataPathForScheme, derivedDataWorkspacePath, productDirForDestination, schemeFolderName, xcodebuildDestinationArgs } = require(path.join(OUT, 'utils/destination.js'));
 const { workspaceKey } = require(path.join(OUT, 'utils/coreDataCodegen.js'));
 const tasks = require(path.join(OUT, 'generators/buildTasks.js'));
 const { currentXcodeToolchain } = require(path.join(OUT, 'utils/xcodeToolchain.js'));
@@ -129,6 +129,25 @@ function checkShape() {
     const wsB = derivedDataPathForScheme('/tmp/worktree-b', 'My/App');
     report(wsA !== wsB && path.dirname(wsA) === derivedDataWorkspacePath('/tmp/worktree-a') && path.basename(wsA) === schemeFolderName('My/App') && path.basename(wsA) === 'My%2FApp',
         'DerivedData is keyed by workspace and scheme folder, with `/` encoded as %2F', `${wsA} vs ${wsB}`);
+    const wsRoot = derivedDataWorkspacePath('/tmp/worktree-a');
+    const trickySchemes = ['.', '..', '%2E', '%2E%2E', 'Foo/Bar', 'Foo%2FBar', 'Foo%25Bar', '100% Real/App', 'My/App'];
+    const encodedSchemes = trickySchemes.map((s) => schemeFolderName(s));
+    const uniqueEncoded = new Set(encodedSchemes);
+    const allSafe = trickySchemes.every((s, idx) => {
+        const enc = encodedSchemes[idx];
+        const full = derivedDataPathForScheme('/tmp/worktree-a', s);
+        return enc !== '' && enc !== '.' && enc !== '..' && !enc.includes('/')
+            && path.dirname(full) === wsRoot
+            && decodeSchemeFolderName(enc) === s;
+    });
+    const emptyFolder = schemeFolderName('');
+    const emptyFull = derivedDataPathForScheme('/tmp/worktree-a', '');
+    report(
+        uniqueEncoded.size === trickySchemes.length && allSafe
+            && emptyFolder === '_' && path.dirname(emptyFull) === wsRoot,
+        'schemeFolderName is collision-free, traversal-safe (`.`, `..`, `%`, `/`, empty), and round-trips via decodeSchemeFolderName',
+        JSON.stringify(trickySchemes.map((s, idx) => `${s}->${encodedSchemes[idx]}->${decodeSchemeFolderName(encodedSchemes[idx])}`))
+    );
 }
 
 /** What zsh (`-f`, this process's HOME) makes of one word: `print -r --` prints it as the command would receive it. */

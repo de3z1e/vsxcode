@@ -150,7 +150,8 @@ export async function removeUnusedWorkspaceTrees({ bases, ownKey, log }: UnusedT
         }
     }
     if (removed.length > 0) {
-        log(`[workspace-trees] removed the editor's folders of ${removed.length} workspace(s) no window has opened for 30 days: ${removed.join(', ')}`);
+        const uniqueRemoved = [...new Set(removed)];
+        log(`[workspace-trees] removed ${removed.length} unused tree(s) for ${uniqueRemoved.length} workspace(s) no window has opened for 30 days: ${uniqueRemoved.join(', ')}`);
     }
     return removed;
 }

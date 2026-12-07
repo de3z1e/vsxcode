@@ -194,7 +194,7 @@ export class TaskTerminal implements vscode.Pseudoterminal {
         } else {
             this.killed = true;
         }
-        if (this.process?.pid) {
+        if (!this.settled && this.process?.pid) {
             try { process.kill(-this.process.pid, 'SIGTERM'); } catch { /* already exited */ }
             // SIGKILL fallback: simctl --console-pty busy-loops when the simulator
             // dies and ignores SIGTERM, so force-kill after a short grace period.
@@ -807,9 +807,10 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
                     return `${config.targetName}/${parts[parts.length - 1]}/${method}`;
                 };
                 let lineBuffer = '';
-                const cmdOptions = resultBundlePath
-                    ? { resultBundlePath, ...(streamFile ? { resultStreamPath: streamFile } : {}) }
-                    : undefined;
+                const cmdOptions = {
+                    resultBundlePath,
+                    ...(streamFile ? { resultStreamPath: streamFile } : {}),
+                };
 
                 let terminal!: TaskTerminal;
                 const cleanup = async (): Promise<void> => {

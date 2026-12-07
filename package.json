@@ -192,7 +192,8 @@
             },
             {
                 "command": "vsxcode.copyFailureContext",
-                "title": "VSXcode: Copy Failure Context for AI Agent"
+                "title": "VSXcode: Copy Failure Context for AI Agent",
+                "shortTitle": "Copy Failure Context for AI Agent"
             }
         ],
         "menus": {

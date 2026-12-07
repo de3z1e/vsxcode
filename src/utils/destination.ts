@@ -6,7 +6,7 @@ import { workspaceKey } from './coreDataCodegen';
 
 const DERIVED_DATA_SEGMENTS = ['Library', 'Developer', 'VSCode', 'DerivedData'];
 const INDEX_SEGMENTS = ['Library', 'Developer', 'VSCode', 'Index'];
-const LEGACY_DERIVED_DATA_DIRS = new Set(['Build', 'Logs', 'ModuleCache.noindex']);
+const LEGACY_DERIVED_DATA_DIRS = new Set(['Build', 'Logs', 'ModuleCache.noindex', 'SourcePackages', 'Index.noindex']);
 
 /** Positive root-entry check so an unmarked 4.1.0 workspace dir (whose scheme folders sit one level deeper) is never classified as legacy. */
 export async function isLegacyDerivedDataRoot(dirPath: string): Promise<boolean> {
@@ -30,9 +30,21 @@ export function derivedDataBasePath(): string {
     return path.join(os.homedir(), ...DERIVED_DATA_SEGMENTS);
 }
 
-/** Encodes `/` in a scheme name so each scheme stays a single direct child folder under its workspace's DerivedData tree. */
+/** Encodes scheme names into collision-free, traversal-safe single directory names under a workspace's DerivedData tree. */
 export function schemeFolderName(schemeName: string): string {
-    return schemeName.replace(/\//g, '%2F');
+    if (schemeName === '') { return '_'; }
+    if (schemeName === '.') { return '%2E'; }
+    if (schemeName === '..') { return '%2E%2E'; }
+    return schemeName.replace(/%/g, '%25').replace(/\//g, '%2F');
+}
+
+/** Single-pass inverse of `schemeFolderName` for display labels. */
+export function decodeSchemeFolderName(folderName: string): string {
+    return folderName.replace(/%(25|2F|2E)/g, (_, hex: string) => {
+        if (hex === '25') { return '%'; }
+        if (hex === '2F') { return '/'; }
+        return '.';
+    });
 }
 
 /** Absolute path to one workspace's DerivedData root, keyed like the index and Core Data trees so parallel worktrees never collide. */

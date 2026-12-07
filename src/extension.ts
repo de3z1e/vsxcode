@@ -36,7 +36,7 @@ import { buildPackageSwift, formatPackageDependencyEntry } from './generators/pa
 import { listAvailableSimulators, replacementSimulator, listPhysicalDevices, devicectlInstall, checkDeviceReady, getMyMacDestination, listSimulatorAppProcesses, waitForNewSimulatorAppProcess } from './utils/simulator';
 import { findDeviceSymbols, deviceSupportFolderName, prepareDeviceSupport, PrepareAbortedError } from './utils/deviceSupport';
 import type { SimulatorAppQuery, SimulatorAppProcess, PhysicalDevice } from './utils/simulator';
-import { getDestinationType, builtAppPath, buildConfigurationOf, configurationForProject, DEFAULT_BUILD_CONFIGURATION, derivedDataBasePath, derivedDataWorkspacePath, editorDerivedDataPath, indexPathForWorkspace, isLegacyDerivedDataRoot, schemeFolderName } from './utils/destination';
+import { getDestinationType, builtAppPath, buildConfigurationOf, configurationForProject, DEFAULT_BUILD_CONFIGURATION, decodeSchemeFolderName, derivedDataBasePath, derivedDataWorkspacePath, editorDerivedDataPath, indexPathForWorkspace, isLegacyDerivedDataRoot, schemeFolderName } from './utils/destination';
 import { currentXcodeToolchain, detectXcodeToolchain, revealSimulator, canPrepareDeviceSupport, needsNewerXcodeForJSON } from './utils/xcodeToolchain';
 import type { XcodeToolchain } from './utils/xcodeToolchain';
 import {
@@ -2254,12 +2254,40 @@ export function activate(context: vscode.ExtensionContext): void {
         }
     };
 
+    /** Refreshes existing DerivedData and Runs workspace markers so another window's 30-day sweep keeps them, without creating folders or touching the workspace. */
+    const refreshExistingWorkspaceMarkers = async (): Promise<void> => {
+        const workspaceDerivedData = derivedDataWorkspacePath(projectRoot);
+        let hasWorkspaceDerivedData = false;
+        try {
+            hasWorkspaceDerivedData = (await fsp.stat(workspaceDerivedData)).isDirectory();
+        } catch { /* no build DerivedData tree for this workspace yet */ }
+        if (hasWorkspaceDerivedData) {
+            await writeWorkspaceMarker(workspaceDerivedData, projectRoot).catch((error) => {
+                const message = (error as { message?: string }).message || String(error);
+                log(`[derived-data] could not refresh workspace marker: ${message}`);
+            });
+        }
+        const workspaceRuns = runsPathForWorkspace(projectRoot);
+        let hasWorkspaceRuns = false;
+        try {
+            hasWorkspaceRuns = (await fsp.stat(workspaceRuns)).isDirectory();
+        } catch { /* no Run Records tree for this workspace yet */ }
+        if (hasWorkspaceRuns) {
+            await writeWorkspaceMarker(workspaceRuns, projectRoot).catch((error) => {
+                const message = (error as { message?: string }).message || String(error);
+                log(`[run-records] could not refresh workspace marker: ${message}`);
+            });
+        }
+    };
+
     // Once the workspace is managed, auto-configure, then generate Package.swift for the resolved
     // destination — sequenced so SourceKit-LSP matches the auto-picked device
     // (e.g. cleared to the host SDK for a macOS-only project). Non-blocking.
     void (async () => {
         // Before the in-memory mode starts: the events for what goes come before the window's first build.
         await removeLeftovers();
+        // Refresh existing DerivedData and Runs markers before SwiftPM/mode branching so SwiftPM-kept workspaces keep active trees too.
+        await refreshExistingWorkspaceMarkers();
         // Asked lazily: a workspace kept as a SwiftPM package is settled without it, so no probe runs there.
         let decided: Promise<LanguageModeDecision> | undefined;
         const decideMode = (): Promise<LanguageModeDecision> => {
@@ -2314,29 +2342,6 @@ export function activate(context: vscode.ExtensionContext): void {
         // The mode is decided, and a start with a stored selection has begun: the Testing view's source may answer.
         settleLanguageMode();
         await manageWorkspace();
-        // Refresh existing DerivedData and Runs markers before mode/start branching so another window's 30-day sweep keeps them.
-        const workspaceDerivedData = derivedDataWorkspacePath(projectRoot);
-        let hasWorkspaceDerivedData = false;
-        try {
-            hasWorkspaceDerivedData = (await fsp.stat(workspaceDerivedData)).isDirectory();
-        } catch { /* no build DerivedData tree for this workspace yet */ }
-        if (hasWorkspaceDerivedData) {
-            await writeWorkspaceMarker(workspaceDerivedData, projectRoot).catch((error) => {
-                const message = (error as { message?: string }).message || String(error);
-                log(`[derived-data] could not refresh workspace marker: ${message}`);
-            });
-        }
-        const workspaceRuns = runsPathForWorkspace(projectRoot);
-        let hasWorkspaceRuns = false;
-        try {
-            hasWorkspaceRuns = (await fsp.stat(workspaceRuns)).isDirectory();
-        } catch { /* no Run Records tree for this workspace yet */ }
-        if (hasWorkspaceRuns) {
-            await writeWorkspaceMarker(workspaceRuns, projectRoot).catch((error) => {
-                const message = (error as { message?: string }).message || String(error);
-                log(`[run-records] could not refresh workspace marker: ${message}`);
-            });
-        }
         if (languageToolchain) {
             // A Generate command run meanwhile has ended the mode, and with it whatever had begun.
             if (languageMode !== 'in-memory') { return; }
@@ -3627,7 +3632,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 }
                 if (debugSession) {
                     log('[simulator-debug] run cancelled during attach — stopping orphaned session');
-                    await Promise.resolve(vscode.debug.stopDebugging(debugSession)).catch(() => {});
+                    await Promise.resolve().then(() => vscode.debug.stopDebugging(debugSession)).catch(() => {});
                 }
                 myConsoleExecution.terminate();
                 if (consoleExecution === myConsoleExecution) {
@@ -3801,7 +3806,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 }
                 void trackFinalizer(launchObserver.finalize({ cancelled: true }));
                 if (ownedSession) {
-                    await Promise.resolve(vscode.debug.stopDebugging(ownedSession)).catch(() => {});
+                    await Promise.resolve().then(() => vscode.debug.stopDebugging(ownedSession)).catch(() => {});
                 }
                 return;
             }
@@ -4194,7 +4199,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 }
                 if (debugSession) {
                     log('[physical-debug] run cancelled during attach — stopping orphaned session');
-                    await Promise.resolve(vscode.debug.stopDebugging(debugSession)).catch(() => {});
+                    await Promise.resolve().then(() => vscode.debug.stopDebugging(debugSession)).catch(() => {});
                 }
                 myConsoleExecution.terminate();
                 if (consoleExecution === myConsoleExecution) {
@@ -4406,7 +4411,6 @@ export function activate(context: vscode.ExtensionContext): void {
                 ? schemeFolderName(config.schemeName)
                 : undefined;
             const currentSchemeDisplay = currentSchemeFolder !== undefined && config ? config.schemeName : undefined;
-            const decodeSchemeFolder = (folder: string): string => folder.replace(/%2F/g, '/');
 
             const sizes = await vscode.window.withProgress(
                 { location: vscode.ProgressLocation.Window, title: 'Measuring DerivedData…' },
@@ -4473,7 +4477,7 @@ export function activate(context: vscode.ExtensionContext): void {
                     schemes: schemeDirs,
                     legacyDirs: [],
                     bytes,
-                    noun: schemeDirs.length === 1 ? `scheme "${decodeSchemeFolder(schemeDirs[0])}"` : `all ${schemeDirs.length} schemes in this workspace`,
+                    noun: schemeDirs.length === 1 ? `scheme "${decodeSchemeFolderName(schemeDirs[0])}"` : `all ${schemeDirs.length} schemes in this workspace`,
                 });
             }
             if (schemeDirs.length === 0 && !hasIndex && hasDerivedSources) {
@@ -4599,8 +4603,17 @@ export function activate(context: vscode.ExtensionContext): void {
                 log(`[clean-derived-data] removed run records under ${runsTree}`);
                 vscode.window.showInformationMessage(`Cleaned ${pick.noun}${freed}.`);
             } else {
-                log(`[clean-derived-data] removed ${pick.schemes.length} scheme tree(s) under ${workspaceDerivedData}` +
-                    (wipesCodegen ? ' and the Core Data codegen tree' : '') + (pick.cleanKind === 'editor' ? " and the editor's build folder and index" : ''));
+                const cleanedParts: string[] = [];
+                if (pick.schemes.length > 0) {
+                    cleanedParts.push(`${pick.schemes.length} scheme tree(s) under ${workspaceDerivedData}`);
+                }
+                if (wipesCodegen) {
+                    cleanedParts.push('the Core Data codegen tree');
+                }
+                if (pick.cleanKind === 'editor') {
+                    cleanedParts.push("the editor's build folder and index");
+                }
+                log(`[clean-derived-data] removed ${cleanedParts.join(' and ')}`);
                 vscode.window.showInformationMessage(pick.cleanKind === 'editor' ? `Cleaned ${pick.noun}${freed}.` : `Cleaned DerivedData for ${pick.noun}${freed}.`);
             }
             if (wipesCodegen && !inMemory) {

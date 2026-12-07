@@ -116,7 +116,7 @@ function shellQuote(value) {
 const PLACEHOLDER_RE = /^\{(dir|prompt|derivedData)\}/;
 const DOUBLE_QUOTE_ESCAPABLES = new Set(['$', '`', '"', '\\', '\n']);
 
-/** Rejects quoted placeholders because `expandCommandTemplate` single-quotes them (outer quotes break quoting or execute `$VARS`/backticks in `/bin/sh`). */
+/** Rejects quoted or backslash-escaped placeholders because `expandCommandTemplate` single-quotes them (outer quotes or escapes break quoting or execute `$VARS`/backticks in `/bin/sh`). */
 function validateCommandTemplate(template) {
     let inSingle = false;
     let inDouble = false;
@@ -124,6 +124,10 @@ function validateCommandTemplate(template) {
         const ch = template[i];
         if (ch === '\\') {
             if (!inSingle && !inDouble) {
+                const escapedPlaceholder = PLACEHOLDER_RE.exec(template.slice(i + 1));
+                if (escapedPlaceholder) {
+                    return `placeholder ${escapedPlaceholder[0]} in cmd:<template> must not be backslash-escaped — leave placeholders unquoted and unescaped because the harness single-quotes them automatically`;
+                }
                 i += 1;
                 continue;
             }
@@ -224,6 +228,28 @@ function collectUsageObjects(node, into, depth = 0) {
     }
 }
 
+function collectEventListUsages(events, into) {
+    const eventUsages = [];
+    const resultUsages = [];
+    for (const event of events) {
+        const found = [];
+        collectUsageObjects(event, found);
+        if (found.length === 0) {
+            continue;
+        }
+        if (event && typeof event === 'object' && !Array.isArray(event) && event.type === 'result') {
+            resultUsages.push(found);
+        } else {
+            eventUsages.push(...found);
+        }
+    }
+    if (resultUsages.length > 0) {
+        into.push(...resultUsages[resultUsages.length - 1]);
+    } else {
+        into.push(...eventUsages);
+    }
+}
+
 /** Extracts token usage from JSON or JSONL stdout, preferring the final cumulative `type: "result"` event to avoid double-counting. */
 function extractTokensFromStdout(stdout) {
     if (typeof stdout !== 'string' || !stdout.trim()) {
@@ -234,39 +260,28 @@ function extractTokensFromStdout(stdout) {
     let parsedWhole = false;
     try {
         const whole = JSON.parse(trimmed);
-        collectUsageObjects(whole, usages);
+        if (Array.isArray(whole)) {
+            collectEventListUsages(whole, usages);
+        } else {
+            collectUsageObjects(whole, usages);
+        }
         parsedWhole = true;
     } catch {
     }
     if (!parsedWhole) {
-        const eventUsages = [];
-        const resultUsages = [];
+        const events = [];
         for (const rawLine of stdout.split(/\r?\n/)) {
             const line = rawLine.trim();
             if (!line || !line.startsWith('{')) {
                 continue;
             }
             try {
-                const event = JSON.parse(line);
-                const found = [];
-                collectUsageObjects(event, found);
-                if (found.length === 0) {
-                    continue;
-                }
-                if (event && typeof event === 'object' && event.type === 'result') {
-                    resultUsages.push(found);
-                } else {
-                    eventUsages.push(...found);
-                }
+                events.push(JSON.parse(line));
             } catch {
                 // Ignore non-JSON log lines mixed into stdout.
             }
         }
-        if (resultUsages.length > 0) {
-            usages.push(...resultUsages[resultUsages.length - 1]);
-        } else {
-            usages.push(...eventUsages);
-        }
+        collectEventListUsages(events, usages);
     }
 
     let input = 0;
@@ -1000,16 +1015,21 @@ async function runRunnerSelfChecks(report) {
             'agent "Task: {prompt}"',
             'agent "\\{prompt}"',
             "sh -c 'cd {dir} && run'",
+            'agent \\{prompt}',
+            'agent \\{dir}',
+            'agent \\{derivedData}',
+            'agent \\\\\\{prompt}',
         ];
         report(
             quotedTemplates.every((tpl) => validateCommandTemplate(tpl) !== null && throwsArg(['--agent', `cmd:${tpl}`])),
-            'validateCommandTemplate and parseArgs reject single/double-quoted and compound-quoted placeholders'
+            'validateCommandTemplate and parseArgs reject single/double-quoted, compound-quoted, and backslash-escaped placeholders'
         );
         report(
             validateCommandTemplate('codex exec --json -C {dir} -- {prompt}') === null
                 && validateCommandTemplate('node -e \'console.log("ok")\' {dir} {prompt} {derivedData}') === null
                 && validateCommandTemplate('agent --label "prefix \\"quoted\\"" {prompt} --dd {derivedData}') === null
-                && validateCommandTemplate("agent 'trailing\\' {prompt}") === null,
+                && validateCommandTemplate("agent 'trailing\\' {prompt}") === null
+                && validateCommandTemplate('agent \\\\{prompt}') === null,
             'validateCommandTemplate accepts unquoted placeholders including after earlier quoted or escaped arguments'
         );
 
@@ -1042,6 +1062,25 @@ async function runRunnerSelfChecks(report) {
         report(
             cumulative && cumulative.input === 1000 && cumulative.output === 200 && cumulative.total === 1200,
             'extractTokensFromStdout uses final cumulative type:"result" usage without double-counting per-turn events'
+        );
+        const arrayWithCumulativeResult = JSON.stringify([
+            { type: 'assistant', message: { usage: { input_tokens: 400, output_tokens: 50 } } },
+            { type: 'assistant', message: { usage: { input_tokens: 600, output_tokens: 150 } } },
+            { type: 'result', usage: { input_tokens: 1000, output_tokens: 200 } },
+        ]);
+        const arrayCumulative = extractTokensFromStdout(arrayWithCumulativeResult);
+        report(
+            arrayCumulative && arrayCumulative.input === 1000 && arrayCumulative.output === 200 && arrayCumulative.total === 1200,
+            'extractTokensFromStdout prefers final type:"result" in JSON arrays without double-counting per-turn events'
+        );
+        const plainArray = JSON.stringify([
+            { type: 'turn.completed', usage: { input_tokens: 120, output_tokens: 30 } },
+            { type: 'turn.completed', usage: { input_tokens: 180, output_tokens: 70 } },
+        ]);
+        const plainArraySummed = extractTokensFromStdout(plainArray);
+        report(
+            plainArraySummed && plainArraySummed.input === 300 && plainArraySummed.output === 100 && plainArraySummed.total === 400,
+            'extractTokensFromStdout sums plain JSON array turn usages when no type:"result" is present'
         );
         const camel = extractTokensFromStdout(JSON.stringify({ inputTokens: 80, outputTokens: 20 }));
         report(camel && camel.input === 80 && camel.output === 20 && camel.total === 100, 'extractTokensFromStdout parses camelCase usage keys');

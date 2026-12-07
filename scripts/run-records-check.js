@@ -1318,16 +1318,17 @@ async function runTaskProviderChild(spec) {
 
     // 7s. TaskTerminal.silenceExit() called DURING async onClose wait silences VS Code close code to 0 while onClose sees cancelled: false
     let midCloseInfo;
-    const midTerm = new TaskTerminal('exit 42', spec.workspace, {
+    let midTerm;
+    midTerm = new TaskTerminal('exit 42', spec.workspace, {
         onClose: async (code, info) => {
             midCloseInfo = { code, cancelled: info.cancelled };
-            await new Promise((r) => setTimeout(r, 60));
+            await new Promise((r) => setTimeout(r, 20));
+            midTerm.silenceExit();
         },
     });
     const midTermCode = await new Promise((resolve) => {
         midTerm.onDidClose((code) => resolve(code));
         midTerm.open();
-        setTimeout(() => midTerm.silenceExit(), 25);
     });
     results.midCloseSilence = { code: midTermCode, onCloseInfo: midCloseInfo };
 
@@ -1956,7 +1957,7 @@ async function checkTestControllerIntegration(tmpRoot) {
     };
 
     // 8e. Run profile deactivate({ asHost: true }) mid-run: records 'cancelled', does not pollute lastFailure, kills detached child process group, cleans stream dir
-    const runMarker8e = `vsxcode-u1-run-child-${process.pid}`;
+    const runMarker8e = `vsxcode-tc-run-child-${process.pid}`;
     const steps8e = runSteps({ root: ws, statePath }, [
         { kind: 'activate', resolveTestsAfterMs: 0, untilLog: '\\[tests\\] the Testing view lists', quietMs: 200 },
         { kind: 'tests', run: ['VSXcodeCheckTests'], noWait: true, quietMs: 150 },
@@ -1988,7 +1989,7 @@ async function checkTestControllerIntegration(tmpRoot) {
     );
 
     // 8f. Debug profile Phase 1 deactivate({ asHost: true }) mid-build: records 'cancelled', kills child group, cleans transient bundle, skips Phase 2
-    const dbgMarker8f = `vsxcode-u1-dbg-child-${process.pid}`;
+    const dbgMarker8f = `vsxcode-tc-dbg-child-${process.pid}`;
     const steps8f = runSteps({ root: ws, statePath }, [
         { kind: 'activate', resolveTestsAfterMs: 0, untilLog: '\\[tests\\] the Testing view lists', quietMs: 200 },
         { kind: 'tests', profile: 'Debug', run: ['VSXcodeCheckTests'], noWait: true, quietMs: 150 },
