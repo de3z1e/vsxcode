@@ -2520,9 +2520,1046 @@ async function checkLiveXcode27(tmpRoot) {
     );
 }
 
+// ── 11. Compiled out/extension.js Build & Run orchestration checks ───────────
+
+async function runExtensionOrchChild(spec) {
+    const util = require('util');
+    const cp = require('child_process');
+    const fspLocal = fs.promises;
+
+    class EventEmitter {
+        constructor() {
+            this._listeners = [];
+            this.event = (listener) => {
+                this._listeners.push(listener);
+                return { dispose: () => { const i = this._listeners.indexOf(listener); if (i >= 0) this._listeners.splice(i, 1); } };
+            };
+        }
+        fire(value) { for (const fn of [...this._listeners]) { fn(value); } }
+        dispose() { this._listeners.length = 0; }
+    }
+    class Task {
+        constructor(definition, scope, name, source, execution, problemMatchers) {
+            this.definition = definition; this.scope = scope; this.name = name;
+            this.source = source; this.execution = execution; this.problemMatchers = problemMatchers;
+        }
+    }
+    class CustomExecution { constructor(cb) { this.callback = cb; } }
+    const disposable = { dispose() {} };
+    const folder = { uri: { fsPath: spec.workspace, scheme: 'file', path: spec.workspace }, name: path.basename(spec.workspace), index: 0 };
+
+    const hooks = {
+        simInstall: async () => ({ stdout: '', stderr: '' }),
+        devInstall: async () => ({ stdout: '', stderr: '' }),
+        psOutput: () => '',
+        simctlListDelayMs: 0,
+        fetchTasksDelayMs: 0,
+        onExecuteBuildTask: null,
+        onStartDebugging: null,
+        onStopDebugging: null,
+        renameDelayMs: 0,
+        renameFinishedAt: 0,
+    };
+
+    const origRename = fspLocal.rename.bind(fspLocal);
+    fspLocal.rename = async function (oldPath, newPath) {
+        if (hooks.renameDelayMs > 0 && String(newPath).includes(`${path.sep}Runs${path.sep}`)) {
+            const delay = hooks.renameDelayMs;
+            hooks.renameDelayMs = 0;
+            await new Promise((r) => setTimeout(r, delay));
+            const res = await origRename(oldPath, newPath);
+            hooks.renameFinishedAt = Date.now();
+            return res;
+        }
+        return origRename(oldPath, newPath);
+    };
+
+    // Stub child_process before requiring out/extension.js
+    const origExecFile = cp.execFile;
+    const origExecFileP = origExecFile[util.promisify.custom] || util.promisify(origExecFile);
+    const matchExecFile = (file, args) => {
+        const list = Array.isArray(args) ? args : [];
+        if (file === 'xcodebuild' && list[0] === '-checkFirstLaunchStatus') {
+            return async () => ({ stdout: '', stderr: '' });
+        }
+        if (file === 'xcodebuild' && list[0] === '-version') {
+            return async () => ({ stdout: 'Xcode 27.2\nBuild version 27B52\n', stderr: '' });
+        }
+        if (file === 'xcode-select') {
+            return async () => ({ stdout: '/Fake/Xcode.app/Contents/Developer\n', stderr: '' });
+        }
+        if (file === 'scutil') {
+            return async () => ({ stdout: 'My Mac\n', stderr: '' });
+        }
+        if (file === 'uname') {
+            return async () => ({ stdout: 'arm64\n', stderr: '' });
+        }
+        if (file === 'open') {
+            return async () => ({ stdout: '', stderr: '' });
+        }
+        if (file === 'ps') {
+            return async () => ({ stdout: hooks.psOutput(), stderr: '' });
+        }
+        if (file === 'xcrun' && list[0] === 'simctl' && list[1] === 'list') {
+            return async () => {
+                if (hooks.simctlListDelayMs > 0) {
+                    await new Promise((r) => setTimeout(r, hooks.simctlListDelayMs));
+                }
+                return { stdout: JSON.stringify({ devices: {} }), stderr: '' };
+            };
+        }
+        if (file === 'xcrun' && list[0] === 'simctl' && (list[1] === 'terminate' || list[1] === 'boot' || list[1] === 'listapps' || list[1] === 'get_app_container')) {
+            return async () => ({ stdout: '', stderr: '' });
+        }
+        if (file === 'xcrun' && list[0] === 'devicectl' && list[1] === 'device' && list[2] === 'install') {
+            return () => hooks.devInstall();
+        }
+        if (file === 'xcrun' && list[0] === 'devicectl' && list[1] === 'list') {
+            return async () => ({ stdout: JSON.stringify({ info: { jsonVersion: 5 }, result: { devices: [] } }), stderr: '' });
+        }
+        if (file === 'xcrun' && list[0] === 'lldb') {
+            return async () => ({ stdout: '', stderr: '' });
+        }
+        if (file === 'xcrun' && list[0] === 'xcresulttool') {
+            return async () => ({ stdout: JSON.stringify({ status: 'succeeded', errorCount: 0, warningCount: 0, errors: [], warnings: [] }), stderr: '' });
+        }
+        if (file === 'plutil') {
+            return async () => ({ stdout: JSON.stringify({ CFBundleIdentifier: 'com.example.vsxcodecheck', CFBundleExecutable: 'VSXcodeCheckMain' }), stderr: '' });
+        }
+        return undefined;
+    };
+    const stubExecFile = function (file, args, options, cb) {
+        let argList = args; let callback = cb;
+        if (typeof args === 'function') { callback = args; argList = []; }
+        else if (typeof options === 'function') { callback = options; }
+        const handler = matchExecFile(file, argList);
+        if (!handler) { return origExecFile.apply(this, arguments); }
+        handler().then(
+            (r) => { if (typeof callback === 'function') callback(null, r.stdout, r.stderr); },
+            (e) => { if (typeof callback === 'function') callback(e, e?.stdout || '', e?.stderr || ''); }
+        );
+        return {};
+    };
+    stubExecFile[util.promisify.custom] = function (file, args, options) {
+        const handler = matchExecFile(file, args);
+        return handler ? handler() : origExecFileP.call(this, file, args, options);
+    };
+    cp.execFile = stubExecFile;
+    const origExec = cp.exec;
+    cp.exec = function (command, options, cb) {
+        let callback = cb;
+        if (typeof options === 'function') { callback = options; }
+        if (String(command).includes('simctl') && String(command).includes('install')) {
+            hooks.simInstall().then(
+                (r) => { if (typeof callback === 'function') callback(null, r.stdout || '', r.stderr || ''); },
+                (e) => { if (typeof callback === 'function') callback(e, e?.stdout || '', e?.stderr || ''); }
+            );
+            return {};
+        }
+        return origExec.apply(this, arguments);
+    };
+
+    const commands = new Map();
+    const taskProviders = [];
+    const trackerFactories = [];
+    const warnings = [];
+    const errors = [];
+    const printedPanels = [];
+    const consoleWrites = [];
+    const stoppedSessions = [];
+    const endTaskProcessEmitter = new EventEmitter();
+    const endTaskEmitter = new EventEmitter();
+    const startDebugEmitter = new EventEmitter();
+    const endDebugEmitter = new EventEmitter();
+    const changeActiveDebugEmitter = new EventEmitter();
+    const taskExecutions = [];
+    const stateMap = new Map();
+
+    const makeUniversal = (name) => new Proxy(() => {}, {
+        get(_t, prop) {
+            if (prop === 'then') return undefined;
+            if (prop === 'dispose') return () => {};
+            return makeUniversal(`${name}.${String(prop)}`);
+        },
+        apply() { return makeUniversal(`${name}()`); },
+        construct() { return new Proxy({}, { get: (_t, p) => p === 'then' ? undefined : makeUniversal(`${name}.${String(p)}`) }); },
+    });
+
+    const vscodeStub = {
+        EventEmitter,
+        Task,
+        CustomExecution,
+        TaskGroup: { Build: 'build', Test: 'test' },
+        TaskRevealKind: { Always: 1 },
+        TaskPanelKind: { Dedicated: 1, Shared: 2 },
+        TreeItem: class { constructor(label) { this.label = label; } },
+        TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+        ThemeIcon: class { constructor(id) { this.id = id; } },
+        ThemeColor: class { constructor(id) { this.id = id; } },
+        ProgressLocation: { Notification: 15 },
+        ConfigurationTarget: { Global: 1, Workspace: 2 },
+        RelativePattern: class { constructor(base, pattern) { this.base = base; this.pattern = pattern; } },
+        DiagnosticSeverity: { Error: 0, Warning: 1 },
+        TestRunProfileKind: { Run: 1, Debug: 2, Coverage: 3 },
+        TestMessage: class { constructor(msg) { this.message = msg; } },
+        Uri: { file: (fsPath) => ({ fsPath, path: fsPath, scheme: 'file', toString: () => `file://${fsPath}` }) },
+        Range: class {},
+        Position: class {},
+        Location: class {},
+        commands: {
+            registerCommand: (id, fn) => { commands.set(id, fn); return disposable; },
+            executeCommand: async () => undefined,
+        },
+        workspace: {
+            workspaceFolders: [folder],
+            getConfiguration: () => ({
+                get: (_k, def) => def,
+                inspect: () => ({}),
+                update: async () => undefined,
+            }),
+            createFileSystemWatcher: () => ({
+                onDidCreate: () => disposable,
+                onDidChange: () => disposable,
+                onDidDelete: () => disposable,
+                dispose: () => {},
+            }),
+            onDidChangeConfiguration: () => disposable,
+            onDidChangeWorkspaceFolders: () => disposable,
+            onDidSaveTextDocument: () => disposable,
+            onDidCreateFiles: () => disposable,
+            onDidDeleteFiles: () => disposable,
+            onDidRenameFiles: () => disposable,
+            textDocuments: [],
+            findFiles: async () => [],
+        },
+        window: {
+            showWarningMessage: async (msg) => { warnings.push(String(msg)); return undefined; },
+            showErrorMessage: async (msg) => { errors.push(String(msg)); return undefined; },
+            showInformationMessage: async () => undefined,
+            showQuickPick: async () => undefined,
+            createOutputChannel: () => ({ appendLine() {}, append() {}, show() {}, clear() {}, dispose() {} }),
+            createTreeView: () => ({ onDidChangeVisibility: () => disposable, dispose() {} }),
+            registerTreeDataProvider: () => disposable,
+            withProgress: (_opts, fn) => fn({ report() {} }, { isCancellationRequested: false, onCancellationRequested: () => disposable }),
+            onDidChangeActiveTextEditor: () => disposable,
+            activeTextEditor: undefined,
+            visibleTextEditors: [],
+        },
+        languages: {
+            registerDocumentFormattingEditProvider: () => disposable,
+            createDiagnosticCollection: () => ({ set() {}, delete() {}, clear() {}, dispose() {} }),
+            match: () => 0,
+        },
+        extensions: {
+            getExtension: () => undefined,
+            onDidChange: () => disposable,
+            all: [],
+        },
+        tests: {
+            createTestController: () => ({
+                items: { replace() {}, add() {}, forEach() {}, get() {}, [Symbol.iterator]: function* () {} },
+                createRunProfile: () => ({ loadDetailedCoverage: undefined }),
+                createTestItem: (id, label) => ({ id, label, children: { replace() {}, add() {}, [Symbol.iterator]: function* () {} } }),
+                createTestRun: () => ({ enqueued() {}, started() {}, passed() {}, failed() {}, errored() {}, skipped() {}, appendOutput() {}, end() {} }),
+                dispose() {},
+            }),
+        },
+        tasks: {
+            taskExecutions,
+            registerTaskProvider: (_type, provider) => { taskProviders.push(provider); return disposable; },
+            fetchTasks: async () => {
+                if (hooks.fetchTasksDelayMs > 0) {
+                    const d = hooks.fetchTasksDelayMs;
+                    await new Promise((r) => setTimeout(r, d));
+                }
+                return taskProviders.flatMap((p) => p.provideTasks({ isCancellationRequested: false }) || []);
+            },
+            onDidEndTaskProcess: endTaskProcessEmitter.event,
+            onDidEndTask: endTaskEmitter.event,
+            executeTask: async (task) => {
+                if (task.definition?.type === 'xcode-message') {
+                    const term = await task.execution.callback();
+                    term.onDidWrite((chunk) => printedPanels.push(chunk));
+                    const exec = { task, terminate() {} };
+                    term.open();
+                    return exec;
+                }
+                if (task.name === 'Build' && hooks.onExecuteBuildTask) {
+                    return await hooks.onExecuteBuildTask(task, {
+                        fireProcessEnd: (exec, exitCode) => {
+                            const idx = taskExecutions.indexOf(exec);
+                            if (idx >= 0) taskExecutions.splice(idx, 1);
+                            endTaskProcessEmitter.fire({ execution: exec, exitCode });
+                        },
+                        fireTaskEnd: (exec) => {
+                            const idx = taskExecutions.indexOf(exec);
+                            if (idx >= 0) taskExecutions.splice(idx, 1);
+                            endTaskEmitter.fire({ execution: exec });
+                        },
+                        trackExec: (exec) => { taskExecutions.push(exec); },
+                    });
+                }
+                const term = await task.execution.callback();
+                const exec = {
+                    task,
+                    terminated: false,
+                    terminate() {
+                        this.terminated = true;
+                        term.close();
+                    },
+                };
+                taskExecutions.push(exec);
+                term.onDidWrite((chunk) => consoleWrites.push(chunk));
+                term.onDidClose((code) => {
+                    const idx = taskExecutions.indexOf(exec);
+                    if (idx >= 0) taskExecutions.splice(idx, 1);
+                    endTaskProcessEmitter.fire({ execution: exec, exitCode: code });
+                    endTaskEmitter.fire({ execution: exec });
+                });
+                term.open();
+                return exec;
+            },
+        },
+        debug: {
+            activeDebugSession: undefined,
+            registerDebugConfigurationProvider: () => disposable,
+            registerDebugAdapterTrackerFactory: (_type, factory) => { trackerFactories.push(factory); return disposable; },
+            onDidStartDebugSession: startDebugEmitter.event,
+            onDidTerminateDebugSession: endDebugEmitter.event,
+            onDidChangeActiveDebugSession: changeActiveDebugEmitter.event,
+            startDebugging: async (f, cfg) => {
+                if (hooks.onStartDebugging) {
+                    return await hooks.onStartDebugging(f, cfg, {
+                        createTrackers: (session) => trackerFactories.map((fac) => fac.createDebugAdapterTracker(session)).filter(Boolean),
+                        fireStart: (session) => startDebugEmitter.fire(session),
+                        fireEnd: (session) => endDebugEmitter.fire(session),
+                    });
+                }
+                return false;
+            },
+            stopDebugging: async (session) => {
+                stoppedSessions.push(session ? session.id : '<UNSCOPED>');
+                if (hooks.onStopDebugging) {
+                    return await hooks.onStopDebugging(session, {
+                        fireEnd: (s) => endDebugEmitter.fire(s),
+                    });
+                }
+            },
+        },
+        env: { clipboard: { writeText: async () => {} } },
+    };
+
+    const withFallback = (stub, extra) => new Proxy(stub, {
+        get(target, prop) {
+            if (!(prop in extra)) { return target[prop]; }
+            const value = extra[prop];
+            const plain = value && typeof value === 'object' && !Array.isArray(value) && !('fsPath' in value);
+            return plain ? withFallback(makeUniversal(String(prop)), value) : value;
+        },
+        set(_target, prop, value) {
+            extra[prop] = value;
+            return true;
+        },
+    });
+    const vscodeProxied = withFallback(makeUniversal('vscode'), vscodeStub);
+
+    const origResolve = Module._resolveFilename;
+    Module._resolveFilename = function (request, ...rest) {
+        if (request === 'vscode') { return 'vscode'; }
+        if (request === 'vscode-languageclient/node') { return 'vscode-languageclient/node'; }
+        return origResolve.call(this, request, ...rest);
+    };
+    require.cache.vscode = { id: 'vscode', filename: 'vscode', loaded: true, exports: vscodeProxied };
+    require.cache['vscode-languageclient/node'] = { id: 'vscode-languageclient/node', filename: 'vscode-languageclient/node', loaded: true, exports: makeUniversal('lc') };
+
+    const extension = require(path.join(OUT, 'extension.js'));
+    const { readLatestRunsIndex: readLatest, readRunRecord: readRec } = require(path.join(OUT, 'utils', 'runRecords.js'));
+
+    const simConfig = {
+        projectFile: 'VSXcodeCheck.xcodeproj',
+        schemeName: 'VSXcodeCheckMain',
+        targetName: 'VSXcodeCheckMain',
+        productName: 'VSXcodeCheckMain',
+        simulatorDevice: 'iPhone 16',
+        simulatorUdid: 'SIM-UDID-1',
+        destinationType: 'simulator',
+        devBundleId: false,
+    };
+    const macConfig = {
+        projectFile: 'VSXcodeCheck.xcodeproj',
+        schemeName: 'VSXcodeCheckMain',
+        targetName: 'VSXcodeCheckMain',
+        productName: 'VSXcodeCheckMain',
+        simulatorDevice: 'My Mac',
+        simulatorUdid: '',
+        destinationType: 'mac',
+        devBundleId: false,
+    };
+    const devConfig = {
+        projectFile: 'VSXcodeCheck.xcodeproj',
+        schemeName: 'VSXcodeCheckMain',
+        targetName: 'VSXcodeCheckMain',
+        productName: 'VSXcodeCheckMain',
+        simulatorDevice: 'My iPhone',
+        simulatorUdid: 'DEV-UDID-1',
+        deviceIdentifier: 'DEV-UDID-1',
+        destinationType: 'device',
+        devBundleId: false,
+    };
+
+    stateMap.set('buildTaskConfig', simConfig);
+    const context = {
+        subscriptions: [],
+        workspaceState: {
+            get: (k, def) => (stateMap.has(k) ? stateMap.get(k) : def),
+            update: async (k, v) => { stateMap.set(k, v); },
+            keys: () => [...stateMap.keys()],
+        },
+        globalState: { get: (_k, def) => def, update: async () => {}, keys: () => [], setKeysForSync: () => {} },
+        extension: { packageJSON: JSON.parse(fs.readFileSync(path.join(REPO, 'package.json'), 'utf8')) },
+        extensionUri: vscodeStub.Uri.file(REPO),
+        extensionPath: REPO,
+        asAbsolutePath: (p) => path.join(REPO, p),
+    };
+    extension.activate(context);
+    await new Promise((r) => setTimeout(r, 80));
+
+    const runCmd = (id) => commands.get(id)();
+    const setInstantPassBuild = () => {
+        hooks.onExecuteBuildTask = async (task, ctl) => {
+            const exec = { task, terminate() {} };
+            ctl.trackExec(exec);
+            setTimeout(() => { ctl.fireProcessEnd(exec, 0); ctl.fireTaskEnd(exec); }, 10);
+            return exec;
+        };
+    };
+
+    const out = {};
+
+    // Scenario 1a: Mid-build restart race — exec1 exits 0 at 60ms after cancel while exec2 exits 65 at 140ms
+    {
+        stateMap.set('buildTaskConfig', simConfig);
+        let installCalls = 0;
+        hooks.simInstall = async () => { installCalls += 1; return { stdout: '', stderr: '' }; };
+        let buildCount = 0;
+        let onBuild1Started;
+        const build1Started = new Promise((r) => { onBuild1Started = r; });
+        hooks.onExecuteBuildTask = async (task, ctl) => {
+            const n = ++buildCount;
+            const exec = {
+                task,
+                terminate() {
+                    if (n === 1) {
+                        setTimeout(() => { ctl.fireProcessEnd(exec, 0); ctl.fireTaskEnd(exec); }, 60);
+                    }
+                },
+            };
+            ctl.trackExec(exec);
+            if (n === 1) {
+                onBuild1Started();
+            }
+            if (n === 2) {
+                setTimeout(() => { ctl.fireProcessEnd(exec, 65); ctl.fireTaskEnd(exec); }, 140);
+            }
+            return exec;
+        };
+        const p1 = runCmd('vsxcode.sidebar.buildAndRun');
+        await build1Started;
+        const p2 = runCmd('vsxcode.sidebar.buildAndRun');
+        await Promise.all([p1, p2]);
+        out.midBuildRace = { buildCount, installCalls };
+    }
+
+    // Scenario 1b: Pre-resolve onDidEndTask abort resolves executeTaskAndWait without hanging
+    {
+        stateMap.set('buildTaskConfig', simConfig);
+        hooks.onExecuteBuildTask = async (task, ctl) => {
+            const exec = { task, terminate() {} };
+            ctl.fireTaskEnd(exec); // fires synchronously BEFORE executeTask resolves, with no onDidEndTaskProcess
+            return exec;
+        };
+        const start = Date.now();
+        await runCmd('vsxcode.sidebar.build');
+        out.preResolveEnd = { elapsedMs: Date.now() - start };
+    }
+
+    // Scenario 2: Cancel during fetchTasks + ensureProjectData race (earlier buildAndRun superseded by newer buildCmd)
+    {
+        stateMap.set('buildTaskConfig', simConfig);
+        hooks.fetchTasksDelayMs = 80;
+        let buildsStarted = 0;
+        hooks.onExecuteBuildTask = async (task, ctl) => {
+            buildsStarted += 1;
+            const exec = { task, terminate() {} };
+            ctl.trackExec(exec);
+            setTimeout(() => { ctl.fireProcessEnd(exec, 65); ctl.fireTaskEnd(exec); }, 20);
+            return exec;
+        };
+        const p1 = runCmd('vsxcode.sidebar.buildAndRun');
+        await new Promise((r) => setTimeout(r, 20));
+        const p2 = runCmd('vsxcode.sidebar.buildAndRun');
+        await Promise.all([p1, p2]);
+        hooks.fetchTasksDelayMs = 0;
+
+        // Drop cached projectData and delay simctl list so buildCmd supersedes buildAndRunCmd mid-ensureProjectData.
+        await runCmd('vsxcode.sidebar.refresh');
+        hooks.simctlListDelayMs = 120;
+        let ensureBuilds = 0;
+        let ensureBuildTerminated = false;
+        hooks.onExecuteBuildTask = async (task, ctl) => {
+            ensureBuilds += 1;
+            const exec = { task, terminate() { ensureBuildTerminated = true; } };
+            ctl.trackExec(exec);
+            setTimeout(() => { ctl.fireProcessEnd(exec, 65); ctl.fireTaskEnd(exec); }, 40);
+            return exec;
+        };
+        const q1 = runCmd('vsxcode.sidebar.buildAndRun');
+        await new Promise((r) => setTimeout(r, 20));
+        const q2 = runCmd('vsxcode.sidebar.build');
+        await Promise.all([q1, q2]);
+        hooks.simctlListDelayMs = 0;
+        out.fetchTasksCancel = { buildsStarted, ensureBuilds, ensureBuildTerminated };
+    }
+
+    // Scenario 3: Scoped stopDebugging spares unrelated debug session + never adopts unrelated activeDebugSession
+    {
+        const unrelated = { id: 'unrelated-node-1', name: 'Node Debug', configuration: { type: 'node', request: 'launch' } };
+        vscodeStub.debug.activeDebugSession = unrelated;
+        stoppedSessions.length = 0;
+        stateMap.set('buildTaskConfig', macConfig);
+        setInstantPassBuild();
+        hooks.onStartDebugging = async (_f, cfg, ctl) => {
+            const s = { id: 'vsx-mac-1', name: cfg.name, configuration: cfg };
+            const trackers = ctl.createTrackers(s);
+            ctl.fireStart(s);
+            for (const t of trackers) { t.onDidSendMessage?.({ type: 'response', command: 'launch', success: true }); }
+            return true;
+        };
+        hooks.onStopDebugging = async (s, ctl) => { if (s) ctl.fireEnd(s); };
+        await runCmd('vsxcode.sidebar.buildAndRun');
+        // Restarting cancels vsx-mac-1 ONLY (never unrelated-node-1 and never unscoped)
+        hooks.onStartDebugging = async () => false;
+        await runCmd('vsxcode.sidebar.buildAndRun');
+
+        // Simulator: started === true with debugSession === undefined while unrelated is activeDebugSession
+        stateMap.set('buildTaskConfig', simConfig);
+        hooks.simInstall = async () => ({ stdout: '', stderr: '' });
+        hooks.psOutput = () => '55111 Ts /Fake/Devices/SIM-UDID-1/data/VSXcodeCheckMain.app/VSXcodeCheckMain\n';
+        let psCalls = 0;
+        const origPs = hooks.psOutput;
+        hooks.psOutput = () => (++psCalls === 1 ? '' : origPs());
+        process.env.MOCK_XCRUN_MODE = 'launch-sleep';
+        hooks.onStartDebugging = async () => true; // no session fired, no tracker claimed
+        await runCmd('vsxcode.sidebar.buildAndRun');
+        hooks.onExecuteBuildTask = async (task, ctl) => {
+            const exec = { task, terminate() {} };
+            setTimeout(() => { ctl.fireProcessEnd(exec, 65); ctl.fireTaskEnd(exec); }, 10);
+            return exec;
+        };
+        await runCmd('vsxcode.sidebar.build');
+        vscodeStub.debug.activeDebugSession = undefined;
+        hooks.onStopDebugging = null;
+        out.scopedStop = { stoppedSessions: [...stoppedSessions] };
+    }
+
+    // Scenario 4a: Thrown startDebugging on Simulator -> no throw, console terminated, red banner, failed record
+    {
+        stateMap.set('buildTaskConfig', simConfig);
+        setInstantPassBuild();
+        hooks.simInstall = async () => ({ stdout: '', stderr: '' });
+        let psCalls = 0;
+        hooks.psOutput = () => (++psCalls === 1 ? '' : '55222 Ts /Fake/Devices/SIM-UDID-1/data/VSXcodeCheckMain.app/VSXcodeCheckMain\n');
+        process.env.MOCK_XCRUN_MODE = 'launch-sleep';
+        consoleWrites.length = 0;
+        hooks.onStartDebugging = async () => { throw new Error('lldb-dap missing'); };
+        let threw = false;
+        try { await runCmd('vsxcode.sidebar.buildAndRun'); } catch { threw = true; }
+        await new Promise((r) => setTimeout(r, 80));
+        const idx = await readLatest(spec.workspace);
+        const rec = idx?.latest ? await readRec(idx.latest.recordPath) : null;
+        out.simStartThrow = {
+            threw,
+            redBanner: consoleWrites.some((c) => c.includes('\x1b[31m** APP LAUNCH FAILED **')),
+            status: rec?.status,
+            hasErrLog: (rec?.launch?.tailLines || []).some((l) => l.includes('lldb-dap missing')),
+            activeTasks: taskExecutions.length,
+        };
+    }
+
+    // Scenario 4b & 5: Device thrown startDebugging + Device !started
+    {
+        stateMap.set('buildTaskConfig', devConfig);
+        setInstantPassBuild();
+        hooks.devInstall = async () => ({ stdout: '', stderr: '' });
+        process.env.MOCK_XCRUN_MODE = 'launch-sleep';
+        consoleWrites.length = 0;
+        hooks.onStartDebugging = async () => { throw new Error('device attach boom'); };
+        let threw = false;
+        try { await runCmd('vsxcode.sidebar.buildAndRun'); } catch { threw = true; }
+        await new Promise((r) => setTimeout(r, 80));
+        const idxThrow = await readLatest(spec.workspace);
+        const recThrow = idxThrow?.latest ? await readRec(idxThrow.latest.recordPath) : null;
+
+        consoleWrites.length = 0;
+        hooks.onStartDebugging = async () => false;
+        await runCmd('vsxcode.sidebar.buildAndRun');
+        await new Promise((r) => setTimeout(r, 80));
+        const idxFalse = await readLatest(spec.workspace);
+        const recFalse = idxFalse?.latest ? await readRec(idxFalse.latest.recordPath) : null;
+        out.devStartFail = {
+            threw,
+            throwStatus: recThrow?.status,
+            throwHasErr: (recThrow?.launch?.tailLines || []).some((l) => l.includes('device attach boom')),
+            falseRedBanner: consoleWrites.some((c) => c.includes('\x1b[31m** APP LAUNCH FAILED **')),
+            falseStatus: recFalse?.status,
+            activeTasks: taskExecutions.length,
+        };
+    }
+
+    // Scenario 6: Cancel mid-attach (!started with claimedSession) cleans activeAppAttachSessions and records 'cancelled'
+    {
+        stateMap.set('buildTaskConfig', simConfig);
+        setInstantPassBuild();
+        hooks.simInstall = async () => ({ stdout: '', stderr: '' });
+        let psCalls = 0;
+        hooks.psOutput = () => (++psCalls === 1 ? '' : '55333 Ts /Fake/Devices/SIM-UDID-1/data/VSXcodeCheckMain.app/VSXcodeCheckMain\n');
+        process.env.MOCK_XCRUN_MODE = 'launch-sleep';
+        const beforeIdx = await readLatest(spec.workspace);
+        const priorFailId = beforeIdx?.lastFailure?.id;
+        hooks.onStartDebugging = async (_f, cfg, ctl) => {
+            const s = { id: 'vsx-sim-cancel-1', name: cfg.name, configuration: cfg };
+            ctl.createTrackers(s);
+            ctl.fireStart(s);
+            hooks.onExecuteBuildTask = async (task, bctl) => {
+                const exec = { task, terminate() {} };
+                setTimeout(() => { bctl.fireProcessEnd(exec, 65); bctl.fireTaskEnd(exec); }, 10);
+                return exec;
+            };
+            await runCmd('vsxcode.sidebar.build');
+            return false;
+        };
+        await runCmd('vsxcode.sidebar.buildAndRun');
+        await new Promise((r) => setTimeout(r, 120));
+        const idx = await readLatest(spec.workspace);
+        const launchRec = idx?.byKind?.launch ? await readRec(idx.byKind.launch.recordPath) : null;
+        warnings.length = 0;
+        await runCmd('vsxcode.sidebar.cleanDerivedData');
+        out.cancelMidAttach = {
+            status: launchRec?.status,
+            preservedPriorFail: priorFailId !== undefined && idx?.lastFailure?.id === priorFailId,
+            cleanWarnedBusy: warnings.some((w) => w.includes('Cannot clean DerivedData')),
+        };
+    }
+
+    // Scenario 7: End-to-end expectsDebuggerAttach: true on Simulator (early exit 0 before PID -> failed)
+    {
+        stateMap.set('buildTaskConfig', simConfig);
+        setInstantPassBuild();
+        hooks.simInstall = async () => ({ stdout: '', stderr: '' });
+        hooks.psOutput = () => '';
+        process.env.MOCK_XCRUN_MODE = 'launch-exit-0-fast';
+        printedPanels.length = 0;
+        await runCmd('vsxcode.sidebar.buildAndRun');
+        await new Promise((r) => setTimeout(r, 80));
+        const idx = await readLatest(spec.workspace);
+        const rec = idx?.latest ? await readRec(idx.latest.recordPath) : null;
+        out.simEarlyExit0 = {
+            bannerFailed: printedPanels.some((p) => p.includes('** APP LAUNCH FAILED **')),
+            status: rec?.status,
+            exitCode: rec?.exitCode,
+        };
+    }
+
+    // Scenario 8: Mac fast crash before startDebugging resolves -> no SUCCEEDED, crashReason recorded
+    {
+        stateMap.set('buildTaskConfig', macConfig);
+        setInstantPassBuild();
+        printedPanels.length = 0;
+        hooks.onStartDebugging = async (_f, cfg, ctl) => {
+            const s = { id: 'vsx-mac-fastcrash', name: cfg.name, configuration: cfg };
+            const trackers = ctl.createTrackers(s);
+            ctl.fireStart(s);
+            for (const t of trackers) {
+                t.onDidSendMessage?.({ type: 'event', event: 'process', body: { systemProcessId: 61111 } });
+                t.onDidSendMessage?.({ type: 'event', event: 'stopped', body: { reason: 'breakpoint', description: 'Fatal error: boom' } });
+                t.onDidSendMessage?.({ type: 'event', event: 'terminated' });
+                t.onWillStopSession?.();
+            }
+            ctl.fireEnd(s);
+            return true;
+        };
+        await runCmd('vsxcode.sidebar.buildAndRun');
+        await new Promise((r) => setTimeout(r, 80));
+        const idx = await readLatest(spec.workspace);
+        const rec = idx?.latest ? await readRec(idx.latest.recordPath) : null;
+        out.macFastCrash = {
+            printedSucceeded: printedPanels.some((p) => p.includes('** APP LAUNCH SUCCEEDED **')),
+            status: rec?.status,
+            crashReason: rec?.launch?.crashReason,
+        };
+    }
+
+    // Scenario 9: Mac unclaimed (a) !ownedSession, (b) unclaimed-but-owned tracked:false, (c) unclaimed early-terminated
+    {
+        stateMap.set('buildTaskConfig', macConfig);
+        setInstantPassBuild();
+        // 9a: no tracker, no session start
+        printedPanels.length = 0;
+        hooks.onStartDebugging = async () => true;
+        await runCmd('vsxcode.sidebar.buildAndRun');
+        const idx9a = await readLatest(spec.workspace);
+        const rec9a = idx9a?.latest ? await readRec(idx9a.latest.recordPath) : null;
+        const suc9a = printedPanels.some((p) => p.includes('** APP LAUNCH SUCCEEDED **'));
+
+        // 9b: no tracker, ownedSession started, ends later via onDebugEnd -> passed
+        printedPanels.length = 0;
+        let session9b;
+        hooks.onStartDebugging = async (_f, cfg, ctl) => {
+            session9b = { id: 'vsx-mac-unclaimed-9b', name: cfg.name, configuration: cfg };
+            ctl.fireStart(session9b);
+            return true;
+        };
+        await runCmd('vsxcode.sidebar.buildAndRun');
+        const suc9b = printedPanels.some((p) => p.includes('** APP LAUNCH SUCCEEDED **'));
+        endDebugEmitter.fire(session9b);
+        await new Promise((r) => setTimeout(r, 80));
+        const idx9b = await readLatest(spec.workspace);
+        const rec9b = idx9b?.latest ? await readRec(idx9b.latest.recordPath) : null;
+
+        // 9c: no tracker, ownedSession starts AND terminates before startDebugging returns -> no SUCCEEDED, passed, clean not wedged
+        printedPanels.length = 0;
+        hooks.onStartDebugging = async (_f, cfg, ctl) => {
+            const s = { id: 'vsx-mac-unclaimed-9c', name: cfg.name, configuration: cfg };
+            ctl.fireStart(s);
+            ctl.fireEnd(s);
+            return true;
+        };
+        await runCmd('vsxcode.sidebar.buildAndRun');
+        const suc9c = printedPanels.some((p) => p.includes('** APP LAUNCH SUCCEEDED **'));
+        const idx9c = await readLatest(spec.workspace);
+        const rec9c = idx9c?.latest ? await readRec(idx9c.latest.recordPath) : null;
+        warnings.length = 0;
+        await runCmd('vsxcode.sidebar.cleanDerivedData');
+
+        out.macUnclaimed = {
+            a_suc: suc9a, a_status: rec9a?.status,
+            b_suc: suc9b, b_status: rec9b?.status,
+            c_suc: suc9c, c_status: rec9c?.status, c_cleanBusy: warnings.some((w) => w.includes('Cannot clean DerivedData')),
+        };
+    }
+
+    // Scenario 10: Mac startError written to launch.log
+    {
+        stateMap.set('buildTaskConfig', macConfig);
+        setInstantPassBuild();
+        hooks.onStartDebugging = async () => { throw new Error('code sign invalid'); };
+        await runCmd('vsxcode.sidebar.buildAndRun');
+        const idx = await readLatest(spec.workspace);
+        const rec = idx?.latest ? await readRec(idx.latest.recordPath) : null;
+        out.macStartError = {
+            status: rec?.status,
+            hasErrLog: (rec?.launch?.tailLines || []).some((l) => l.includes('code sign invalid')),
+            lastFailureId: idx?.lastFailure?.id,
+        };
+    }
+
+    // Scenario 11: cancelActiveRun() mid-Mac-launch (running === false after macLaunchTracker added session) -> 'cancelled' preserving lastFailure
+    {
+        stateMap.set('buildTaskConfig', macConfig);
+        setInstantPassBuild();
+        const priorFailId = (await readLatest(spec.workspace))?.lastFailure?.id;
+        hooks.onStartDebugging = async (_f, cfg, ctl) => {
+            const s = { id: 'vsx-mac-midcancel', name: cfg.name, configuration: cfg };
+            const trackers = ctl.createTrackers(s);
+            ctl.fireStart(s);
+            // Notice: running is still false (no launch success / process event yet!)
+            hooks.onStopDebugging = async (stopped, sctl) => {
+                for (const t of trackers) { t.onWillStopSession?.(); }
+                if (stopped) sctl.fireEnd(stopped);
+            };
+            return true;
+        };
+        await runCmd('vsxcode.sidebar.buildAndRun');
+        // Cancel via buildCmd -> cancelActiveRun() must finalize as 'cancelled' BEFORE stopDebugging fires onWillStopSession!
+        hooks.onExecuteBuildTask = async (task, ctl) => {
+            const exec = { task, terminate() {} };
+            setTimeout(() => { ctl.fireProcessEnd(exec, 65); ctl.fireTaskEnd(exec); }, 10);
+            return exec;
+        };
+        await runCmd('vsxcode.sidebar.build');
+        await new Promise((r) => setTimeout(r, 80));
+        hooks.onStopDebugging = null;
+        const idx = await readLatest(spec.workspace);
+        const launchRec = idx?.byKind?.launch ? await readRec(idx.byKind.launch.recordPath) : null;
+        out.macMidCancel = {
+            status: launchRec?.status,
+            priorFailPreserved: priorFailId !== undefined && idx?.lastFailure?.id === priorFailId,
+        };
+    }
+
+    // Scenario 12a & 12b: Failed simctl install & failed devicectlInstall create failed launch Run Records
+    {
+        stateMap.set('buildTaskConfig', simConfig);
+        setInstantPassBuild();
+        printedPanels.length = 0;
+        hooks.simInstall = async () => {
+            const err = new Error('Command failed: simctl install');
+            err.code = 127;
+            err.stderr = 'An error was encountered processing the simulator install';
+            throw err;
+        };
+        await runCmd('vsxcode.sidebar.buildAndRun');
+        const idxSim = await readLatest(spec.workspace);
+        const recSim = idxSim?.latest ? await readRec(idxSim.latest.recordPath) : null;
+        const simBanner = printedPanels.some((p) => p.includes('** APP INSTALL FAILED **'));
+
+        stateMap.set('buildTaskConfig', devConfig);
+        setInstantPassBuild();
+        printedPanels.length = 0;
+        hooks.devInstall = async () => {
+            const err = new Error('devicectl failed');
+            err.code = 'ENOENT';
+            err.stderr = 'device locked during install';
+            throw err;
+        };
+        await runCmd('vsxcode.sidebar.buildAndRun');
+        const idxDev = await readLatest(spec.workspace);
+        const recDev = idxDev?.latest ? await readRec(idxDev.latest.recordPath) : null;
+        const devBanner = printedPanels.some((p) => p.includes('** APP INSTALL FAILED **'));
+        out.installFailures = {
+            simBanner, simKind: recSim?.kind, simStatus: recSim?.status, simExit: recSim?.exitCode,
+            simHasStderr: (recSim?.launch?.tailLines || []).some((l) => l.includes('simulator install')),
+            devBanner, devKind: recDev?.kind, devStatus: recDev?.status, devExit: recDev?.exitCode,
+            devHasStderr: (recDev?.launch?.tailLines || []).some((l) => l.includes('device locked during install')),
+        };
+    }
+
+    // Scenario 13: Device DAP process event sets launch.pid
+    {
+        stateMap.set('buildTaskConfig', devConfig);
+        setInstantPassBuild();
+        hooks.devInstall = async () => ({ stdout: '', stderr: '' });
+        process.env.MOCK_XCRUN_MODE = 'launch-sleep';
+        let devSession;
+        let devTrackers = [];
+        hooks.onStartDebugging = async (_f, cfg, ctl) => {
+            devSession = { id: 'vsx-dev-pid-1', name: cfg.name, configuration: cfg };
+            devTrackers = ctl.createTrackers(devSession);
+            ctl.fireStart(devSession);
+            for (const t of devTrackers) {
+                t.onDidSendMessage?.({ type: 'event', event: 'process', body: { systemProcessId: 42424 } });
+            }
+            return true;
+        };
+        await runCmd('vsxcode.sidebar.buildAndRun');
+        for (const t of devTrackers) {
+            t.onWillReceiveMessage?.({ type: 'request', command: 'disconnect' });
+            t.onWillStopSession?.();
+        }
+        endDebugEmitter.fire(devSession);
+        await new Promise((r) => setTimeout(r, 120));
+        const idx = await readLatest(spec.workspace);
+        const rec = idx?.latest ? await readRec(idx.latest.recordPath) : null;
+        out.devDapPid = { status: rec?.status, pid: rec?.launch?.pid };
+    }
+
+    // Scenario 14a: Clean DerivedData warns busy during active Simulator install (activeBuildAndRuns > 0, zero tasks/debug)
+    {
+        stateMap.set('buildTaskConfig', simConfig);
+        setInstantPassBuild();
+        let releaseInstall;
+        const installEntered = new Promise((r) => {
+            hooks.simInstall = async () => {
+                r();
+                await new Promise((res) => { releaseInstall = res; });
+                throw Object.assign(new Error('abort after check'), { code: 1 });
+            };
+        });
+        const runP = runCmd('vsxcode.sidebar.buildAndRun');
+        await installEntered;
+        warnings.length = 0;
+        await runCmd('vsxcode.sidebar.cleanDerivedData');
+        const busyDuringInstall = warnings.some((w) => w.includes('Cannot clean DerivedData'));
+        releaseInstall();
+        await runP;
+        out.busyInstall = { busyDuringInstall };
+    }
+
+    // Scenario 14b: Clean DerivedData busy AND deactivate() awaiting pendingRunFinalizers after macLaunchTracker.onWillStopSession() emptied activeMacLaunches
+    {
+        stateMap.set('buildTaskConfig', macConfig);
+        setInstantPassBuild();
+        let macSession;
+        let macTrackers = [];
+        hooks.onStartDebugging = async (_f, cfg, ctl) => {
+            macSession = { id: 'vsx-mac-finalizer-1', name: cfg.name, configuration: cfg };
+            macTrackers = ctl.createTrackers(macSession);
+            ctl.fireStart(macSession);
+            for (const t of macTrackers) {
+                t.onDidSendMessage?.({ type: 'response', command: 'launch', success: true });
+            }
+            return true;
+        };
+        await runCmd('vsxcode.sidebar.buildAndRun');
+        // Hold the atomic rename open after session teardown so only pendingRunFinalizers keeps Clean DerivedData busy.
+        hooks.renameDelayMs = 250;
+        hooks.renameFinishedAt = 0;
+        for (const t of macTrackers) {
+            t.onWillReceiveMessage?.({ type: 'request', command: 'disconnect' });
+            t.onWillStopSession?.();
+        }
+        endDebugEmitter.fire(macSession);
+        await new Promise((r) => setTimeout(r, 20));
+        warnings.length = 0;
+        await runCmd('vsxcode.sidebar.cleanDerivedData');
+        const busyDuringFinalize = warnings.some((w) => w.includes('Cannot clean DerivedData'));
+        const deactStart = Date.now();
+        await extension.deactivate();
+        const deactEnd = Date.now();
+        out.busyFinalizeAndDeactivate = {
+            busyDuringFinalize,
+            deactWaitedMs: deactEnd - deactStart,
+            awaitedPastRename: hooks.renameFinishedAt > 0 && deactEnd >= hooks.renameFinishedAt,
+        };
+    }
+
+    process.stdout.write(`${JSON.stringify(out)}\n`);
+}
+
+function checkBuildAndRunOrchestration(tmpRoot) {
+    console.log('compiled extension.js Build & Run orchestration (isolated HOME + stubbed vscode)');
+    const fakeHome = path.join(tmpRoot, 'orch-home');
+    const fakeTmp = path.join(tmpRoot, 'orch-tmp');
+    const fakeBin = path.join(tmpRoot, 'orch-bin');
+    const ws = path.join(tmpRoot, 'orch-workspace');
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.mkdirSync(fakeTmp, { recursive: true });
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.mkdirSync(path.join(ws, 'VSXcodeCheck.xcodeproj'), { recursive: true });
+
+    const bgFixture = path.join(__dirname, 'fixtures', 'background-build');
+    fs.writeFileSync(
+        path.join(ws, 'VSXcodeCheck.xcodeproj', 'project.xcproj'),
+        fs.readFileSync(path.join(bgFixture, 'VSXcodeCheck.xcproj.txt'), 'utf8')
+    );
+    const src = JSON.parse(fs.readFileSync(path.join(bgFixture, 'sources.json'), 'utf8'));
+    for (const [rel, text] of Object.entries(src.files)) {
+        const full = path.join(ws, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, text);
+    }
+    fs.writeFileSync(path.join(ws, 'Package.swift'), '// swift-tools-version: 5.9\n// Managed by VSXcode — changes will be overwritten\n\nimport PackageDescription\n\nlet package = Package(name: "VSXcodeCheck")\n');
+    // Stand-in xcrun + plutil on PATH for TaskTerminal shell commands (simctl/devicectl launch)
+    fs.writeFileSync(path.join(fakeBin, 'plutil'), '#!/bin/sh\necho "com.example.vsxcodecheck"\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(fakeBin, 'xcrun'), `#!/usr/bin/env node
+const mode = process.env.MOCK_XCRUN_MODE || '';
+if (mode === 'launch-sleep') { setTimeout(() => process.exit(0), 10000); return; }
+if (mode === 'launch-exit-0-fast') { setTimeout(() => process.exit(0), 40); return; }
+process.exit(0);
+`, { mode: 0o755 });
+
+    const child = spawnSync(process.execPath, [__filename, '--extension-orch-child', JSON.stringify({ workspace: ws })], {
+        encoding: 'utf8',
+        timeout: 60000,
+        env: { ...process.env, HOME: fakeHome, TMPDIR: fakeTmp, PATH: `${fakeBin}:${process.env.PATH}` },
+    });
+    if (child.status !== 0) {
+        report(false, 'extension orchestration child completed', `exit=${child.status} stderr=${(child.stderr || '').slice(0, 600)}`);
+        return;
+    }
+    const r = JSON.parse(child.stdout.trim());
+
+    report(r.midBuildRace.buildCount === 2 && r.midBuildRace.installCalls === 0,
+        'mid-build restart race: Build 1 delayed exit 0 does not resolve Build 2 (exiting 65) or trigger install',
+        JSON.stringify(r.midBuildRace));
+    report(r.preResolveEnd.elapsedMs < 1000,
+        'executeTaskAndWait resolves pre-resolve onDidEndTask abort immediately without hanging',
+        `${r.preResolveEnd.elapsedMs}ms`);
+    report(r.fetchTasksCancel.buildsStarted === 1 && r.fetchTasksCancel.ensureBuilds === 1 && !r.fetchTasksCancel.ensureBuildTerminated,
+        'cancelling during fetchTasks or ensureProjectData lets only the latest run start Build without cancelling it',
+        JSON.stringify(r.fetchTasksCancel));
+    report(
+        r.scopedStop.stoppedSessions.includes('vsx-mac-1')
+            && !r.scopedStop.stoppedSessions.includes('<UNSCOPED>')
+            && !r.scopedStop.stoppedSessions.includes('unrelated-node-1'),
+        'cancelActiveRun stops only owned VSXcode sessions and never stops or adopts an unrelated debug session',
+        JSON.stringify(r.scopedStop.stoppedSessions)
+    );
+    report(
+        !r.simStartThrow.threw && r.simStartThrow.redBanner
+            && r.simStartThrow.status === 'failed' && r.simStartThrow.hasErrLog
+            && r.simStartThrow.activeTasks === 0,
+        'Simulator startDebugging throw is caught, terminates console task, prints red failure banner, and records failed launch',
+        JSON.stringify(r.simStartThrow)
+    );
+    report(
+        !r.devStartFail.threw && r.devStartFail.throwStatus === 'failed' && r.devStartFail.throwHasErr
+            && r.devStartFail.falseRedBanner && r.devStartFail.falseStatus === 'failed'
+            && r.devStartFail.activeTasks === 0,
+        'Device startDebugging throw and !started both print red banner, terminate console task, and record failed launch',
+        JSON.stringify(r.devStartFail)
+    );
+    report(
+        r.cancelMidAttach.status === 'cancelled' && r.cancelMidAttach.preservedPriorFail && !r.cancelMidAttach.cleanWarnedBusy,
+        'cancel mid-attach (!started) cleans activeAppAttachSessions and records cancelled',
+        JSON.stringify(r.cancelMidAttach)
+    );
+    report(
+        r.simEarlyExit0.bannerFailed && r.simEarlyExit0.status === 'failed' && r.simEarlyExit0.exitCode === 1,
+        'Simulator Build & Run wires expectsDebuggerAttach so pre-attach exit 0 records failed (exitCode 1)',
+        JSON.stringify(r.simEarlyExit0)
+    );
+    report(
+        !r.macFastCrash.printedSucceeded && r.macFastCrash.status === 'failed' && r.macFastCrash.crashReason === 'Fatal error: boom',
+        'Mac fast crash before startDebugging resolves skips APP LAUNCH SUCCEEDED and records crashReason',
+        JSON.stringify(r.macFastCrash)
+    );
+    report(
+        !r.macUnclaimed.a_suc && r.macUnclaimed.a_status === 'cancelled'
+            && r.macUnclaimed.b_suc && r.macUnclaimed.b_status === 'passed'
+            && !r.macUnclaimed.c_suc && r.macUnclaimed.c_status === 'passed' && !r.macUnclaimed.c_cleanBusy,
+        'Mac unclaimed fallback handles !ownedSession (cancelled), tracked:false clean stop (passed), and pre-resolve termination without wedging Clean',
+        JSON.stringify(r.macUnclaimed)
+    );
+    report(
+        r.macStartError.status === 'failed' && r.macStartError.hasErrLog,
+        'Mac startDebugging throw logs error into launch.log and records failed',
+        JSON.stringify(r.macStartError)
+    );
+    report(
+        r.macMidCancel.status === 'cancelled' && r.macMidCancel.priorFailPreserved,
+        'cancelActiveRun mid-Mac-launch (running=false after tracker claimed) records cancelled instead of failed',
+        JSON.stringify(r.macMidCancel)
+    );
+    report(
+        r.installFailures.simBanner && r.installFailures.simKind === 'launch' && r.installFailures.simStatus === 'failed'
+            && r.installFailures.simExit === 127 && r.installFailures.simHasStderr
+            && r.installFailures.devBanner && r.installFailures.devKind === 'launch' && r.installFailures.devStatus === 'failed'
+            && r.installFailures.devExit === 1 && r.installFailures.devHasStderr,
+        'failed simctl install and devicectlInstall record failed launch Run Records with stderr and normalized exitCode',
+        JSON.stringify(r.installFailures)
+    );
+    report(
+        r.devDapPid.status === 'passed' && r.devDapPid.pid === 42424,
+        'Device dyldTracker DAP process event sets launch.pid on LaunchRunRecord',
+        JSON.stringify(r.devDapPid)
+    );
+    report(
+        r.busyInstall.busyDuringInstall
+            && r.busyFinalizeAndDeactivate.busyDuringFinalize
+            && r.busyFinalizeAndDeactivate.awaitedPastRename,
+        'Clean DerivedData warns busy during active install and in-flight Mac finalize, and deactivate() awaits pendingRunFinalizers',
+        JSON.stringify({ install: r.busyInstall, finalize: r.busyFinalizeAndDeactivate })
+    );
+}
+
 (async () => {
     if (process.argv[2] === '--task-provider-child') {
         await runTaskProviderChild(JSON.parse(process.argv[3]));
+        return;
+    }
+    if (process.argv[2] === '--extension-orch-child') {
+        await runExtensionOrchChild(JSON.parse(process.argv[3]));
         return;
     }
 
@@ -2539,6 +3576,7 @@ async function checkLiveXcode27(tmpRoot) {
         await checkDapObserversAndLaunchOutcome(tmpRoot);
         checkTaskProviderIntegration(tmpRoot);
         await checkTestControllerIntegration(tmpRoot);
+        checkBuildAndRunOrchestration(tmpRoot);
         await checkLiveDapLaunch(tmpRoot);
         await checkLiveXcode27(tmpRoot);
 

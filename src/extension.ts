@@ -1158,8 +1158,13 @@ interface PendingMacLaunch {
     observer: DapLaunchObserver;
     claimedSession?: vscode.DebugSession;
 }
+interface ActiveMacLaunch {
+    session: vscode.DebugSession;
+    observer: DapLaunchObserver;
+    tracked: boolean;
+}
 let pendingMacLaunch: PendingMacLaunch | undefined;
-const activeMacLaunches = new Map<string, DapLaunchObserver>();
+const activeMacLaunches = new Map<string, ActiveMacLaunch>();
 
 interface PendingAppAttach {
     name: string;
@@ -1169,12 +1174,23 @@ interface PendingAppAttach {
     claimedSession?: vscode.DebugSession;
 }
 interface ActiveAppAttachSession {
+    session: vscode.DebugSession;
     config: BuildTaskConfig;
     handle: ActiveLaunchAttachHandle;
     observer: DapAttachObserver;
 }
 let pendingAppAttach: PendingAppAttach | undefined;
 const activeAppAttachSessions = new Map<string, ActiveAppAttachSession>();
+const pendingRunFinalizers = new Set<Promise<unknown>>();
+let activeBuildAndRuns = 0;
+
+function trackFinalizer<T>(promise: Promise<T>): Promise<T> {
+    pendingRunFinalizers.add(promise);
+    void promise.finally(() => {
+        pendingRunFinalizers.delete(promise);
+    });
+    return promise;
+}
 
 interface SymbolPreparation {
     folderName: string;
@@ -1214,33 +1230,119 @@ function printToSharedPanel(message: string, color = '33'): void {
     vscode.tasks.executeTask(task);
 }
 
-async function cancelActiveRun(): Promise<void> {
-    currentRunId++;
+async function cancelActiveRun(): Promise<number> {
+    const runId = ++currentRunId;
+    const prevConsole = consoleExecution;
+    const prevBuild = buildExecution;
 
     activeTaskProvider?.markActiveLaunchStopping();
-    if (vscode.debug.activeDebugSession) {
-        await vscode.debug.stopDebugging();
+    const ownedSessions = new Set<vscode.DebugSession>();
+    if (activeDebugSession) {
+        ownedSessions.add(activeDebugSession);
     }
-    if (consoleExecution) {
-        consoleExecution.terminate();
-        consoleExecution = undefined;
+    for (const entry of activeAppAttachSessions.values()) {
+        entry.handle.markUserStop();
+        ownedSessions.add(entry.session);
     }
-    if (buildExecution) {
-        buildExecution.terminate();
-        buildExecution = undefined;
+    // Keep pendingMacLaunch intact so an in-flight buildAndDebugMac sessionCapture can still reap any late-starting session.
+    if (pendingMacLaunch) {
+        void trackFinalizer(pendingMacLaunch.observer.finalize({ cancelled: true }));
     }
+    for (const [id, entry] of [...activeMacLaunches]) {
+        activeMacLaunches.delete(id);
+        void trackFinalizer(entry.observer.finalize({ cancelled: true }));
+        ownedSessions.add(entry.session);
+    }
+    if (ownedSessions.size > 0) {
+        const stopList = [...ownedSessions];
+        const settled = await Promise.allSettled(stopList.map((session) => Promise.resolve().then(() => vscode.debug.stopDebugging(session))));
+        for (let i = 0; i < settled.length; i++) {
+            if (settled[i].status === 'rejected') {
+                const failedSession = stopList[i];
+                const attachEntry = activeAppAttachSessions.get(failedSession.id);
+                if (attachEntry) {
+                    activeAppAttachSessions.delete(failedSession.id);
+                    attachEntry.observer.onSessionEnd({ cancelled: true });
+                }
+                if (activeDebugSession === failedSession) {
+                    activeDebugSession = undefined;
+                    activeDebugConfig = undefined;
+                }
+            }
+        }
+    }
+    if (prevConsole) {
+        prevConsole.terminate();
+        if (consoleExecution === prevConsole) {
+            consoleExecution = undefined;
+        }
+    }
+    if (prevBuild) {
+        prevBuild.terminate();
+        if (buildExecution === prevBuild) {
+            buildExecution = undefined;
+        }
+    }
+    return runId;
 }
 
 function executeTaskAndWait(task: vscode.Task, onStart?: (exec: vscode.TaskExecution) => void): Promise<number | undefined> {
-    return new Promise(async (resolve) => {
-        const listener = vscode.tasks.onDidEndTaskProcess((event) => {
-            if (event.execution.task === task || event.execution.task.name === task.name) {
-                listener.dispose();
-                resolve(event.exitCode);
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        let targetExecution: vscode.TaskExecution | undefined;
+        const preProcessExits = new Map<vscode.TaskExecution, number | undefined>();
+        const preEndedTasks = new Set<vscode.TaskExecution>();
+
+        const cleanup = (): void => {
+            processListener.dispose();
+            taskListener.dispose();
+        };
+        const finish = (code: number | undefined): void => {
+            if (settled) { return; }
+            settled = true;
+            cleanup();
+            resolve(code);
+        };
+
+        const processListener = vscode.tasks.onDidEndTaskProcess((event) => {
+            if (targetExecution === undefined) {
+                preProcessExits.set(event.execution, event.exitCode);
+                return;
+            }
+            if (event.execution === targetExecution) {
+                finish(event.exitCode);
             }
         });
-        const execution = await vscode.tasks.executeTask(task);
-        onStart?.(execution);
+        const taskListener = vscode.tasks.onDidEndTask((event) => {
+            if (targetExecution === undefined) {
+                preEndedTasks.add(event.execution);
+                return;
+            }
+            if (event.execution === targetExecution) {
+                finish(undefined);
+            }
+        });
+
+        Promise.resolve().then(() => vscode.tasks.executeTask(task)).then(
+            (execution) => {
+                if (preProcessExits.has(execution)) {
+                    finish(preProcessExits.get(execution));
+                    return;
+                }
+                if (preEndedTasks.has(execution)) {
+                    finish(undefined);
+                    return;
+                }
+                targetExecution = execution;
+                onStart?.(execution);
+            },
+            (error) => {
+                if (settled) { return; }
+                settled = true;
+                cleanup();
+                reject(error);
+            }
+        );
     });
 }
 
@@ -3200,325 +3302,55 @@ export function activate(context: vscode.ExtensionContext): void {
     const buildCmd = vscode.commands.registerCommand(
         'vsxcode.sidebar.build',
         async () => {
-            await cancelActiveRun();
+            const runId = await cancelActiveRun();
+            if (runId !== currentRunId) { return; }
             const config = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
             // Without the data a test target would be built as an app; during a reload this waits for it.
             const data = await sidebarProvider.ensureProjectData(config);
+            if (runId !== currentRunId) { return; }
             const target = data?.targets.find(t => t.name === config?.targetName);
             // Test target: build-for-testing (compiles test target without running)
             if (target && isTestTarget(target.productType)) {
                 const task = buildTaskProvider.createBuildForTestingTask();
                 if (task) {
-                    await executeTaskAndWait(task, (exec) => { buildExecution = exec; });
+                    await executeTaskAndWait(task, (exec) => {
+                        if (runId !== currentRunId) { exec.terminate(); return; }
+                        buildExecution = exec;
+                    });
                 } else {
                     vscode.window.showErrorMessage('Build task not available. Check configuration.');
                 }
                 return;
             }
             const tasks = await vscode.tasks.fetchTasks({ type: TASK_TYPE });
+            if (runId !== currentRunId) { return; }
             const buildTask = tasks.find((t) => t.name === 'Build');
             if (buildTask) {
-                await executeTaskAndWait(buildTask, (exec) => { buildExecution = exec; });
+                await executeTaskAndWait(buildTask, (exec) => {
+                    if (runId !== currentRunId) { exec.terminate(); return; }
+                    buildExecution = exec;
+                });
             } else {
                 vscode.window.showErrorMessage('Build task not available. Check configuration.');
             }
         }
     );
 
-    // ── Debug orchestration ─────────────────────────────────────
-    async function buildAndDebugSimulator(config: BuildTaskConfig): Promise<void> {
-        // When first-launch is pending, simulator builds fail with a cryptic exit 70
-        // ("no device matched the destination") — prompt up front instead.
-        if (!(await isXcodeFirstLaunchComplete())) {
-            log('[simulator-debug] Xcode first-launch incomplete — simulator build unavailable');
-            printToSharedPanel('** Xcode setup incomplete — simulators and devices are unavailable. Finish Xcode setup, then try again. **', '33');
-            promptXcodeFirstLaunch();
-            return;
-        }
-        await cancelActiveRun();
-        const runId = currentRunId;
-
-        // 1. Fetch and execute build task, wait for completion
-        const tasks = await vscode.tasks.fetchTasks({ type: TASK_TYPE });
-        const buildTask = tasks.find((t) => t.name === 'Build');
-        if (!buildTask) {
-            vscode.window.showErrorMessage('Build task not available. Check configuration.');
-            return;
-        }
-
-        // Use shared panel so build output and console share the same terminal
-        buildTask.presentationOptions = {
-            reveal: vscode.TaskRevealKind.Always,
-            panel: vscode.TaskPanelKind.Shared,
-            showReuseMessage: false,
-            clear: true,
-        };
-
-        log('[simulator-debug] starting build...');
-        const exitCode = await executeTaskAndWait(buildTask, (exec) => { buildExecution = exec; });
-        if (runId !== currentRunId) return;
-        if (exitCode !== 0) {
-            log(`[simulator-debug] build failed with exit code ${exitCode}`);
-            return;
-        }
-        log('[simulator-debug] build succeeded');
-
-        const udid = config.simulatorUdid || config.simulatorDevice;
-        const appPath = builtAppPath(config, projectRoot);
-
-        const resolved = await resolveBundleIdForLaunch({
-            appPath,
-            pbxprojPath: definitionFileIfAny(path.join(projectRoot, config.projectFile)),
-            targetName: config.targetName,
-            configurationName: buildConfigurationOf(config),
-            devBundleId: config.devBundleId,
-        });
-        if (!resolved) {
-            log('[simulator-debug] ERROR: could not resolve bundle id (no Info.plist, no project file)');
-            vscode.window.showErrorMessage('Could not resolve bundle id for launch. Check the build output.');
-            return;
-        }
-        const bundleId = resolved.bundleId;
-        if (runId !== currentRunId) return;
-
-        // Not awaited so the prompt can't gate install/launch; the orphan's bundle id differs, so removing it can't touch this build.
-        everyConfigurationBundleIdOf(config)
-            .then((ids) => offerSimulatorTwinUninstall(log, context.workspaceState, udid, appPath, bundleId, ids))
-            .then((didUninstall) => {
-                // The post-install refresh usually runs before the prompt resolves, leaving a stale orphan warning behind.
-                if (didUninstall) { sidebarProvider.refresh(); }
-            })
-            .catch((error) => log(`[simulator-debug] twin uninstall check failed: ${error}`));
-
-        // 2. Boot simulator and install app
-        const cp = await import('child_process');
-        log(`[simulator-debug] installing ${appPath} (bundleId=${bundleId}, source=${resolved.source})`);
-        await new Promise<void>((resolve, reject) => {
-            cp.exec(simulatorInstallCommandLine(udid, bundleId, appPath), (error) => error ? reject(error) : resolve());
-        });
-        if (runId !== currentRunId) return;
-        // The app is installed either way, so a simulator that won't show is reported, not fatal.
-        try {
-            await revealSimulator(udid);
-        } catch (error) {
-            const message = (error as { message?: string }).message || String(error);
-            log(`[simulator-debug] could not reveal the simulator: ${message}`);
-            // A notification, not the shared panel: the console task claims that panel next.
-            vscode.window.showWarningMessage('VSXcode could not open the simulator window. The app is installed and will still launch.');
-        }
-        if (runId !== currentRunId) return;
-        sidebarProvider.refresh();
-        const mtimeInfo = await getInstalledAppExecutableMtime(udid, bundleId);
-        if (mtimeInfo) {
-            log(`[simulator-debug] install succeeded — executable mtime ${formatMtime(mtimeInfo.mtimeMs)} (${path.basename(mtimeInfo.executablePath)})`);
-        } else {
-            log('[simulator-debug] install succeeded');
-        }
-        log(`[simulator-debug] launching ${bundleId}`);
-
-        const folder = vscode.workspace.workspaceFolders?.[0];
-        if (!folder) {
-            vscode.window.showErrorMessage('No workspace folder found.');
-            return;
-        }
-
-        // 3. Snapshot processes already alive, so the pid attached to afterwards is
-        //    provably the one this run launched rather than a leftover.
-        const processQuery: SimulatorAppQuery = {
-            udid,
-            productName: config.productName,
-            executablePath: mtimeInfo?.executablePath,
-        };
-        const preLaunchPids = new Set(
-            (await listSimulatorAppProcesses(processQuery)).map((p) => p.pid)
-        );
-        if (preLaunchPids.size > 0) {
-            log(`[simulator-debug] ${preLaunchPids.size} pre-existing process(es) on this simulator will be ignored: ${[...preLaunchPids].join(', ')}`);
-        }
-        if (runId !== currentRunId) return;
-
-        // 4. Launch app with console streaming via task. --wait-for-debugger leaves
-        //    the process suspended indefinitely, so attaching after launch is safe.
-        // From this run's selection: a pick made since the build began must not send the launch to another products folder.
-        const launchFolder = vscode.workspace.workspaceFolders?.[0];
-        if (!launchFolder) {
-            log('[simulator-debug] ERROR: no workspace folder for the Run and Debug task');
-            return;
-        }
-        const launchTask = buildTaskProvider.createRunAndDebugTask(config, launchFolder, { bundleId });
-        log('[simulator-debug] starting console task...');
-        consoleExecution = await vscode.tasks.executeTask(launchTask);
-        if (runId !== currentRunId) return;
-
-        // 5. Wait for the suspended process, racing the console task so a failed
-        //    launch surfaces immediately instead of burning the whole timeout.
-        const abortOnConsoleExit = new AbortController();
-        const consoleExitListener = vscode.tasks.onDidEndTaskProcess((event) => {
-            if (event.execution.task.name === launchTask.name) { abortOnConsoleExit.abort(); }
-        });
-        let appProcess: SimulatorAppProcess | undefined;
-        try {
-            appProcess = await waitForNewSimulatorAppProcess(processQuery, preLaunchPids, {
-                signal: abortOnConsoleExit.signal,
-            });
-        } finally {
-            consoleExitListener.dispose();
-        }
-        if (runId !== currentRunId) return;
-        if (!appProcess) {
-            if (abortOnConsoleExit.signal.aborted) {
-                log('[simulator-debug] ERROR: console task exited before the app process appeared');
-                // The console pty closed with the task, so writeToConsole would be dropped.
-                printToSharedPanel('** APP LAUNCH FAILED **', '31');
-            } else {
-                log('[simulator-debug] ERROR: timed out waiting for the app process');
-                buildTaskProvider.writeToConsole('\r\n\x1b[31m** APP LAUNCH FAILED **\x1b[0m\r\n\r\n');
-                buildTaskProvider.markActiveLaunchFailed();
-                consoleExecution?.terminate();
-            }
-            consoleExecution = undefined;
-            return;
-        }
-        log(`[simulator-debug] app process pid ${appProcess.pid} (stat ${appProcess.stat})`);
-        buildTaskProvider.updateActiveLaunch({ pid: appProcess.pid });
-
-        // 6. Attach to that exact pid.
-        const debugConfig: vscode.DebugConfiguration = {
-            type: 'lldb-dap',
-            request: 'attach',
-            name: `Debug ${config.productName}`,
-            stopOnEntry: false,
-            attachCommands: [
-                `process attach --pid ${appProcess.pid}`,
-            ]
-        };
-        log('[simulator-debug] starting debug session...');
-        const attachHandle = buildTaskProvider.attachActiveLaunch();
-        const pendingEntry: PendingAppAttach | undefined = attachHandle
-            ? { name: debugConfig.name, config, handle: attachHandle }
-            : undefined;
-        if (pendingEntry) {
-            pendingAppAttach = pendingEntry;
-        }
-        // A cancel inside this await lands before the session registers, so only an owned reference can reap it.
-        let startedSession: vscode.DebugSession | undefined;
-        const sessionCapture = vscode.debug.onDidStartDebugSession((session) => {
-            if (!startedSession && session.name === debugConfig.name
-                && ((pendingEntry && (pendingEntry.claimedSession === session || pendingAppAttach === pendingEntry))
-                    || (!pendingEntry && runId === currentRunId))) {
-                startedSession = session;
-            }
-        });
-        let started = false;
-        try {
-            started = await vscode.debug.startDebugging(folder, debugConfig);
-        } catch (error) {
-            if (pendingEntry?.claimedSession) {
-                activeAppAttachSessions.delete(pendingEntry.claimedSession.id);
-                pendingEntry.observer?.onSessionEnd();
-            }
-            throw error;
-        } finally {
-            sessionCapture.dispose();
-            if (pendingEntry && pendingAppAttach === pendingEntry) {
-                pendingAppAttach = undefined;
-            }
-        }
-        const debugSession = pendingEntry?.claimedSession ?? startedSession;
-        if (runId !== currentRunId) {
-            if (debugSession) {
-                log('[simulator-debug] run cancelled during attach — stopping orphaned session');
-                vscode.debug.stopDebugging(debugSession);
-            }
-            return;
-        }
-        if (!started) {
-            log('[simulator-debug] debug session failed to start');
-            buildTaskProvider.writeToConsole('\r\n\x1b[31m** APP LAUNCH FAILED **\x1b[0m\r\n\r\n');
-            buildTaskProvider.markActiveLaunchFailed();
-            if (pendingEntry?.claimedSession) {
-                activeAppAttachSessions.delete(pendingEntry.claimedSession.id);
-                pendingEntry.observer?.onSessionEnd();
-            }
-            consoleExecution?.terminate();
-            consoleExecution = undefined;
-        } else if (!pendingEntry?.observer?.hasEnded) {
-            log('[simulator-debug] debug session started');
-            buildTaskProvider.writeToConsole('\r\n\x1b[32m** APP LAUNCH SUCCEEDED **\x1b[0m\r\n\r\n');
-            attachHandle?.markRunning();
-            activeDebugSession = debugSession ?? vscode.debug.activeDebugSession;
-            activeDebugConfig = config;
-        }
-    }
-
-    async function buildAndDebugMac(config: BuildTaskConfig): Promise<void> {
-        await cancelActiveRun();
-        const runId = currentRunId;
-
-        // 1. Fetch and execute build task, wait for completion
-        const tasks = await vscode.tasks.fetchTasks({ type: TASK_TYPE });
-        const buildTask = tasks.find((t) => t.name === 'Build');
-        if (!buildTask) {
-            vscode.window.showErrorMessage('Build task not available. Check configuration.');
-            return;
-        }
-
-        // Use shared panel so build output and the launch banner share a terminal
-        buildTask.presentationOptions = {
-            reveal: vscode.TaskRevealKind.Always,
-            panel: vscode.TaskPanelKind.Shared,
-            showReuseMessage: false,
-            clear: true,
-        };
-
-        log('[mac-debug] starting build...');
-        const exitCode = await executeTaskAndWait(buildTask, (exec) => { buildExecution = exec; });
-        if (runId !== currentRunId) return;
-        if (exitCode !== 0) {
-            log(`[mac-debug] build failed with exit code ${exitCode}`);
-            return;
-        }
-        log('[mac-debug] build succeeded');
-
-        // 2. Locate the built .app and its executable. macOS bundles keep
-        //    Info.plist (and the Mach-O) under Contents/, unlike iOS where
-        //    Info.plist sits at the bundle root.
-        const appPath = builtAppPath(config, projectRoot);
-        const infoPlist = path.join(appPath, 'Contents', 'Info.plist');
-        const executableName = (await readInfoPlistExecutable(infoPlist)) || config.productName;
-        const program = path.join(appPath, 'Contents', 'MacOS', executableName);
-        let bundleId = await readInfoPlistBundleId(infoPlist);
-        if (!bundleId) {
-            const pbxPath = definitionFileIfAny(path.join(projectRoot, config.projectFile));
-            if (pbxPath) {
-                const fromPbx = await parseBundleIdFromPbxproj(pbxPath, config.targetName, buildConfigurationOf(config));
-                if (fromPbx) {
-                    bundleId = effectiveBundleId(fromPbx, config.devBundleId);
-                }
-            }
-        }
-        if (runId !== currentRunId) return;
-
-        const folder = vscode.workspace.workspaceFolders?.[0];
-        if (!folder) {
-            vscode.window.showErrorMessage('No workspace folder found.');
-            return;
-        }
-
-        // 3. Launch under lldb-dap directly. lldb owns the process lifecycle,
-        //    streams stdout/stderr to the Debug Console, and terminates it when
-        //    the session ends — no simctl/devicectl, install, or console task.
-        const debugConfig: vscode.DebugConfiguration = {
-            type: 'lldb-dap',
-            request: 'launch',
-            name: `Debug ${config.productName}`,
-            program,
-            args: [],
-            env: {},
-            cwd: folder.uri.fsPath,
-            stopOnEntry: false,
-        };
-        const launchSession = startRun({
+    async function recordInstallFailure(
+        config: BuildTaskConfig,
+        bundleId: string | undefined,
+        stage: 'simulator' | 'device',
+        error: unknown
+    ): Promise<void> {
+        const err = error as { message?: unknown; code?: unknown; stdout?: unknown; stderr?: unknown } | null | undefined;
+        const message = typeof err?.message === 'string' && err.message.length > 0 ? err.message : String(error);
+        const stdout = typeof err?.stdout === 'string' ? err.stdout.trim() : '';
+        const stderr = typeof err?.stderr === 'string' ? err.stderr.trim() : '';
+        const rawCode = err?.code;
+        const exitCode = typeof rawCode === 'number' && Number.isSafeInteger(rawCode) && rawCode !== 0 ? rawCode : 1;
+        const prefix = stage === 'simulator' ? '[simulator-debug]' : '[physical-debug]';
+        log(`${prefix} install failed: ${message}`);
+        const installSession = startRun({
             kind: 'launch',
             workspacePath: projectRoot,
             projectFile: config.projectFile,
@@ -3531,86 +3363,492 @@ export function activate(context: vscode.ExtensionContext): void {
             xcodeVersion: formatXcodeVersion(currentXcodeToolchain()),
             log,
         });
-        const launchObserver = createDapLaunchObserver(launchSession);
-        const pendingEntry: PendingMacLaunch = {
-            program,
-            name: debugConfig.name,
-            session: launchSession,
-            observer: launchObserver,
-        };
-        if (pendingMacLaunch) {
-            const stale = pendingMacLaunch;
-            pendingMacLaunch = undefined;
-            void stale.observer.finalize({ cancelled: true });
+        installSession.appendLog(`App install failed (${stage}): ${message}\n`);
+        if (stdout) {
+            installSession.appendLog(`${stdout}\n`);
         }
-        pendingMacLaunch = pendingEntry;
+        if (stderr && !message.includes(stderr)) {
+            installSession.appendLog(`${stderr}\n`);
+        }
+        await trackFinalizer(installSession.finish({ status: 'failed', exitCode }));
+        printToSharedPanel('** APP INSTALL FAILED **', '31');
+        vscode.window.showErrorMessage(
+            stage === 'simulator'
+                ? 'Failed to install app on simulator. Check the output log for details.'
+                : 'Failed to install app. Make sure your device is connected and unlocked, then try again.'
+        );
+    }
 
-        log(`[mac-debug] launching ${program}`);
-        let startedSession: vscode.DebugSession | undefined;
-        const sessionCapture = vscode.debug.onDidStartDebugSession((s) => {
-            if (!startedSession && s.name === debugConfig.name
-                && (activeMacLaunches.get(s.id) === launchObserver || pendingMacLaunch === pendingEntry)) {
-                startedSession = s;
-            }
-        });
-        let started = false;
-        let startError: unknown;
+    // ── Debug orchestration ─────────────────────────────────────
+    async function buildAndDebugSimulator(config: BuildTaskConfig, runId: number): Promise<void> {
+        // When first-launch is pending, simulator builds fail with a cryptic exit 70
+        // ("no device matched the destination") — prompt up front instead.
+        const firstLaunchComplete = await isXcodeFirstLaunchComplete();
+        if (runId !== currentRunId) { return; }
+        if (!firstLaunchComplete) {
+            log('[simulator-debug] Xcode first-launch incomplete — simulator build unavailable');
+            printToSharedPanel('** Xcode setup incomplete — simulators and devices are unavailable. Finish Xcode setup, then try again. **', '33');
+            promptXcodeFirstLaunch();
+            return;
+        }
+
+        activeBuildAndRuns++;
         try {
-            started = await vscode.debug.startDebugging(folder, debugConfig);
-        } catch (error) {
-            startError = error;
+            // 1. Fetch and execute build task, wait for completion
+            const tasks = await vscode.tasks.fetchTasks({ type: TASK_TYPE });
+            if (runId !== currentRunId) return;
+            const buildTask = tasks.find((t) => t.name === 'Build');
+            if (!buildTask) {
+                vscode.window.showErrorMessage('Build task not available. Check configuration.');
+                return;
+            }
+
+            // Use shared panel so build output and console share the same terminal
+            buildTask.presentationOptions = {
+                reveal: vscode.TaskRevealKind.Always,
+                panel: vscode.TaskPanelKind.Shared,
+                showReuseMessage: false,
+                clear: true,
+            };
+
+            log('[simulator-debug] starting build...');
+            const exitCode = await executeTaskAndWait(buildTask, (exec) => {
+                if (runId !== currentRunId) { exec.terminate(); return; }
+                buildExecution = exec;
+            });
+            if (runId !== currentRunId) return;
+            if (exitCode !== 0) {
+                log(`[simulator-debug] build failed with exit code ${exitCode}`);
+                return;
+            }
+            log('[simulator-debug] build succeeded');
+
+            const udid = config.simulatorUdid || config.simulatorDevice;
+            const appPath = builtAppPath(config, projectRoot);
+
+            const resolved = await resolveBundleIdForLaunch({
+                appPath,
+                pbxprojPath: definitionFileIfAny(path.join(projectRoot, config.projectFile)),
+                targetName: config.targetName,
+                configurationName: buildConfigurationOf(config),
+                devBundleId: config.devBundleId,
+            });
+            if (runId !== currentRunId) return;
+            if (!resolved) {
+                log('[simulator-debug] ERROR: could not resolve bundle id (no Info.plist, no project file)');
+                vscode.window.showErrorMessage('Could not resolve bundle id for launch. Check the build output.');
+                return;
+            }
+            const bundleId = resolved.bundleId;
+
+            // Not awaited so the prompt can't gate install/launch; the orphan's bundle id differs, so removing it can't touch this build.
+            everyConfigurationBundleIdOf(config)
+                .then((ids) => offerSimulatorTwinUninstall(log, context.workspaceState, udid, appPath, bundleId, ids))
+                .then((didUninstall) => {
+                    // The post-install refresh usually runs before the prompt resolves, leaving a stale orphan warning behind.
+                    if (didUninstall) { sidebarProvider.refresh(); }
+                })
+                .catch((error) => log(`[simulator-debug] twin uninstall check failed: ${error}`));
+
+            // 2. Boot simulator and install app
+            const cp = await import('child_process');
+            log(`[simulator-debug] installing ${appPath} (bundleId=${bundleId}, source=${resolved.source})`);
+            try {
+                await new Promise<void>((resolve, reject) => {
+                    cp.exec(simulatorInstallCommandLine(udid, bundleId, appPath), (error, stdout, stderr) => {
+                        if (error) {
+                            const enriched = error as Error & { stdout?: string; stderr?: string };
+                            if (stdout) { enriched.stdout = stdout; }
+                            if (stderr) { enriched.stderr = stderr; }
+                            reject(enriched);
+                        } else {
+                            resolve();
+                        }
+                    });
+                });
+            } catch (error) {
+                if (runId !== currentRunId) return;
+                await recordInstallFailure(config, bundleId, 'simulator', error);
+                return;
+            }
+            if (runId !== currentRunId) return;
+            // The app is installed either way, so a simulator that won't show is reported, not fatal.
+            try {
+                await revealSimulator(udid);
+            } catch (error) {
+                const message = (error as { message?: string }).message || String(error);
+                log(`[simulator-debug] could not reveal the simulator: ${message}`);
+                // A notification, not the shared panel: the console task claims that panel next.
+                vscode.window.showWarningMessage('VSXcode could not open the simulator window. The app is installed and will still launch.');
+            }
+            if (runId !== currentRunId) return;
+            sidebarProvider.refresh();
+            const mtimeInfo = await getInstalledAppExecutableMtime(udid, bundleId);
+            if (mtimeInfo) {
+                log(`[simulator-debug] install succeeded — executable mtime ${formatMtime(mtimeInfo.mtimeMs)} (${path.basename(mtimeInfo.executablePath)})`);
+            } else {
+                log('[simulator-debug] install succeeded');
+            }
+            log(`[simulator-debug] launching ${bundleId}`);
+
+            const folder = vscode.workspace.workspaceFolders?.[0];
+            if (!folder) {
+                vscode.window.showErrorMessage('No workspace folder found.');
+                return;
+            }
+
+            // 3. Snapshot processes already alive, so the pid attached to afterwards is
+            //    provably the one this run launched rather than a leftover.
+            const processQuery: SimulatorAppQuery = {
+                udid,
+                productName: config.productName,
+                executablePath: mtimeInfo?.executablePath,
+            };
+            const preLaunchPids = new Set(
+                (await listSimulatorAppProcesses(processQuery)).map((p) => p.pid)
+            );
+            if (preLaunchPids.size > 0) {
+                log(`[simulator-debug] ${preLaunchPids.size} pre-existing process(es) on this simulator will be ignored: ${[...preLaunchPids].join(', ')}`);
+            }
+            if (runId !== currentRunId) return;
+
+            // 4. Launch app with console streaming via task. --wait-for-debugger leaves
+            //    the process suspended indefinitely, so attaching after launch is safe.
+            // From this run's selection: a pick made since the build began must not send the launch to another products folder.
+            const launchFolder = vscode.workspace.workspaceFolders?.[0];
+            if (!launchFolder) {
+                log('[simulator-debug] ERROR: no workspace folder for the Run and Debug task');
+                return;
+            }
+            const launchTask = buildTaskProvider.createRunAndDebugTask(config, launchFolder, { bundleId, expectsDebuggerAttach: true });
+            log('[simulator-debug] starting console task...');
+
+            // 5. Wait for the suspended process, racing this exact console execution so a failed
+            //    launch surfaces immediately instead of burning the whole timeout.
+            const abortOnConsoleExit = new AbortController();
+            const preEndedExecs = new Set<vscode.TaskExecution>();
+            let myConsoleExecution: vscode.TaskExecution | undefined;
+            const consoleExitListener = vscode.tasks.onDidEndTaskProcess((event) => {
+                if (myConsoleExecution === undefined) {
+                    preEndedExecs.add(event.execution);
+                } else if (event.execution === myConsoleExecution) {
+                    abortOnConsoleExit.abort();
+                }
+            });
+            const consoleEndListener = vscode.tasks.onDidEndTask((event) => {
+                if (myConsoleExecution === undefined) {
+                    preEndedExecs.add(event.execution);
+                } else if (event.execution === myConsoleExecution) {
+                    abortOnConsoleExit.abort();
+                }
+            });
+            let appProcess: SimulatorAppProcess | undefined;
+            try {
+                myConsoleExecution = await vscode.tasks.executeTask(launchTask);
+                if (runId !== currentRunId) {
+                    myConsoleExecution.terminate();
+                    return;
+                }
+                consoleExecution = myConsoleExecution;
+                if (preEndedExecs.has(myConsoleExecution)) {
+                    abortOnConsoleExit.abort();
+                }
+                appProcess = await waitForNewSimulatorAppProcess(processQuery, preLaunchPids, {
+                    signal: abortOnConsoleExit.signal,
+                });
+            } finally {
+                consoleExitListener.dispose();
+                consoleEndListener.dispose();
+            }
+            if (runId !== currentRunId) return;
+            if (!appProcess) {
+                if (abortOnConsoleExit.signal.aborted) {
+                    log('[simulator-debug] ERROR: console task exited before the app process appeared');
+                    // The console pty closed with the task, so writeToConsole would be dropped.
+                    printToSharedPanel('** APP LAUNCH FAILED **', '31');
+                } else {
+                    log('[simulator-debug] ERROR: timed out waiting for the app process');
+                    buildTaskProvider.writeToConsole('\r\n\x1b[31m** APP LAUNCH FAILED **\x1b[0m\r\n\r\n');
+                    buildTaskProvider.markActiveLaunchFailed();
+                    myConsoleExecution.terminate();
+                }
+                if (consoleExecution === myConsoleExecution) {
+                    consoleExecution = undefined;
+                }
+                return;
+            }
+            log(`[simulator-debug] app process pid ${appProcess.pid} (stat ${appProcess.stat})`);
+            buildTaskProvider.updateActiveLaunch({ pid: appProcess.pid });
+
+            // 6. Attach to that exact pid.
+            const debugConfig: vscode.DebugConfiguration = {
+                type: 'lldb-dap',
+                request: 'attach',
+                name: `Debug ${config.productName}`,
+                stopOnEntry: false,
+                attachCommands: [
+                    `process attach --pid ${appProcess.pid}`,
+                ]
+            };
+            log('[simulator-debug] starting debug session...');
+            const attachHandle = buildTaskProvider.attachActiveLaunch();
+            const pendingEntry: PendingAppAttach | undefined = attachHandle
+                ? { name: debugConfig.name, config, handle: attachHandle }
+                : undefined;
+            if (pendingEntry) {
+                pendingAppAttach = pendingEntry;
+            }
+            // A cancel inside this await lands before the session registers, so only an owned reference can reap it.
+            let startedSession: vscode.DebugSession | undefined;
+            const sessionCapture = vscode.debug.onDidStartDebugSession((session) => {
+                if (!startedSession && session.name === debugConfig.name
+                    && ((pendingEntry && (pendingEntry.claimedSession === session || pendingAppAttach === pendingEntry))
+                        || (!pendingEntry && runId === currentRunId))) {
+                    startedSession = session;
+                }
+            });
+            let started = false;
+            let startError: unknown;
+            try {
+                started = await vscode.debug.startDebugging(folder, debugConfig);
+            } catch (error) {
+                startError = error;
+            } finally {
+                sessionCapture.dispose();
+                if (pendingEntry && pendingAppAttach === pendingEntry) {
+                    pendingAppAttach = undefined;
+                }
+            }
+            const debugSession = pendingEntry?.claimedSession ?? startedSession;
+            if (runId !== currentRunId) {
+                if (pendingEntry?.claimedSession) {
+                    activeAppAttachSessions.delete(pendingEntry.claimedSession.id);
+                    pendingEntry.observer?.onSessionEnd({ cancelled: true });
+                }
+                if (debugSession) {
+                    log('[simulator-debug] run cancelled during attach — stopping orphaned session');
+                    await Promise.resolve(vscode.debug.stopDebugging(debugSession)).catch(() => {});
+                }
+                myConsoleExecution.terminate();
+                if (consoleExecution === myConsoleExecution) {
+                    consoleExecution = undefined;
+                }
+                return;
+            }
+            if (startError !== undefined || !started) {
+                const errMsg = startError !== undefined
+                    ? ((startError as { message?: string }).message || String(startError))
+                    : undefined;
+                log(errMsg ? `[simulator-debug] debug session failed to start: ${errMsg}` : '[simulator-debug] debug session failed to start');
+                buildTaskProvider.writeToConsole('\r\n\x1b[31m** APP LAUNCH FAILED **\x1b[0m\r\n\r\n');
+                if (attachHandle) {
+                    attachHandle.markAttachFailed(errMsg);
+                } else {
+                    buildTaskProvider.markActiveLaunchFailed();
+                }
+                if (pendingEntry?.claimedSession) {
+                    activeAppAttachSessions.delete(pendingEntry.claimedSession.id);
+                    pendingEntry.observer?.onSessionEnd();
+                }
+                myConsoleExecution.terminate();
+                if (consoleExecution === myConsoleExecution) {
+                    consoleExecution = undefined;
+                }
+            } else if (!pendingEntry?.observer?.hasEnded) {
+                log('[simulator-debug] debug session started');
+                buildTaskProvider.writeToConsole('\r\n\x1b[32m** APP LAUNCH SUCCEEDED **\x1b[0m\r\n\r\n');
+                attachHandle?.markRunning();
+                activeDebugSession = debugSession;
+                activeDebugConfig = config;
+            }
         } finally {
-            sessionCapture.dispose();
+            activeBuildAndRuns--;
         }
-        const ownedSession = pendingEntry.claimedSession ?? startedSession;
-        if (runId !== currentRunId) {
-            // Superseded after launch: finalize with user stop before stopping so teardown errors can't override status,
-            // and stop only a session provably owned by this run (never a superseding run's session).
-            if (pendingMacLaunch === pendingEntry) {
-                pendingMacLaunch = undefined;
+    }
+
+    async function buildAndDebugMac(config: BuildTaskConfig, runId: number): Promise<void> {
+        if (runId !== currentRunId) { return; }
+
+        activeBuildAndRuns++;
+        try {
+            // 1. Fetch and execute build task, wait for completion
+            const tasks = await vscode.tasks.fetchTasks({ type: TASK_TYPE });
+            if (runId !== currentRunId) return;
+            const buildTask = tasks.find((t) => t.name === 'Build');
+            if (!buildTask) {
+                vscode.window.showErrorMessage('Build task not available. Check configuration.');
+                return;
             }
-            for (const [id, obs] of activeMacLaunches) {
-                if (obs === launchObserver) {
-                    activeMacLaunches.delete(id);
+
+            // Use shared panel so build output and the launch banner share a terminal
+            buildTask.presentationOptions = {
+                reveal: vscode.TaskRevealKind.Always,
+                panel: vscode.TaskPanelKind.Shared,
+                showReuseMessage: false,
+                clear: true,
+            };
+
+            log('[mac-debug] starting build...');
+            const exitCode = await executeTaskAndWait(buildTask, (exec) => {
+                if (runId !== currentRunId) { exec.terminate(); return; }
+                buildExecution = exec;
+            });
+            if (runId !== currentRunId) return;
+            if (exitCode !== 0) {
+                log(`[mac-debug] build failed with exit code ${exitCode}`);
+                return;
+            }
+            log('[mac-debug] build succeeded');
+
+            // 2. Locate the built .app and its executable. macOS bundles keep
+            //    Info.plist (and the Mach-O) under Contents/, unlike iOS where
+            //    Info.plist sits at the bundle root.
+            const appPath = builtAppPath(config, projectRoot);
+            const infoPlist = path.join(appPath, 'Contents', 'Info.plist');
+            const executableName = (await readInfoPlistExecutable(infoPlist)) || config.productName;
+            const program = path.join(appPath, 'Contents', 'MacOS', executableName);
+            let bundleId = await readInfoPlistBundleId(infoPlist);
+            if (!bundleId) {
+                const pbxPath = definitionFileIfAny(path.join(projectRoot, config.projectFile));
+                if (pbxPath) {
+                    const fromPbx = await parseBundleIdFromPbxproj(pbxPath, config.targetName, buildConfigurationOf(config));
+                    if (fromPbx) {
+                        bundleId = effectiveBundleId(fromPbx, config.devBundleId);
+                    }
                 }
             }
-            void launchObserver.finalize({ cancelled: true });
-            if (ownedSession) {
-                await vscode.debug.stopDebugging(ownedSession);
+            if (runId !== currentRunId) return;
+
+            const folder = vscode.workspace.workspaceFolders?.[0];
+            if (!folder) {
+                vscode.window.showErrorMessage('No workspace folder found.');
+                return;
             }
-            return;
-        }
-        if (startError !== undefined || !started) {
+
+            // 3. Launch under lldb-dap directly. lldb owns the process lifecycle,
+            //    streams stdout/stderr to the Debug Console, and terminates it when
+            //    the session ends — no simctl/devicectl, install, or console task.
+            const debugConfig: vscode.DebugConfiguration = {
+                type: 'lldb-dap',
+                request: 'launch',
+                name: `Debug ${config.productName}`,
+                program,
+                args: [],
+                env: {},
+                cwd: folder.uri.fsPath,
+                stopOnEntry: false,
+            };
+            const launchSession = startRun({
+                kind: 'launch',
+                workspacePath: projectRoot,
+                projectFile: config.projectFile,
+                schemeName: config.schemeName,
+                targetName: config.targetName,
+                configuration: buildConfigurationOf(config),
+                destination: runDestinationFromConfig(config),
+                bundleId,
+                devBundleId: config.devBundleId === true,
+                xcodeVersion: formatXcodeVersion(currentXcodeToolchain()),
+                log,
+            });
+            const launchObserver = createDapLaunchObserver(launchSession);
+            const pendingEntry: PendingMacLaunch = {
+                program,
+                name: debugConfig.name,
+                session: launchSession,
+                observer: launchObserver,
+            };
+            if (pendingMacLaunch) {
+                const stale = pendingMacLaunch;
+                pendingMacLaunch = undefined;
+                void trackFinalizer(stale.observer.finalize({ cancelled: true }));
+            }
+            pendingMacLaunch = pendingEntry;
+
+            log(`[mac-debug] launching ${program}`);
+            let startedSession: vscode.DebugSession | undefined;
+            const terminatedSessionIds = new Set<string>();
+            const sessionCapture = vscode.debug.onDidStartDebugSession((s) => {
+                if (!startedSession && s.name === debugConfig.name
+                    && (activeMacLaunches.get(s.id)?.observer === launchObserver || pendingMacLaunch === pendingEntry)) {
+                    startedSession = s;
+                }
+            });
+            const sessionEndCapture = vscode.debug.onDidTerminateDebugSession((s) => {
+                terminatedSessionIds.add(s.id);
+            });
+            let started = false;
+            let startError: unknown;
+            try {
+                started = await vscode.debug.startDebugging(folder, debugConfig);
+            } catch (error) {
+                startError = error;
+            } finally {
+                sessionCapture.dispose();
+                sessionEndCapture.dispose();
+            }
+            const ownedSession = pendingEntry.claimedSession ?? startedSession;
+            if (runId !== currentRunId) {
+                // Superseded after launch: finalize with user stop before stopping so teardown errors can't override status,
+                // and stop only a session provably owned by this run (never a superseding run's session).
+                if (pendingMacLaunch === pendingEntry) {
+                    pendingMacLaunch = undefined;
+                }
+                for (const [id, entry] of activeMacLaunches) {
+                    if (entry.observer === launchObserver) {
+                        activeMacLaunches.delete(id);
+                    }
+                }
+                void trackFinalizer(launchObserver.finalize({ cancelled: true }));
+                if (ownedSession) {
+                    await Promise.resolve(vscode.debug.stopDebugging(ownedSession)).catch(() => {});
+                }
+                return;
+            }
+            if (startError !== undefined || !started) {
+                if (pendingMacLaunch === pendingEntry) {
+                    pendingMacLaunch = undefined;
+                }
+                for (const [id, entry] of activeMacLaunches) {
+                    if (entry.observer === launchObserver) {
+                        activeMacLaunches.delete(id);
+                    }
+                }
+                if (startError !== undefined) {
+                    const errMsg = (startError as { message?: string }).message || String(startError);
+                    launchObserver.markFailed(errMsg);
+                    log(`[mac-debug] debug session failed to start: ${errMsg}`);
+                } else {
+                    log('[mac-debug] debug session failed to start');
+                }
+                await trackFinalizer(launchObserver.finalize());
+                printToSharedPanel('** APP LAUNCH FAILED **', '31');
+                return;
+            }
+            if (launchObserver.hasEnded) {
+                return;
+            }
             if (pendingMacLaunch === pendingEntry) {
                 pendingMacLaunch = undefined;
-            }
-            for (const [id, obs] of activeMacLaunches) {
-                if (obs === launchObserver) {
-                    activeMacLaunches.delete(id);
+                if (!ownedSession) {
+                    await trackFinalizer(launchObserver.finalize({ cancelled: true }));
+                    return;
                 }
+                if (terminatedSessionIds.has(ownedSession.id)) {
+                    launchObserver.markRunning();
+                    await trackFinalizer(launchObserver.finalize({ cancelled: true }));
+                    return;
+                }
+                activeMacLaunches.set(ownedSession.id, { session: ownedSession, observer: launchObserver, tracked: false });
+                launchObserver.markRunning();
             }
-            await launchObserver.finalize();
-            if (startError !== undefined) {
-                log(`[mac-debug] debug session failed to start: ${(startError as { message?: string }).message || String(startError)}`);
-            } else {
-                log('[mac-debug] debug session failed to start');
-            }
-            printToSharedPanel('** APP LAUNCH FAILED **', '31');
-            return;
+            log('[mac-debug] debug session started');
+            printToSharedPanel('** APP LAUNCH SUCCEEDED **', '32');
+            activeDebugSession = ownedSession;
+            activeDebugConfig = config;
+        } finally {
+            activeBuildAndRuns--;
         }
-        const session = ownedSession ?? vscode.debug.activeDebugSession;
-        if (pendingMacLaunch === pendingEntry) {
-            pendingMacLaunch = undefined;
-            if (session) {
-                activeMacLaunches.set(session.id, launchObserver);
-            } else {
-                await launchObserver.finalize({ cancelled: true });
-            }
-        }
-        log('[mac-debug] debug session started');
-        printToSharedPanel('** APP LAUNCH SUCCEEDED **', '32');
-        activeDebugSession = session;
-        activeDebugConfig = config;
     }
 
     /**
@@ -3726,212 +3964,270 @@ export function activate(context: vscode.ExtensionContext): void {
         );
     }
 
-    async function buildAndDebugPhysicalDevice(config: BuildTaskConfig): Promise<void> {
-        await cancelActiveRun();
-        const runId = currentRunId;
+    async function buildAndDebugPhysicalDevice(config: BuildTaskConfig, runId: number): Promise<void> {
+        if (runId !== currentRunId) { return; }
 
-        // 1. Fetch and execute build task, wait for completion
-        const tasks = await vscode.tasks.fetchTasks({ type: TASK_TYPE });
-        const buildTask = tasks.find((t) => t.name === 'Build');
-        if (!buildTask) {
-            vscode.window.showErrorMessage('Build task not available. Check configuration.');
-            return;
-        }
-
-        // Use shared panel so build output and console share the same terminal
-        buildTask.presentationOptions = {
-            reveal: vscode.TaskRevealKind.Always,
-            panel: vscode.TaskPanelKind.Shared,
-            showReuseMessage: false,
-            clear: true,
-        };
-
-        log('[physical-debug] starting build...');
-        const exitCode = await executeTaskAndWait(buildTask, (exec) => { buildExecution = exec; });
-        if (runId !== currentRunId) return;
-        if (exitCode !== 0) {
-            log(`[physical-debug] build failed with exit code ${exitCode}`);
-            vscode.window.showErrorMessage('Build failed. Make sure your device is connected and unlocked, then try again.');
-            return;
-        }
-        log('[physical-debug] build succeeded');
-
-        const devId = config.deviceIdentifier || config.simulatorUdid || config.simulatorDevice;
-        const appPath = builtAppPath(config, projectRoot);
-
-        const resolved = await resolveBundleIdForLaunch({
-            appPath,
-            pbxprojPath: definitionFileIfAny(path.join(projectRoot, config.projectFile)),
-            targetName: config.targetName,
-            configurationName: buildConfigurationOf(config),
-            devBundleId: config.devBundleId,
-        });
-        if (!resolved) {
-            log('[physical-debug] ERROR: could not resolve bundle id (no Info.plist, no project file)');
-            vscode.window.showErrorMessage('Could not resolve bundle id for launch. Check the build output.');
-            return;
-        }
-
-        // 2. Device symbols, before anything else uses the device link: a shared-cache copy is
-        //    minutes over Wi-Fi, and the install would only slow it down.
-        const symbolsPath = await ensureDeviceSymbols(config, devId);
-        if (runId !== currentRunId) return;
-
-        // 3. Install app on device
+        activeBuildAndRuns++;
         try {
-            log(`[physical-debug] installing ${appPath} (bundleId=${resolved.bundleId}, source=${resolved.source}) on device...`);
-            await devicectlInstall(devId, appPath);
+            // 1. Fetch and execute build task, wait for completion
+            const tasks = await vscode.tasks.fetchTasks({ type: TASK_TYPE });
             if (runId !== currentRunId) return;
-            log('[physical-debug] install succeeded');
-        } catch (error) {
-            if (runId !== currentRunId) return;
-            const message = (error as { message?: string }).message || String(error);
-            log(`[physical-debug] install failed: ${message}`);
-            vscode.window.showErrorMessage('Failed to install app. Make sure your device is connected and unlocked, then try again.');
-            return;
-        }
-
-        // 4. Verify device is unlocked before launching
-        const folder = vscode.workspace.workspaceFolders?.[0];
-        if (!folder) {
-            vscode.window.showErrorMessage('No workspace folder found.');
-            return;
-        }
-
-        log('[physical-debug] checking device readiness...');
-        const initialCheck = await checkDeviceReady(devId);
-        if (runId !== currentRunId) return;
-        if (!initialCheck.ready) {
-            log(`[physical-debug] device not ready: ${initialCheck.message}`);
-            const unlocked = await vscode.window.withProgress(
-                {
-                    location: vscode.ProgressLocation.Notification,
-                    title: 'Device is locked. Waiting for unlock…',
-                    cancellable: true,
-                },
-                async (_progress, token) => {
-                    while (!token.isCancellationRequested && runId === currentRunId) {
-                        await new Promise<void>((resolve) => {
-                            const timeout = setTimeout(resolve, 3000);
-                            token.onCancellationRequested(() => { clearTimeout(timeout); resolve(); });
-                        });
-                        if (token.isCancellationRequested || runId !== currentRunId) return false;
-                        const check = await checkDeviceReady(devId);
-                        if (check.ready) return true;
-                    }
-                    return false;
-                }
-            );
-            if (runId !== currentRunId) return;
-            if (!unlocked) {
-                log('[physical-debug] cancelled waiting for device unlock');
-                printToSharedPanel('** APP LAUNCH CANCELLED **');
+            const buildTask = tasks.find((t) => t.name === 'Build');
+            if (!buildTask) {
+                vscode.window.showErrorMessage('Build task not available. Check configuration.');
                 return;
             }
-            log('[physical-debug] device unlocked');
-        }
 
-        // 5. Launch app with console streaming via task
-        const debugConsoleTask = buildTaskProvider.createPhysicalDebugTask(config, folder, { bundleId: resolved.bundleId });
-        log('[physical-debug] starting debug console task...');
-        consoleExecution = await vscode.tasks.executeTask(debugConsoleTask);
-        if (runId !== currentRunId) return;
+            // Use shared panel so build output and console share the same terminal
+            buildTask.presentationOptions = {
+                reveal: vscode.TaskRevealKind.Always,
+                panel: vscode.TaskPanelKind.Shared,
+                showReuseMessage: false,
+                clear: true,
+            };
 
-        // 6. Wait for console task to settle — detect early failures (locked device, etc.)
-        const earlyExit = await Promise.race<number | null>([
-            new Promise<number>((resolve) => {
-                const listener = vscode.tasks.onDidEndTaskProcess((event) => {
-                    if (event.execution.task.name === 'Run and Debug') {
-                        listener.dispose();
-                        resolve(event.exitCode ?? 1);
+            log('[physical-debug] starting build...');
+            const exitCode = await executeTaskAndWait(buildTask, (exec) => {
+                if (runId !== currentRunId) { exec.terminate(); return; }
+                buildExecution = exec;
+            });
+            if (runId !== currentRunId) return;
+            if (exitCode !== 0) {
+                log(`[physical-debug] build failed with exit code ${exitCode}`);
+                vscode.window.showErrorMessage('Build failed. Make sure your device is connected and unlocked, then try again.');
+                return;
+            }
+            log('[physical-debug] build succeeded');
+
+            const devId = config.deviceIdentifier || config.simulatorUdid || config.simulatorDevice;
+            const appPath = builtAppPath(config, projectRoot);
+
+            const resolved = await resolveBundleIdForLaunch({
+                appPath,
+                pbxprojPath: definitionFileIfAny(path.join(projectRoot, config.projectFile)),
+                targetName: config.targetName,
+                configurationName: buildConfigurationOf(config),
+                devBundleId: config.devBundleId,
+            });
+            if (runId !== currentRunId) return;
+            if (!resolved) {
+                log('[physical-debug] ERROR: could not resolve bundle id (no Info.plist, no project file)');
+                vscode.window.showErrorMessage('Could not resolve bundle id for launch. Check the build output.');
+                return;
+            }
+
+            // 2. Device symbols, before anything else uses the device link: a shared-cache copy is
+            //    minutes over Wi-Fi, and the install would only slow it down.
+            const symbolsPath = await ensureDeviceSymbols(config, devId);
+            if (runId !== currentRunId) return;
+
+            // 3. Install app on device
+            try {
+                log(`[physical-debug] installing ${appPath} (bundleId=${resolved.bundleId}, source=${resolved.source}) on device...`);
+                await devicectlInstall(devId, appPath);
+                if (runId !== currentRunId) return;
+                log('[physical-debug] install succeeded');
+            } catch (error) {
+                if (runId !== currentRunId) return;
+                await recordInstallFailure(config, resolved.bundleId, 'device', error);
+                return;
+            }
+
+            // 4. Verify device is unlocked before launching
+            const folder = vscode.workspace.workspaceFolders?.[0];
+            if (!folder) {
+                vscode.window.showErrorMessage('No workspace folder found.');
+                return;
+            }
+
+            log('[physical-debug] checking device readiness...');
+            const initialCheck = await checkDeviceReady(devId);
+            if (runId !== currentRunId) return;
+            if (!initialCheck.ready) {
+                log(`[physical-debug] device not ready: ${initialCheck.message}`);
+                const unlocked = await vscode.window.withProgress(
+                    {
+                        location: vscode.ProgressLocation.Notification,
+                        title: 'Device is locked. Waiting for unlock…',
+                        cancellable: true,
+                    },
+                    async (_progress, token) => {
+                        while (!token.isCancellationRequested && runId === currentRunId) {
+                            await new Promise<void>((resolve) => {
+                                const timeout = setTimeout(resolve, 3000);
+                                token.onCancellationRequested(() => { clearTimeout(timeout); resolve(); });
+                            });
+                            if (token.isCancellationRequested || runId !== currentRunId) return false;
+                            const check = await checkDeviceReady(devId);
+                            if (check.ready) return true;
+                        }
+                        return false;
                     }
-                });
-                setTimeout(() => listener.dispose(), 3500);
-            }),
-            new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000)),
-        ]);
-
-        if (runId !== currentRunId) return;
-        if (earlyExit !== null) {
-            log(`[physical-debug] console task exited early with code ${earlyExit}`);
-            consoleExecution = undefined;
-            buildTaskProvider.writeToConsole('\r\n\x1b[33m** APP LAUNCH EXITED **\x1b[0m\r\n\r\n');
-            return;
-        }
-        log('[physical-debug] console task is running');
-        buildTaskProvider.writeToConsole('\r\n\x1b[32m** APP LAUNCH SUCCEEDED **\x1b[0m\r\n\r\n');
-
-        // 7. Attach debugger by name (--waitfor finds the --start-stopped process)
-        const initCommands = [
-            'platform select remote-ios',
-        ];
-        if (symbolsPath) {
-            initCommands.push(`settings append target.exec-search-paths "${symbolsPath}"`);
-        }
-        const debugConfig: vscode.DebugConfiguration = {
-            type: 'lldb-dap',
-            request: 'attach',
-            name: `Debug ${config.productName} (Device)`,
-            program: appPath,
-            stopOnEntry: false,
-            initCommands,
-            attachCommands: [
-                `device select ${devId}`,
-                `device process attach --name ${lldbQuoted(config.productName)} --waitfor --include-existing`,
-            ],
-        };
-        log('[physical-debug] starting debug session...');
-        const attachHandle = buildTaskProvider.attachActiveLaunch();
-        const pendingEntry: PendingAppAttach | undefined = attachHandle
-            ? { name: debugConfig.name, config, handle: attachHandle }
-            : undefined;
-        if (pendingEntry) {
-            pendingAppAttach = pendingEntry;
-        }
-        let startedSession: vscode.DebugSession | undefined;
-        const sessionCapture = vscode.debug.onDidStartDebugSession((session) => {
-            if (!startedSession && session.name === debugConfig.name
-                && ((pendingEntry && (pendingEntry.claimedSession === session || pendingAppAttach === pendingEntry))
-                    || (!pendingEntry && runId === currentRunId))) {
-                startedSession = session;
+                );
+                if (runId !== currentRunId) return;
+                if (!unlocked) {
+                    log('[physical-debug] cancelled waiting for device unlock');
+                    printToSharedPanel('** APP LAUNCH CANCELLED **');
+                    return;
+                }
+                log('[physical-debug] device unlocked');
             }
-        });
-        let started = false;
-        try {
-            started = await vscode.debug.startDebugging(folder, debugConfig);
-        } catch (error) {
-            if (pendingEntry?.claimedSession) {
-                activeAppAttachSessions.delete(pendingEntry.claimedSession.id);
-                pendingEntry.observer?.onSessionEnd();
+
+            // 5. Launch app with console streaming via task
+            const debugConsoleTask = buildTaskProvider.createPhysicalDebugTask(config, folder, {
+                bundleId: resolved.bundleId,
+                expectsDebuggerAttach: true,
+            });
+            log('[physical-debug] starting debug console task...');
+
+            // 6. Wait for console task to settle — detect early failures (locked device, etc.)
+            const preEndedExits = new Map<vscode.TaskExecution, number>();
+            let myConsoleExecution: vscode.TaskExecution | undefined;
+            let resolveEarlyExit: ((code: number) => void) | undefined;
+            const earlyExitPromise = new Promise<number>((resolve) => { resolveEarlyExit = resolve; });
+            const consoleExitListener = vscode.tasks.onDidEndTaskProcess((event) => {
+                const code = event.exitCode ?? 1;
+                if (myConsoleExecution === undefined) {
+                    preEndedExits.set(event.execution, code);
+                } else if (event.execution === myConsoleExecution) {
+                    resolveEarlyExit?.(code);
+                }
+            });
+            const consoleEndListener = vscode.tasks.onDidEndTask((event) => {
+                if (myConsoleExecution === undefined) {
+                    if (!preEndedExits.has(event.execution)) {
+                        preEndedExits.set(event.execution, 1);
+                    }
+                } else if (event.execution === myConsoleExecution) {
+                    resolveEarlyExit?.(1);
+                }
+            });
+            let settleTimer: NodeJS.Timeout | undefined;
+            let earlyExit: number | null;
+            try {
+                myConsoleExecution = await vscode.tasks.executeTask(debugConsoleTask);
+                if (runId !== currentRunId) {
+                    myConsoleExecution.terminate();
+                    return;
+                }
+                consoleExecution = myConsoleExecution;
+                if (preEndedExits.has(myConsoleExecution)) {
+                    earlyExit = preEndedExits.get(myConsoleExecution)!;
+                } else {
+                    earlyExit = await Promise.race<number | null>([
+                        earlyExitPromise,
+                        new Promise<null>((resolve) => {
+                            settleTimer = setTimeout(() => resolve(null), 3000);
+                        }),
+                    ]);
+                }
+            } finally {
+                if (settleTimer) { clearTimeout(settleTimer); }
+                consoleExitListener.dispose();
+                consoleEndListener.dispose();
             }
-            throw error;
+
+            if (runId !== currentRunId) return;
+            if (earlyExit !== null) {
+                log(`[physical-debug] console task exited early with code ${earlyExit}`);
+                if (consoleExecution === myConsoleExecution) {
+                    consoleExecution = undefined;
+                }
+                buildTaskProvider.writeToConsole('\r\n\x1b[33m** APP LAUNCH EXITED **\x1b[0m\r\n\r\n');
+                return;
+            }
+            log('[physical-debug] console task is running');
+            buildTaskProvider.writeToConsole('\r\n\x1b[32m** APP LAUNCH SUCCEEDED **\x1b[0m\r\n\r\n');
+
+            // 7. Attach debugger by name (--waitfor finds the --start-stopped process)
+            const initCommands = [
+                'platform select remote-ios',
+            ];
+            if (symbolsPath) {
+                initCommands.push(`settings append target.exec-search-paths "${symbolsPath}"`);
+            }
+            const debugConfig: vscode.DebugConfiguration = {
+                type: 'lldb-dap',
+                request: 'attach',
+                name: `Debug ${config.productName} (Device)`,
+                program: appPath,
+                stopOnEntry: false,
+                initCommands,
+                attachCommands: [
+                    `device select ${devId}`,
+                    `device process attach --name ${lldbQuoted(config.productName)} --waitfor --include-existing`,
+                ],
+            };
+            log('[physical-debug] starting debug session...');
+            const attachHandle = buildTaskProvider.attachActiveLaunch();
+            const pendingEntry: PendingAppAttach | undefined = attachHandle
+                ? { name: debugConfig.name, config, handle: attachHandle }
+                : undefined;
+            if (pendingEntry) {
+                pendingAppAttach = pendingEntry;
+            }
+            let startedSession: vscode.DebugSession | undefined;
+            const sessionCapture = vscode.debug.onDidStartDebugSession((session) => {
+                if (!startedSession && session.name === debugConfig.name
+                    && ((pendingEntry && (pendingEntry.claimedSession === session || pendingAppAttach === pendingEntry))
+                        || (!pendingEntry && runId === currentRunId))) {
+                    startedSession = session;
+                }
+            });
+            let started = false;
+            let startError: unknown;
+            try {
+                started = await vscode.debug.startDebugging(folder, debugConfig);
+            } catch (error) {
+                startError = error;
+            } finally {
+                sessionCapture.dispose();
+                if (pendingEntry && pendingAppAttach === pendingEntry) {
+                    pendingAppAttach = undefined;
+                }
+            }
+            const debugSession = pendingEntry?.claimedSession ?? startedSession;
+            if (runId !== currentRunId) {
+                if (pendingEntry?.claimedSession) {
+                    activeAppAttachSessions.delete(pendingEntry.claimedSession.id);
+                    pendingEntry.observer?.onSessionEnd({ cancelled: true });
+                }
+                if (debugSession) {
+                    log('[physical-debug] run cancelled during attach — stopping orphaned session');
+                    await Promise.resolve(vscode.debug.stopDebugging(debugSession)).catch(() => {});
+                }
+                myConsoleExecution.terminate();
+                if (consoleExecution === myConsoleExecution) {
+                    consoleExecution = undefined;
+                }
+                return;
+            }
+            if (startError !== undefined || !started) {
+                const errMsg = startError !== undefined
+                    ? ((startError as { message?: string }).message || String(startError))
+                    : undefined;
+                log(errMsg ? `[physical-debug] debug session failed to start: ${errMsg}` : '[physical-debug] debug session failed to start');
+                buildTaskProvider.writeToConsole('\r\n\x1b[31m** APP LAUNCH FAILED **\x1b[0m\r\n\r\n');
+                if (attachHandle) {
+                    attachHandle.markAttachFailed(errMsg);
+                } else {
+                    buildTaskProvider.markActiveLaunchFailed();
+                }
+                if (pendingEntry?.claimedSession) {
+                    activeAppAttachSessions.delete(pendingEntry.claimedSession.id);
+                    pendingEntry.observer?.onSessionEnd();
+                }
+                myConsoleExecution.terminate();
+                if (consoleExecution === myConsoleExecution) {
+                    consoleExecution = undefined;
+                }
+            } else if (!pendingEntry?.observer?.hasEnded) {
+                attachHandle?.markRunning();
+                activeDebugSession = debugSession;
+                activeDebugConfig = config;
+            }
         } finally {
-            sessionCapture.dispose();
-            if (pendingEntry && pendingAppAttach === pendingEntry) {
-                pendingAppAttach = undefined;
-            }
-        }
-        const debugSession = pendingEntry?.claimedSession ?? startedSession;
-        if (runId !== currentRunId) {
-            if (debugSession) {
-                log('[physical-debug] run cancelled during attach — stopping orphaned session');
-                vscode.debug.stopDebugging(debugSession);
-            }
-            return;
-        }
-        if (!started) {
-            log('[physical-debug] debug session failed to start');
-            buildTaskProvider.writeToConsole('\r\n\x1b[33m** APP LAUNCH CANCELLED **\x1b[0m\r\n\r\n');
-            if (pendingEntry?.claimedSession) {
-                activeAppAttachSessions.delete(pendingEntry.claimedSession.id);
-                pendingEntry.observer?.onSessionEnd();
-            }
-            consoleExecution?.terminate();
-            consoleExecution = undefined;
-        } else if (!pendingEntry?.observer?.hasEnded) {
-            attachHandle?.markRunning();
-            activeDebugSession = debugSession ?? vscode.debug.activeDebugSession;
-            activeDebugConfig = config;
+            activeBuildAndRuns--;
         }
     }
 
@@ -3950,15 +4246,21 @@ export function activate(context: vscode.ExtensionContext): void {
                 });
                 return;
             }
+            const runId = await cancelActiveRun();
+            if (runId !== currentRunId) { return; }
             // Test target: run tests instead of build-install-run; waits for the data during a reload.
             const data = await sidebarProvider.ensureProjectData(config);
+            if (runId !== currentRunId) { return; }
             const target = data?.targets.find(t => t.name === config.targetName);
             if (target && isTestTarget(target.productType)) {
-                await cancelActiveRun();
                 const tasks = await vscode.tasks.fetchTasks({ type: TASK_TYPE });
+                if (runId !== currentRunId) { return; }
                 const testTask = tasks.find((t) => t.name === 'Test');
                 if (testTask) {
-                    await executeTaskAndWait(testTask, (exec) => { buildExecution = exec; });
+                    await executeTaskAndWait(testTask, (exec) => {
+                        if (runId !== currentRunId) { exec.terminate(); return; }
+                        buildExecution = exec;
+                    });
                 } else {
                     vscode.window.showErrorMessage('Test task not available. Check configuration.');
                 }
@@ -3968,13 +4270,13 @@ export function activate(context: vscode.ExtensionContext): void {
             // nothing of the editor's touches.
             switch (getDestinationType(config)) {
                 case 'device':
-                    await buildAndDebugPhysicalDevice(config);
+                    await buildAndDebugPhysicalDevice(config, runId);
                     break;
                 case 'mac':
-                    await buildAndDebugMac(config);
+                    await buildAndDebugMac(config, runId);
                     break;
                 case 'simulator':
-                    await buildAndDebugSimulator(config);
+                    await buildAndDebugSimulator(config, runId);
                     break;
             }
         }
@@ -4033,7 +4335,11 @@ export function activate(context: vscode.ExtensionContext): void {
             const buildOrRunActive = (): boolean =>
                 vscode.tasks.taskExecutions.some((exec) => exec.task.definition.type === TASK_TYPE)
                 || vscode.debug.activeDebugSession !== undefined
-                || testController.isBusy;
+                || activeMacLaunches.size > 0
+                || activeAppAttachSessions.size > 0
+                || testController.isBusy
+                || activeBuildAndRuns > 0
+                || pendingRunFinalizers.size > 0;
             const warnBusy = (): void => {
                 vscode.window.showWarningMessage(
                     'Cannot clean DerivedData while a build, test run, or debug session is active. Stop it and try again.'
@@ -4413,6 +4719,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 observer = createDapAttachObserver({
                     onUserStop: () => claimed.handle.markUserStop(),
                     onAttachFailed: (reason) => claimed.handle.markAttachFailed(reason),
+                    onPid: (pid) => claimed.handle.setPid(pid),
                     onCrash: (reason) => claimed.handle.markCrashed(reason),
                     onExited: (code) => claimed.handle.markExited(code),
                     onSessionEnd: (state) => claimed.handle.markSessionEnded(state),
@@ -4420,6 +4727,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 claimed.observer = observer;
                 claimed.claimedSession = session;
                 activeAppAttachSessions.set(session.id, {
+                    session,
                     config: claimed.config,
                     handle: claimed.handle,
                     observer,
@@ -4493,10 +4801,10 @@ export function activate(context: vscode.ExtensionContext): void {
             pendingMacLaunch = undefined;
             claimed.claimedSession = session;
             const observer = claimed.observer;
-            activeMacLaunches.set(session.id, observer);
+            activeMacLaunches.set(session.id, { session, observer, tracked: true });
             const finalize = (): void => {
                 activeMacLaunches.delete(session.id);
-                void observer.finalize();
+                void trackFinalizer(observer.finalize());
             };
             return {
                 onWillReceiveMessage(message: unknown) {
@@ -4522,10 +4830,10 @@ export function activate(context: vscode.ExtensionContext): void {
 
     const onDebugEnd = vscode.debug.onDidTerminateDebugSession(async (session) => {
         // Finalize before the activeDebugSession guard so fast-exiting macOS binaries are still recorded.
-        const macObserver = activeMacLaunches.get(session.id);
-        if (macObserver) {
+        const macEntry = activeMacLaunches.get(session.id);
+        if (macEntry) {
             activeMacLaunches.delete(session.id);
-            void macObserver.finalize();
+            void trackFinalizer(macEntry.observer.finalize(macEntry.tracked ? undefined : { cancelled: true }));
         }
         // Settle Simulator/Device attach observers before the activeDebugSession guard too so fast crashes/exits are recorded.
         const attachEntry = activeAppAttachSessions.get(session.id);
@@ -4663,10 +4971,10 @@ export function deactivate(): Promise<void> {
     if (pendingMacLaunch) {
         const pending = pendingMacLaunch;
         pendingMacLaunch = undefined;
-        runFinalizers.push(pending.observer.finalize({ cancelled: true }));
+        runFinalizers.push(trackFinalizer(pending.observer.finalize({ cancelled: true })));
     }
-    for (const observer of activeMacLaunches.values()) {
-        runFinalizers.push(observer.finalize({ cancelled: true }));
+    for (const entry of activeMacLaunches.values()) {
+        runFinalizers.push(trackFinalizer(entry.observer.finalize({ cancelled: true })));
     }
     activeMacLaunches.clear();
     // VS Code waits for this, within the time it gives a closing window. A start still under way is waited for, and a
@@ -4676,7 +4984,7 @@ export function deactivate(): Promise<void> {
     const channel = outputChannel;
     const support = languageSupport;
     languageSupport = undefined;
-    return Promise.allSettled([stopping, support?.then((running) => running?.stop()), ...runFinalizers])
+    return Promise.allSettled([stopping, support?.then((running) => running?.stop()), ...runFinalizers, ...pendingRunFinalizers])
         .then((results) => {
             for (const result of results) {
                 if (result.status === 'rejected') {
