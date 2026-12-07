@@ -90,6 +90,10 @@ export class TaskTerminal implements vscode.Pseudoterminal {
     ) {}
 
     open(): void {
+        if (this.closed || this.killed || this.stopping) {
+            this.finish(0, { cancelled: true });
+            return;
+        }
         const bracket = this.options?.activity?.begin();
         if (bracket?.ready) {
             // In-memory mode: a background build goes out of the way first.
@@ -142,7 +146,7 @@ export class TaskTerminal implements vscode.Pseudoterminal {
     }
 
     private start(bracket: UserActivityBracket | undefined): void {
-        if (this.closed) {
+        if (this.closed || this.killed || this.stopping) {
             // As a killed process reports.
             this.finish(0, { cancelled: true }, bracket);
             return;

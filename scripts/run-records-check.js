@@ -1332,6 +1332,66 @@ async function runTaskProviderChild(spec) {
     });
     results.midCloseSilence = { code: midTermCode, onCloseInfo: midCloseInfo };
 
+    // 7s2. TaskTerminal.killAndWait() during bracket.ready wait prevents spawn after ready resolves and still releases bracket.end()
+    const bracketSentinel = path.join(spec.workspace, '.should-not-spawn-bracket');
+    let releaseBracketReady;
+    const bracketReady = new Promise((r) => { releaseBracketReady = r; });
+    let bracketEnded = false;
+    let bracketCloseInfo;
+    const bracketTerm = new TaskTerminal(`touch ${JSON.stringify(bracketSentinel)}`, spec.workspace, {
+        activity: {
+            begin: () => ({
+                ready: bracketReady,
+                end: () => { bracketEnded = true; },
+            }),
+        },
+        onClose: (code, info) => {
+            bracketCloseInfo = { code, cancelled: info.cancelled };
+        },
+    });
+    const bracketTermClosed = new Promise((resolve) => {
+        bracketTerm.onDidClose((code) => resolve(code));
+    });
+    bracketTerm.open();
+    await bracketTerm.killAndWait();
+    releaseBracketReady();
+    const bracketTermCode = await bracketTermClosed;
+    await new Promise((r) => setTimeout(r, 40));
+    results.killDuringBracketReady = {
+        code: bracketTermCode,
+        onCloseInfo: bracketCloseInfo,
+        bracketEnded,
+        spawned: fs.existsSync(bracketSentinel),
+    };
+
+    // 7s3. TaskTerminal.killAndWait() before open() skips activity.begin() and spawns nothing
+    const preOpenSentinel = path.join(spec.workspace, '.should-not-spawn-preopen');
+    let preOpenBeginCalls = 0;
+    let preOpenCloseInfo;
+    const preOpenTerm = new TaskTerminal(`touch ${JSON.stringify(preOpenSentinel)}`, spec.workspace, {
+        activity: {
+            begin: () => {
+                preOpenBeginCalls += 1;
+                return { ready: Promise.resolve(), end: () => {} };
+            },
+        },
+        onClose: (code, info) => {
+            preOpenCloseInfo = { code, cancelled: info.cancelled };
+        },
+    });
+    await preOpenTerm.killAndWait();
+    const preOpenCode = await new Promise((resolve) => {
+        preOpenTerm.onDidClose((code) => resolve(code));
+        preOpenTerm.open();
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    results.killBeforeOpen = {
+        code: preOpenCode,
+        onCloseInfo: preOpenCloseInfo,
+        beginCalls: preOpenBeginCalls,
+        spawned: fs.existsSync(preOpenSentinel),
+    };
+
     // 7t. markRunning() + markTerminalStopping() + killConsoleProcess() WITHOUT prior onSessionEnd() -> VS Code code 0, Run Record 'failed' (never 'passed')
     process.env.MOCK_XCRUN_MODE = 'launch-stop-nonzero';
     const orderFailTask = provider.createRunAndDebugTask(baseConfig, folder, { bundleId: 'com.example.sim' });
@@ -1749,6 +1809,18 @@ process.exit(Number(process.env.MOCK_XCRUN_EXIT || '0'));
         r.midCloseSilence.code === 0 && r.midCloseSilence.onCloseInfo?.code === 42 && r.midCloseSilence.onCloseInfo?.cancelled === false,
         'TaskTerminal.silenceExit() during async onClose wait silences VS Code close code to 0 while keeping onClose cancelled=false',
         JSON.stringify(r.midCloseSilence)
+    );
+    report(
+        r.killDuringBracketReady.code === 0 && r.killDuringBracketReady.onCloseInfo?.cancelled === true
+            && r.killDuringBracketReady.bracketEnded && !r.killDuringBracketReady.spawned,
+        'TaskTerminal.killAndWait() during bracket.ready wait prevents spawning after ready resolves and releases bracket.end()',
+        JSON.stringify(r.killDuringBracketReady)
+    );
+    report(
+        r.killBeforeOpen.code === 0 && r.killBeforeOpen.onCloseInfo?.cancelled === true
+            && r.killBeforeOpen.beginCalls === 0 && !r.killBeforeOpen.spawned,
+        'TaskTerminal.killAndWait() before open() skips activity.begin() and spawns no child process',
+        JSON.stringify(r.killBeforeOpen)
     );
     report(
         r.silenceBeforeSessionEnd.code === 0
@@ -2937,6 +3009,70 @@ async function runExtensionOrchChild(spec) {
 
     const out = {};
 
+    if (spec.mode === 'deactivate-mid-build') {
+        stateMap.set('buildTaskConfig', simConfig);
+        let installCalls = 0;
+        let debugStarts = 0;
+        let inDeactivate = false;
+        let terminatedByDeactivate = false;
+        hooks.simInstall = async () => { installCalls += 1; return { stdout: '', stderr: '' }; };
+        hooks.onStartDebugging = async () => { debugStarts += 1; return true; };
+        let onBuildStarted;
+        const buildStarted = new Promise((r) => { onBuildStarted = r; });
+        hooks.onExecuteBuildTask = async (task, ctl) => {
+            const exec = {
+                task,
+                terminate() {
+                    if (inDeactivate) {
+                        terminatedByDeactivate = true;
+                    }
+                    // Mirrors TaskTerminal.finish() firing 0 when this.stopping is set during deactivate().
+                    setTimeout(() => { ctl.fireProcessEnd(exec, 0); ctl.fireTaskEnd(exec); }, 10);
+                },
+            };
+            ctl.trackExec(exec);
+            // Defer until after executeTaskAndWait's onStart assigns buildExecution = exec.
+            setImmediate(onBuildStarted);
+            return exec;
+        };
+        const runP = runCmd('vsxcode.sidebar.buildAndRun');
+        await buildStarted;
+        inDeactivate = true;
+        const deactP = extension.deactivate();
+        inDeactivate = false;
+        await Promise.all([deactP, runP]);
+        process.stdout.write(`${JSON.stringify({ terminatedByDeactivate, installCalls, debugStarts })}\n`);
+        return;
+    }
+
+    if (spec.mode === 'deactivate-mid-install') {
+        stateMap.set('buildTaskConfig', simConfig);
+        setInstantPassBuild();
+        let onInstallEntered;
+        let failInstall;
+        const installEntered = new Promise((r) => { onInstallEntered = r; });
+        hooks.simInstall = () => new Promise((_resolve, reject) => {
+            onInstallEntered();
+            failInstall = reject;
+        });
+        printedPanels.length = 0;
+        const runP = runCmd('vsxcode.sidebar.buildAndRun');
+        await installEntered;
+        const deactP = extension.deactivate();
+        const err = new Error('install aborted on shutdown');
+        err.code = 1;
+        err.stderr = 'simctl aborted';
+        failInstall(err);
+        await Promise.all([deactP, runP]);
+        const idx = await readLatest(spec.workspace);
+        process.stdout.write(`${JSON.stringify({
+            latestKind: idx?.latest?.kind,
+            lastFailureId: idx?.lastFailure?.id,
+            installFailedBanner: printedPanels.some((c) => c.includes('APP INSTALL FAILED')),
+        })}\n`);
+        return;
+    }
+
     // Scenario 1a: Mid-build restart race — exec1 exits 0 at 60ms after cancel while exec2 exits 65 at 140ms
     {
         stateMap.set('buildTaskConfig', simConfig);
@@ -3552,6 +3688,38 @@ process.exit(0);
         'Clean DerivedData warns busy during active install and in-flight Mac finalize, and deactivate() awaits pendingRunFinalizers',
         JSON.stringify({ install: r.busyInstall, finalize: r.busyFinalizeAndDeactivate })
     );
+
+    // Isolated deactivate() race checks (fresh extension module instances)
+    const runOrchMode = (mode, label) => {
+        const modeHome = path.join(tmpRoot, `orch-home-${mode}`);
+        fs.mkdirSync(modeHome, { recursive: true });
+        const res = spawnSync(process.execPath, [__filename, '--extension-orch-child', JSON.stringify({ workspace: ws, mode })], {
+            encoding: 'utf8',
+            timeout: 60000,
+            env: { ...process.env, HOME: modeHome, TMPDIR: fakeTmp, PATH: `${fakeBin}:${process.env.PATH}` },
+        });
+        if (res.status !== 0) {
+            report(false, `${label} child completed`, `exit=${res.status} stderr=${(res.stderr || '').slice(0, 600)}`);
+            return null;
+        }
+        return JSON.parse(res.stdout.trim());
+    };
+    const deactBuild = runOrchMode('deactivate-mid-build', 'deactivate mid-build');
+    if (deactBuild) {
+        report(
+            deactBuild.terminatedByDeactivate && deactBuild.installCalls === 0 && deactBuild.debugStarts === 0,
+            'deactivate() mid-build terminates buildExecution and invalidates currentRunId so exitCode 0 never advances to install or debug',
+            JSON.stringify(deactBuild)
+        );
+    }
+    const deactInstall = runOrchMode('deactivate-mid-install', 'deactivate mid-install');
+    if (deactInstall) {
+        report(
+            deactInstall.latestKind === undefined && deactInstall.lastFailureId === undefined && !deactInstall.installFailedBanner,
+            'deactivate() mid-install invalidates currentRunId so install rejection skips recordInstallFailure and APP INSTALL FAILED',
+            JSON.stringify(deactInstall)
+        );
+    }
 }
 
 (async () => {

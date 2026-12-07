@@ -4953,15 +4953,19 @@ export function activate(context: vscode.ExtensionContext): void {
 }
 
 export function deactivate(): Promise<void> {
+    currentRunId += 1;
     const provider = activeTaskProvider;
     activeTaskProvider = undefined;
     const controller = activeTestController;
     activeTestController = undefined;
+    activeDebugSession = undefined;
+    activeDebugConfig = undefined;
 
     // Terminate task handles before cancelling active run records so detached child processes exit before temp bundles are removed.
     provider?.markActiveLaunchStopping();
     pendingAppAttach = undefined;
     for (const entry of activeAppAttachSessions.values()) {
+        entry.handle.markUserStop();
         entry.observer.onSessionEnd({ cancelled: true });
     }
     activeAppAttachSessions.clear();
