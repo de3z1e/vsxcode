@@ -222,6 +222,48 @@ function checkSelectionPrecedence() {
         r1Crash ? `${r1Crash.summary.id}:${r1Crash.reason}` : 'undefined'
     );
 
+    // Rule 2: concurrent passing build while launch is still paused at a crash keeps selecting the paused crash
+    const newerPassedBuild = makeSummary({ id: '20261204T100006.000Z-build-0006', kind: 'build', status: 'passed', exitCode: 0 });
+    const newerFailedBuild = makeSummary({ id: '20261204T100006.000Z-build-0006', kind: 'build', status: 'failed', exitCode: 65 });
+    const newerFailedTest = makeSummary({ id: '20261204T100007.000Z-test-0007', kind: 'test', status: 'failed', exitCode: 65 });
+    const evenNewerPassedBuild = makeSummary({ id: '20261204T100008.000Z-build-0008', kind: 'build', status: 'passed', exitCode: 0 });
+    const r2PausedVsPassBuild = selectRunForContext({
+        schemaVersion: 1,
+        latest: newerPassedBuild,
+        byKind: { build: newerPassedBuild, launch: pausedCrashLaunch },
+    });
+    const r2PausedVsOlderFail = selectRunForContext({
+        schemaVersion: 1,
+        latest: newerPassedBuild,
+        byKind: { build: newerPassedBuild, test: failedTest, launch: pausedCrashLaunch },
+        lastFailure: failedTest,
+    });
+    const r2PausedVsNewerFail = selectRunForContext({
+        schemaVersion: 1,
+        latest: evenNewerPassedBuild,
+        byKind: { build: evenNewerPassedBuild, test: newerFailedTest, launch: pausedCrashLaunch },
+        lastFailure: newerFailedTest,
+    });
+    const r2PausedVsLatestFailBuild = selectRunForContext({
+        schemaVersion: 1,
+        latest: newerFailedBuild,
+        byKind: { build: newerFailedBuild, launch: pausedCrashLaunch },
+        lastFailure: newerFailedBuild,
+    });
+    report(
+        r2PausedVsPassBuild?.summary.id === pausedCrashLaunch.id && r2PausedVsPassBuild.reason === 'failure'
+            && r2PausedVsOlderFail?.summary.id === pausedCrashLaunch.id && r2PausedVsOlderFail.reason === 'failure'
+            && r2PausedVsNewerFail?.summary.id === newerFailedTest.id && r2PausedVsNewerFail.reason === 'failure'
+            && r2PausedVsLatestFailBuild?.summary.id === newerFailedBuild.id && r2PausedVsLatestFailBuild.reason === 'failure',
+        'preserves active paused launch crash across concurrent passing builds and orders it against newer/older failures',
+        JSON.stringify({
+            passBuild: r2PausedVsPassBuild?.summary.id,
+            olderFail: r2PausedVsOlderFail?.summary.id,
+            newerFail: r2PausedVsNewerFail?.summary.id,
+            latestFail: r2PausedVsLatestFailBuild?.summary.id,
+        })
+    );
+
     // Rule 3: clean workspace with only passing launch
     const r3Launch = selectRunForContext({
         schemaVersion: 1,
@@ -358,7 +400,48 @@ async function checkDiskSelection(tmpRoot) {
         'paused-at-crash launch is immediately selected from disk as failure before finish()',
         pickedCrash ? `${pickedCrash.record.status}:${pickedCrash.reason}:${pickedCrash.record.launch?.crashReason}` : 'undefined'
     );
+
+    // Concurrent passing build while launch stays paused at crash must not hide the paused crash
+    const bPassDuringCrash = startRun({
+        kind: 'build',
+        buildAction: 'build',
+        workspacePath: wsLaunch,
+        projectFile: 'MyApp.xcodeproj',
+        schemeName: 'MyApp',
+        targetName: 'MyApp',
+        configuration: 'Debug',
+        destination: { type: 'mac', name: 'My Mac' },
+        devBundleId: false,
+        runsBase,
+    });
+    await bPassDuringCrash.finish({ status: 'passed', exitCode: 0 });
+    const pickedCrashAfterBuild = await readSelectedRunForContext(wsLaunch, runsBase);
+    report(
+        pickedCrashAfterBuild?.record.id === lCrash.id && pickedCrashAfterBuild.reason === 'failure'
+            && pickedCrashAfterBuild.record.launch?.crashReason === 'Fatal error: boom',
+        'passing build while app is paused at a crash still selects the paused crash from disk',
+        pickedCrashAfterBuild ? `${pickedCrashAfterBuild.record.id}:${pickedCrashAfterBuild.reason}` : 'undefined'
+    );
     await lCrash.finish({ status: 'failed', exitCode: 1, crashReason: 'Fatal error: boom' });
+    const lPassAfterCrash = startRun({
+        kind: 'launch',
+        workspacePath: wsLaunch,
+        projectFile: 'MyApp.xcodeproj',
+        schemeName: 'MyApp',
+        targetName: 'MyApp',
+        configuration: 'Debug',
+        destination: { type: 'mac', name: 'My Mac' },
+        bundleId: 'com.example.MyApp',
+        devBundleId: false,
+        runsBase,
+    });
+    const lPassAfterCrashRec = await lPassAfterCrash.finish({ status: 'passed', exitCode: 0 });
+    const pickedAfterRecovery = await readSelectedRunForContext(wsLaunch, runsBase);
+    report(
+        pickedAfterRecovery?.record.id === lPassAfterCrashRec.id && pickedAfterRecovery.reason === 'latest',
+        'later passing launch clears the finished crash and returns latest',
+        pickedAfterRecovery ? `${pickedAfterRecovery.record.id}:${pickedAfterRecovery.reason}` : 'undefined'
+    );
 }
 
 // ── 4. formatFailureContext formatting & caps ────────────────────────────────

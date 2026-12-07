@@ -11,7 +11,7 @@ import { buildConfigurationOf, builtAppPath, DEFAULT_BUILD_CONFIGURATION, derive
 import { writeWorkspaceMarker } from '../utils/coreDataCodegen';
 import { resolveBundleIdForLaunch } from '../utils/bundleId';
 import { resolveProjectFile } from '../utils/projectFile';
-import { formatXcodeVersion, resolveLaunchOutcome, runDestinationFromConfig, startRun, tryCreateTransientResultBundlePath } from '../utils/runRecords';
+import { formatXcodeVersion, resolveLaunchOutcome, runDestinationFromConfig, startRun, stripAnsi, stripLaunchTimestamp, tryCreateTransientResultBundlePath } from '../utils/runRecords';
 import type { BuildRunAction, DapAttachEndState, RunMetadataUpdate, RunRecordSession } from '../utils/runRecords';
 import { ResultStreamReader, RunResults } from '../utils/testResultStream';
 import type { UserActivity, UserActivityBracket } from '../utils/userActivity';
@@ -21,6 +21,8 @@ const TASK_SOURCE = 'xcode';
 const STREAM_POLL_MS = 250;
 const ATTACH_SETTLE_TIMEOUT_MS = 500;
 const TEST_STREAM_PREFIX = 'vsxcode-test-stream-';
+// Exact launch confirmation lines printed by CoreDevice's `devicectl device process launch --console`.
+const DEVICECTL_LAUNCHED_RE = /^(?:Launched application with .+ bundle identifier\.|Waiting for the application to terminate\b)/;
 let testResultBundleSeq = 0;
 
 // Colorize xcodebuild output: red errors, yellow warnings, green success
@@ -509,8 +511,26 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
             }));
         };
         this.activeRunCleanups.add(cleanup);
+        // Manual device launches omit `--start-stopped`, so no debugger attach calls markRunning().
+        const autoDetectDeviceRunning = getDestinationType(config) === 'device' && launchOptions?.expectsDebuggerAttach !== true;
+        let launchLineBuffer = '';
         terminal = new TaskTerminal(commandLine, cwd, {
-            onOutput: (chunk) => session.appendLog(chunk),
+            onOutput: (chunk) => {
+                session.appendLog(chunk);
+                if (autoDetectDeviceRunning && !entry.running && !entry.stopping) {
+                    const combined = launchLineBuffer + stripAnsi(chunk);
+                    const lines = combined.split(/\r?\n/);
+                    launchLineBuffer = lines.pop() ?? '';
+                    const isLaunched = (rawLine: string): boolean =>
+                        DEVICECTL_LAUNCHED_RE.test(stripLaunchTimestamp(rawLine).trim());
+                    if (lines.some(isLaunched) || isLaunched(launchLineBuffer)) {
+                        entry.running = true;
+                        launchLineBuffer = '';
+                    } else if (launchLineBuffer.length > 4096) {
+                        launchLineBuffer = launchLineBuffer.slice(-512);
+                    }
+                }
+            },
             onBeforeClose: () => {
                 entry.stopping = true;
             },

@@ -22,7 +22,12 @@ const execFile = promisify(execFileCallback) as (
 
 const RUNS_SEGMENTS = ['Library', 'Developer', 'VSCode', 'Runs'];
 const LATEST_FILE = 'latest.json';
+const LATEST_LOCK_FILE = '.latest.lock';
 const WORKSPACE_MARKER_FILE = 'workspace.json';
+const LOCK_STALE_MS = 15_000;
+const LOCK_TIMEOUT_MS = 5_000;
+const LOCK_RETRY_BASE_MS = 10;
+const LOCK_RETRY_MAX_MS = 50;
 
 export const RUN_RECORD_SCHEMA_VERSION = 1 as const;
 export const MAX_LOG_BYTES = 10 * 1024 * 1024;
@@ -216,6 +221,8 @@ export interface StartRunOptions {
     runsBase?: string;
     /** Override the 500 ms trailing debounce for mid-run flushes in tests. */
     debounceMs?: number;
+    /** Override the 5 s cross-process lock timeout in tests. */
+    lockTimeoutMs?: number;
     log?: (message: string) => void;
 }
 
@@ -704,13 +711,137 @@ function nextRunId(now: Date, kind: RunKind): string {
     runSequence = (runSequence + 1) % 10_000;
     const pad = (value: number, width: number): string => String(value).padStart(width, '0');
     const stamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1, 2)}${pad(now.getUTCDate(), 2)}-${pad(now.getUTCHours(), 2)}${pad(now.getUTCMinutes(), 2)}${pad(now.getUTCSeconds(), 2)}-${pad(now.getUTCMilliseconds(), 3)}`;
-    return `${stamp}-${pad(runSequence, 4)}-${kind}`;
+    return `${stamp}-${pad(runSequence, 4)}-p${process.pid}-${kind}`;
 }
 
-function enqueueWorkspaceOp(runsDir: string, job: () => Promise<void>): Promise<void> {
+async function tryAcquireWorkspaceLock(runsDir: string, lockPath: string): Promise<bigint | undefined> {
+    const tmpPath = path.join(runsDir, `${LATEST_LOCK_FILE}.tmp.${process.pid}.${++tmpSequence}`);
+    try {
+        await fsp.writeFile(tmpPath, `${process.pid}\n`, 'utf8');
+        const tmpStat = await fsp.stat(tmpPath, { bigint: true });
+        try {
+            await fsp.link(tmpPath, lockPath);
+            return tmpStat.ino;
+        } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code === 'EEXIST') {
+                return undefined;
+            }
+            if (code === 'EPERM' || code === 'ENOTSUP' || code === 'ENOSYS' || code === 'EXDEV') {
+                let fh: fsp.FileHandle | undefined;
+                let fhIno: bigint | undefined;
+                try {
+                    fh = await fsp.open(lockPath, 'wx');
+                    fhIno = (await fh.stat({ bigint: true })).ino;
+                    await fh.writeFile(`${process.pid}\n`, 'utf8');
+                    return fhIno;
+                } catch (openErr) {
+                    if ((openErr as NodeJS.ErrnoException).code === 'EEXIST') {
+                        return undefined;
+                    }
+                    if (fh !== undefined && fhIno !== undefined) {
+                        const cur = await fsp.lstat(lockPath, { bigint: true }).catch(() => undefined);
+                        if (cur && cur.ino === fhIno) {
+                            await fsp.rm(lockPath, { force: true }).catch(() => undefined);
+                        }
+                    }
+                    throw openErr;
+                } finally {
+                    await fh?.close().catch(() => undefined);
+                }
+            }
+            throw error;
+        }
+    } finally {
+        await fsp.rm(tmpPath, { force: true }).catch(() => undefined);
+    }
+}
+
+async function withWorkspaceFileLock(
+    runsDir: string,
+    job: () => Promise<void>,
+    timeoutMs: number = LOCK_TIMEOUT_MS
+): Promise<void> {
+    const lockPath = path.join(runsDir, LATEST_LOCK_FILE);
+    const deadline = Date.now() + timeoutMs;
+    let acquiredIno: bigint | undefined;
+    let attempt = 0;
+
+    while (acquiredIno === undefined) {
+        try {
+            acquiredIno = await tryAcquireWorkspaceLock(runsDir, lockPath);
+        } catch {
+            // Unwritable or missing runsDir: run directly so caller handles non-fatally without spinning.
+            await job();
+            return;
+        }
+        if (acquiredIno !== undefined) {
+            break;
+        }
+
+        let fastRetry = false;
+        try {
+            const stat = await fsp.lstat(lockPath, { bigint: true });
+            let deadOwner = false;
+            if (stat.isFile()) {
+                try {
+                    const raw = await fsp.readFile(lockPath, 'utf8');
+                    const ownerPid = Number(raw.trim());
+                    deadOwner = Number.isSafeInteger(ownerPid) && ownerPid > 0 && !isProcessAlive(ownerPid);
+                } catch {
+                    // Unreadable lock file falls back to mtime expiration below.
+                }
+            }
+            const expired = Date.now() - Number(stat.mtimeMs) > LOCK_STALE_MS;
+            if (deadOwner || expired) {
+                // Jittered re-check reduces synchronized wakeups when two windows recover the same dead lock.
+                await new Promise((r) => setTimeout(r, 10 + Math.floor(Math.random() * 20)));
+                const recheck = await fsp.lstat(lockPath, { bigint: true }).catch(() => undefined);
+                if (recheck && recheck.ino === stat.ino) {
+                    try {
+                        await fsp.rm(lockPath, { recursive: recheck.isDirectory(), force: true });
+                        fastRetry = true;
+                    } catch {
+                        // Unremovable lock entry: fall through to bounded backoff + deadline.
+                    }
+                }
+            }
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+                fastRetry = true;
+            }
+        }
+
+        if (Date.now() >= deadline) {
+            break;
+        }
+        attempt += 1;
+        if (fastRetry && attempt <= 3) {
+            continue;
+        }
+        const delay = Math.min(LOCK_RETRY_MAX_MS, LOCK_RETRY_BASE_MS + (attempt - 1) * 5) + Math.floor(Math.random() * 10);
+        await new Promise((r) => setTimeout(r, delay));
+    }
+
+    try {
+        await job();
+    } finally {
+        if (acquiredIno !== undefined) {
+            try {
+                const cur = await fsp.lstat(lockPath, { bigint: true }).catch(() => undefined);
+                if (cur && cur.ino === acquiredIno) {
+                    await fsp.rm(lockPath, { force: true }).catch(() => undefined);
+                }
+            } catch { /* already gone */ }
+        }
+    }
+}
+
+function enqueueWorkspaceOp(runsDir: string, job: () => Promise<void>, lockTimeoutMs?: number): Promise<void> {
     const key = path.resolve(runsDir);
     const prev = workspaceChains.get(key) ?? Promise.resolve();
-    const next = prev.then(job, job);
+    const runLocked = (): Promise<void> => withWorkspaceFileLock(runsDir, job, lockTimeoutMs);
+    const next = prev.then(runLocked, runLocked);
     const tail = next.then(
         () => { if (workspaceChains.get(key) === tail) { workspaceChains.delete(key); } },
         () => { if (workspaceChains.get(key) === tail) { workspaceChains.delete(key); } }
@@ -902,6 +1033,7 @@ export function startRun(options: StartRunOptions): RunRecordSession {
     const logPath = path.join(runsDir, `${id}.log`);
     const log = options.log ?? (() => {});
     const debounceMs = options.debounceMs ?? DEFAULT_DEBOUNCE_MS;
+    const lockTimeoutMs = options.lockTimeoutMs;
 
     activeRunIds.add(id);
 
@@ -1066,7 +1198,7 @@ export function startRun(options: StartRunOptions): RunRecordSession {
                         if (!finished) {
                             await updateLatestIndexUnlocked(runsDir, summaryOf(initialRecord));
                         }
-                    });
+                    }, lockTimeoutMs);
                 }
             } else {
                 // finish() arrived before mkdir completed; flush any buffered chunks directly when finish() writes.
@@ -1100,7 +1232,7 @@ export function startRun(options: StartRunOptions): RunRecordSession {
                         if (!finished) {
                             await updateLatestIndexUnlocked(runsDir, summaryOf(snapshot));
                         }
-                    });
+                    }, lockTimeoutMs);
                 }
             } catch (error) {
                 log(`[run-records] mid-run flush failed for ${id}: ${(error as { message?: string }).message || String(error)}`);
@@ -1361,7 +1493,7 @@ export function startRun(options: StartRunOptions): RunRecordSession {
                         const index = await updateLatestIndexUnlocked(runsDir, summaryOf(record));
                         activeRunIds.delete(id);
                         await pruneOldRunsUnlocked(runsDir, index);
-                    });
+                    }, lockTimeoutMs);
                 } catch (error) {
                     activeRunIds.delete(id);
                     log(`[run-records] could not finalize run ${id}: ${(error as { message?: string }).message || String(error)}`);

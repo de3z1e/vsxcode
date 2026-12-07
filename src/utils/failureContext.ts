@@ -36,14 +36,27 @@ export function selectRunForContext(index: LatestRunsIndex | undefined): Context
     if (index.latest.status === 'failed' || index.latest.crashReason !== undefined) {
         return { summary: index.latest, reason: 'failure' };
     }
+    const pausedLaunch = index.byKind?.launch;
+    const activePausedCrash = pausedLaunch !== undefined
+        && pausedLaunch.status === 'running'
+        && pausedLaunch.crashReason !== undefined
+        ? pausedLaunch
+        : undefined;
+    let unresolvedFailure: RunSummary | undefined;
     if (index.lastFailure) {
         const latestSameKind = index.byKind?.[index.lastFailure.kind];
         const resolvedByNewerPass = latestSameKind !== undefined
             && latestSameKind.status === 'passed'
             && latestSameKind.id > index.lastFailure.id;
         if (!resolvedByNewerPass) {
-            return { summary: index.lastFailure, reason: 'failure' };
+            unresolvedFailure = index.lastFailure;
         }
+    }
+    if (activePausedCrash && (!unresolvedFailure || activePausedCrash.id > unresolvedFailure.id)) {
+        return { summary: activePausedCrash, reason: 'failure' };
+    }
+    if (unresolvedFailure) {
+        return { summary: unresolvedFailure, reason: 'failure' };
     }
     return { summary: index.latest, reason: 'latest' };
 }

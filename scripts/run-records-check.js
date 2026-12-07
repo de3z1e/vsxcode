@@ -462,6 +462,103 @@ async function checkConcurrencyAndLifecycle(tmpRoot) {
         testRec.kind === 'test' && (testRec.test.buildErrors?.length ?? 0) === 1 && testRec.test.buildErrors[0].line === 3,
         'TestRunRecord supports optional buildErrors when test compilation fails'
     );
+
+    // Multi-window cross-process concurrency: 3 separate OS processes finishing 6 runs each on the same workspace simultaneously
+    const mwWs = path.join(tmpRoot, 'ws-multi-window');
+    fs.mkdirSync(mwWs, { recursive: true });
+    const runWorker = (kind, status, count) => new Promise((resolve, reject) => {
+        const proc = spawn(process.execPath, [
+            __filename,
+            '--multi-window-child',
+            JSON.stringify({ workspace: mwWs, runsBase, kind, status, count }),
+        ], { encoding: 'utf8' });
+        let out = '';
+        let err = '';
+        proc.stdout.on('data', (d) => { out += d; });
+        proc.stderr.on('data', (d) => { err += d; });
+        proc.on('error', reject);
+        proc.on('close', (code) => {
+            if (code !== 0) {
+                reject(new Error(`worker(${kind}) exit=${code}: ${err.slice(0, 400)}`));
+                return;
+            }
+            resolve(JSON.parse(out.trim()));
+        });
+    });
+    const [wBuild, wTest, wLaunch] = await Promise.all([
+        runWorker('build', 'passed', 6),
+        runWorker('test', 'failed', 6),
+        runWorker('launch', 'passed', 6),
+    ]);
+    const mwIdx = await readLatestRunsIndex(mwWs, runsBase);
+    const mwAllIds = [...wBuild.ids, ...wTest.ids, ...wLaunch.ids];
+    const mwDir = runsPathForWorkspace(mwWs, runsBase);
+    const mwEntries = fs.readdirSync(mwDir);
+    const mwLockFiles = mwEntries.filter((n) => n.startsWith('.latest.lock'));
+    report(
+        new Set(mwAllIds).size === 18
+            && mwAllIds.every((id) => /-p\d+-/.test(id))
+            && mwIdx?.byKind.build?.id === wBuild.ids[wBuild.ids.length - 1]
+            && mwIdx?.byKind.test?.id === wTest.ids[wTest.ids.length - 1]
+            && mwIdx?.byKind.launch?.id === wLaunch.ids[wLaunch.ids.length - 1]
+            && mwIdx?.lastFailure?.id === wTest.ids[wTest.ids.length - 1]
+            && mwLockFiles.length === 0,
+        'multi-window concurrent processes preserve all byKind slots, lastFailure, and unique PID-tagged run IDs with zero leftover locks',
+        JSON.stringify({
+            uniqueIds: new Set(mwAllIds).size,
+            byKind: { b: mwIdx?.byKind.build?.kind, t: mwIdx?.byKind.test?.kind, l: mwIdx?.byKind.launch?.kind },
+            lastFailureKind: mwIdx?.lastFailure?.kind,
+            locks: mwLockFiles,
+        })
+    );
+
+    // Stale dead-PID .latest.lock recovery: dead owner PID is reclaimed cleanly and promptly
+    const staleWs = path.join(tmpRoot, 'ws-stale-lock');
+    fs.mkdirSync(staleWs, { recursive: true });
+    const staleDir = runsPathForWorkspace(staleWs, runsBase);
+    fs.mkdirSync(staleDir, { recursive: true });
+    const deadLockPid = spawnSync(process.execPath, ['-e', ''], { encoding: 'utf8' }).pid;
+    fs.writeFileSync(path.join(staleDir, '.latest.lock'), `${deadLockPid}\n`, 'utf8');
+    const staleStartMs = Date.now();
+    const staleRun = startRun(makeBaseOptions(staleWs, runsBase, { kind: 'build' }));
+    await staleRun.finish({ status: 'passed', exitCode: 0 });
+    const staleElapsedMs = Date.now() - staleStartMs;
+    const staleIdx = await readLatestRunsIndex(staleWs, runsBase);
+    const staleLockLeft = fs.existsSync(path.join(staleDir, '.latest.lock'));
+    report(
+        staleIdx?.latest?.id === staleRun.id && !staleLockLeft && staleElapsedMs < 2000,
+        'reclaims stale dead-PID .latest.lock cleanly without hanging',
+        `elapsed=${staleElapsedMs}ms, lockLeft=${staleLockLeft}, latest=${staleIdx?.latest?.id}`
+    );
+
+    // Unreadable (mode 000), directory, and dangling-symlink .latest.lock entries respect the bounded timeout without spinning forever
+    for (const [kind, plantBadLock] of [
+        ['mode-000 file', (p) => { fs.writeFileSync(p, '999999\n', 'utf8'); fs.chmodSync(p, 0o000); }],
+        ['directory', (p) => { fs.mkdirSync(p); }],
+        ['dangling symlink', (p) => { fs.symlinkSync(path.join(tmpRoot, 'does-not-exist-target'), p); }],
+    ]) {
+        const badWs = path.join(tmpRoot, `ws-bad-lock-${kind.replace(/\s+/g, '-')}`);
+        fs.mkdirSync(badWs, { recursive: true });
+        const badDir = runsPathForWorkspace(badWs, runsBase);
+        fs.mkdirSync(badDir, { recursive: true });
+        const badLockPath = path.join(badDir, '.latest.lock');
+        plantBadLock(badLockPath);
+        try {
+            const t0 = Date.now();
+            const badRun = startRun(makeBaseOptions(badWs, runsBase, { kind: 'build', lockTimeoutMs: 120 }));
+            await badRun.finish({ status: 'passed', exitCode: 0 });
+            const elapsed = Date.now() - t0;
+            const badIdx = await readLatestRunsIndex(badWs, runsBase);
+            report(
+                badIdx?.latest?.id === badRun.id && elapsed >= 100 && elapsed < 1500,
+                `malformed .latest.lock (${kind}) falls back cleanly within bounded lockTimeoutMs without hanging`,
+                `elapsed=${elapsed}ms, latest=${badIdx?.latest?.id}`
+            );
+        } finally {
+            try { fs.chmodSync(badLockPath, 0o600); } catch { /* directory or symlink */ }
+            fs.rmSync(badLockPath, { recursive: true, force: true });
+        }
+    }
 }
 
 // ── 5. Retention pruning (active running launch, live sibling pid, dead pid, lastFailure) ──
@@ -1514,6 +1611,54 @@ async function runTaskProviderChild(spec) {
         manualExit0: manualExit0After?.latest ? await readRec(manualExit0After.latest.recordPath) : null,
     };
 
+    // 7x. Manual physical-device `Run and Debug` auto-detects running from devicectl output (passing on manual close),
+    //     stays cancelled if closed before launch, and does NOT auto-detect when expectsDebuggerAttach: true (--start-stopped).
+    const manualDevConfig = {
+        ...baseConfig,
+        simulatorDevice: 'My iPhone',
+        simulatorUdid: '00008110-0000000000000000',
+        deviceIdentifier: '11111111-2222-3333-4444-555555555555',
+        isPhysicalDevice: true,
+        destinationType: 'device',
+    };
+    // Seed a prior failed launch so we also confirm manual physical-device close clears lastFailure (and pre-launch cancel preserves it).
+    process.env.MOCK_XCRUN_MODE = 'launch-fail-42';
+    await runTask(provider.createRunAndDebugTask(manualDevConfig, folder, { bundleId: 'com.example.dev' }));
+    const devSeedIdx = await readLatest(spec.workspace);
+    const devPriorFailId = devSeedIdx?.lastFailure?.id;
+
+    // 7x-1: Manual device launch closed BEFORE devicectl confirms launch -> 'cancelled', preserves prior lastFailure
+    process.env.MOCK_XCRUN_MODE = 'devicectl-prelaunch';
+    await runTask(provider.createRunAndDebugTask(manualDevConfig, folder, { bundleId: 'com.example.dev' }), (term) => {
+        setTimeout(() => term.close(), 120);
+    });
+    const devPreCancelIdx = await readLatest(spec.workspace);
+
+    // 7x-2: Build & Run physical device (`expectsDebuggerAttach: true`) closed BEFORE markRunning() even after devicectl prints Launched -> 'cancelled'
+    process.env.MOCK_XCRUN_MODE = 'devicectl-launched';
+    await runTask(provider.createPhysicalDebugTask(manualDevConfig, folder, { bundleId: 'com.example.dev', expectsDebuggerAttach: true }), (term) => {
+        setTimeout(() => term.close(), 180);
+    });
+    const devAttachCancelIdx = await readLatest(spec.workspace);
+
+    // 7x-3: Manual device launch (`!expectsDebuggerAttach`) after devicectl prints chunk-split Launched confirmation, then user closes tab -> 'passed', clears lastFailure
+    process.env.MOCK_XCRUN_MODE = 'devicectl-launched';
+    await runTask(provider.createRunAndDebugTask(manualDevConfig, folder, { bundleId: 'com.example.dev' }), (term) => {
+        setTimeout(() => term.close(), 180);
+    });
+    const devManualPassIdx = await readLatest(spec.workspace);
+
+    results.manualDeviceLaunch = {
+        priorFailId: devPriorFailId,
+        preCancelStatus: devPreCancelIdx?.latest?.status,
+        preCancelPreservedFail: devPreCancelIdx?.lastFailure?.id === devPriorFailId,
+        attachCancelStatus: devAttachCancelIdx?.latest?.status,
+        attachCancelPreservedFail: devAttachCancelIdx?.lastFailure?.id === devPriorFailId,
+        manualPassStatus: devManualPassIdx?.latest?.status,
+        manualPassExitCode: devManualPassIdx?.latest?.exitCode,
+        manualPassClearedFail: devManualPassIdx?.lastFailure === undefined,
+    };
+
     // Verify no transient vsxcode-build-result-* or vsxcode-test-stream-* dirs were leaked in tmpdir by this child
     const tmpEntries = fs.readdirSync(fs.realpathSync.native(os.tmpdir()));
     results.leftover = tmpEntries.filter((n) => n.startsWith(TRANSIENT_RESULT_PREFIX));
@@ -1650,6 +1795,19 @@ if (mode === 'launch-exit-0-fast') {
 if (mode === 'launch-fail-42') {
     console.error('Device is locked');
     process.exit(42);
+}
+if (mode === 'devicectl-prelaunch') {
+    console.log('Acquiring tunnel connection to device...');
+    setTimeout(() => process.exit(0), 5000);
+    return;
+}
+if (mode === 'devicectl-launched') {
+    process.stdout.write('Launched application with ');
+    setTimeout(() => {
+        process.stdout.write('com.example.dev bundle identifier.\\n');
+    }, 20);
+    setTimeout(() => process.exit(0), 5000);
+    return;
 }
 process.exit(Number(process.env.MOCK_XCRUN_EXIT || '0'));
 `, { mode: 0o755 });
@@ -1858,6 +2016,17 @@ process.exit(Number(process.env.MOCK_XCRUN_EXIT || '0'));
             fastDap: r.expectsAttachCases.fastCleanDapExit0?.status,
             manual: r.expectsAttachCases.manualExit0?.status,
         })
+    );
+    report(
+        r.manualDeviceLaunch.preCancelStatus === 'cancelled'
+            && r.manualDeviceLaunch.preCancelPreservedFail
+            && r.manualDeviceLaunch.attachCancelStatus === 'cancelled'
+            && r.manualDeviceLaunch.attachCancelPreservedFail
+            && r.manualDeviceLaunch.manualPassStatus === 'passed'
+            && r.manualDeviceLaunch.manualPassExitCode === 0
+            && r.manualDeviceLaunch.manualPassClearedFail,
+        'manual physical-device Run and Debug marks running on devicectl launch output (passing on manual close), cancels pre-launch, and leaves expectsDebuggerAttach unaffected',
+        JSON.stringify(r.manualDeviceLaunch)
     );
 }
 
@@ -3723,6 +3892,32 @@ process.exit(0);
 }
 
 (async () => {
+    if (process.argv[2] === '--multi-window-child') {
+        const spec = JSON.parse(process.argv[3]);
+        const ids = [];
+        for (let i = 0; i < spec.count; i += 1) {
+            const session = startRun(makeBaseOptions(spec.workspace, spec.runsBase, { kind: spec.kind }));
+            ids.push(session.id);
+            if (spec.kind === 'test') {
+                await session.finish({
+                    status: spec.status,
+                    exitCode: spec.status === 'failed' ? 65 : 0,
+                    passed: spec.status === 'passed' ? 1 : 0,
+                    failed: spec.status === 'failed' ? 1 : 0,
+                    skipped: 0,
+                    failures: [],
+                    tests: [],
+                });
+            } else {
+                await session.finish({
+                    status: spec.status,
+                    exitCode: spec.status === 'failed' ? 1 : 0,
+                });
+            }
+        }
+        process.stdout.write(`${JSON.stringify({ pid: process.pid, ids })}\n`);
+        return;
+    }
     if (process.argv[2] === '--task-provider-child') {
         await runTaskProviderChild(JSON.parse(process.argv[3]));
         return;
