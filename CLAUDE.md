@@ -190,14 +190,14 @@ No test framework or linter is configured; the checks are plain Node scripts.
 
 **Where VSXcode writes settings**: a setting that applies to VSXcode as a whole may be written at user level; anything specific to a project goes into the workspace's settings, relative and the same on every machine. The check harness holds it: a scenario fails when the extension writes a user-level setting not on its list of VSXcode-wide ones (`USER_LEVEL_SETTINGS` in `scripts/lib/extension-harness.js`, today the terminal's skip list).
 
-**Releases**: Publish only with `npm run release`, never a bare `npx vsce publish`, so every published version passed the package check and is tagged `v<version>` on the commit it was built from. Before pushing or publishing a multi-commit release, run a whole-branch audit over `v<prev>..HEAD` (combined diff plus commit messages).
+**Releases**: Publish only with `npm run release`, never a bare `npx vsce publish`, so every published version passed the package check and is tagged `v<version>` on the commit it was built from.
 
 **Important**: After every code change, always compile, package, and install the extension into VS Code:
 ```
 find . -maxdepth 1 -name "*.vsix" -delete && npm run compile && npm run package && code --install-extension *.vsix --force
 ```
 
-**Before committing**: Always launch an independent subagent to audit the staged diff before running `git commit`. The subagent should review the changes, read relevant surrounding files for full context, and check for bugs, logic gaps, unintended side effects, and issues beyond just the changed lines. The audit's final step is a PII sweep: this repository is public, so no real names, device names, other project names, private links, or email addresses may appear in code, comments, docs, examples, or commit messages — use generic placeholders (`MyApp`, `"My MacBook Pro"`). Only commit after the audit passes clean.
+**Before committing**: Always launch an independent subagent to audit the staged diff before running `git commit`. The subagent should review the changes, read relevant surrounding files for full context, and check for bugs, logic gaps, unintended side effects, and issues beyond just the changed lines. The audit's final step is a PII sweep, because this repository is public: every pending change — code, string literals, comments, docs, examples, file names and the drafted commit message — is swept for real names and personal device names, email addresses and handles other than `de3z1e`, names, bundle ids, paths and links from other projects or private resources, absolute paths that embed a username, device UDIDs or serials, and credentials. The placeholders are `MyApp`, `MyAppTests`, `"My MacBook Pro"` and `example.com`. PII in a comment is replaced in place; anywhere else it is a blocking `[pii]` finding that names the location and the placeholder. Only commit after the audit passes clean.
 
 ## Architecture
 
