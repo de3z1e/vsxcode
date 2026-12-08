@@ -372,7 +372,8 @@
         "test:failure-context": "npm run compile && node scripts/failure-context-check.js",
         "test:agent-tasks": "npm run compile && node scripts/agent-tasks-check.js",
         "test:agent-project-ops": "npm run compile && node scripts/agent-project-ops-check.js",
-        "test:agent-mcp": "npm run compile && node scripts/agent-mcp-check.js"
+        "test:agent-mcp": "npm run compile && node scripts/agent-mcp-check.js",
+        "test:agent-window-bridge": "npm run compile && node scripts/agent-window-bridge-check.js"
     },
     "files": [
         "out",

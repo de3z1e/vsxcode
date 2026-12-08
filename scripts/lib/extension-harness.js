@@ -80,6 +80,7 @@
  */
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 /** The settings VSXcode may write at user level: those of VSXcode as a whole. */
 const USER_LEVEL_SETTINGS = ['terminal.integrated.commandsToSkipShell'];
@@ -140,7 +141,7 @@ function changedFiles(before, after) {
 
 // ── Child: one activation against the stub ───────────────────────────────────────────
 
-function runChild({ root, statePath, steps, languageClient, missingExtensions, globalStatePath, failingSettings, persistSettings, dirtyDocuments, userSettings, limitMs }) {
+function runChild({ root, statePath, steps, languageClient, missingExtensions, globalStatePath, failingSettings, persistSettings, dirtyDocuments, userSettings, isTrusted, limitMs }) {
     const events = [];
     let lastActivity = Date.now();
     const record = (type, detail) => {
@@ -241,6 +242,7 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
 
     const api = {
         workspace: {
+            isTrusted: isTrusted !== false,
             workspaceFolders: [{ uri: { fsPath: root, path: root, scheme: 'file' }, name: path.basename(root), index: 0 }],
             workspaceFile: undefined,
             // `dirtyDocuments` open documents with unsaved changes; none otherwise.
@@ -959,21 +961,51 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
  * `options.missingExtensions` and `options.globalStatePath` are described at the top of this file.
  */
 function runSteps(workspace, steps, options = {}) {
-    const child = spawnSync(process.execPath, [__filename, '--child', JSON.stringify({
-        ...workspace, steps, languageClient: options.languageClient || {}, missingExtensions: options.missingExtensions, globalStatePath: options.globalStatePath,
-        failingSettings: options.failingSettings, persistSettings: options.persistSettings,
-        dirtyDocuments: options.dirtyDocuments, userSettings: options.userSettings,
-        // The run ends itself before the limit below, which only holds for a run that can't.
-        limitMs: (options.timeoutMs || 240000) - 10000
-    })], {
-        encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: options.timeoutMs || 240000, env: { ...process.env, ...options.environment }
-    });
-    const lines = (child.stdout || '').trim().split('\n');
+    const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-harness-agent-'));
+    const ownsSocketsDir = !(options.environment && options.environment.VSXCODE_SOCKETS_DIR);
+    const socketsDir = ownsSocketsDir ? path.join(isolatedRoot, 'sockets') : options.environment.VSXCODE_SOCKETS_DIR;
+    const formatDir = (options.environment && options.environment.VSXCODE_FORMAT_DIR) || path.join(isolatedRoot, 'format');
     try {
-        return JSON.parse(lines[lines.length - 1]);
-    } catch {
-        const how = child.error ? `${child.error.code || child.error.message}` : `exit ${child.status}${child.signal ? `, ${child.signal}` : ''}`;
-        return [{ kind: 'harness', events: [{ type: 'threw', error: `child produced no result (${how}): ${(child.stderr || '').slice(0, 400)}` }] }];
+        const child = spawnSync(process.execPath, [__filename, '--child', JSON.stringify({
+            ...workspace, steps, languageClient: options.languageClient || {}, missingExtensions: options.missingExtensions, globalStatePath: options.globalStatePath,
+            failingSettings: options.failingSettings, persistSettings: options.persistSettings,
+            dirtyDocuments: options.dirtyDocuments, userSettings: options.userSettings,
+            isTrusted: options.isTrusted,
+            // The run ends itself before the limit below, which only holds for a run that can't.
+            limitMs: (options.timeoutMs || 240000) - 10000
+        })], {
+            encoding: 'utf8',
+            maxBuffer: 256 * 1024 * 1024,
+            timeout: options.timeoutMs || 240000,
+            env: {
+                ...process.env,
+                VSXCODE_SOCKETS_DIR: socketsDir,
+                VSXCODE_FORMAT_DIR: formatDir,
+                ...options.environment
+            }
+        });
+        const lines = (child.stdout || '').trim().split('\n');
+        try {
+            return JSON.parse(lines[lines.length - 1]);
+        } catch {
+            const how = child.error ? `${child.error.code || child.error.message}` : `exit ${child.status}${child.signal ? `, ${child.signal}` : ''}`;
+            return [{ kind: 'harness', events: [{ type: 'threw', error: `child produced no result (${how}): ${(child.stderr || '').slice(0, 400)}` }] }];
+        }
+    } finally {
+        try {
+            if (ownsSocketsDir && fs.existsSync(socketsDir)) {
+                for (const entry of fs.readdirSync(socketsDir)) {
+                    if (!entry.endsWith('.json')) { continue; }
+                    try {
+                        const data = JSON.parse(fs.readFileSync(path.join(socketsDir, entry), 'utf8'));
+                        if (typeof data.socketPath === 'string' && path.basename(path.dirname(data.socketPath)).startsWith('vsxcode-mcp-')) {
+                            fs.rmSync(path.dirname(data.socketPath), { recursive: true, force: true });
+                        }
+                    } catch { /* ignore */ }
+                }
+            }
+        } catch { /* ignore */ }
+        fs.rmSync(isolatedRoot, { recursive: true, force: true });
     }
 }
 

@@ -49,6 +49,17 @@ const {
     newestProductMtimeMs,
     parseSwiftFrontendDiagnostics
 } = require(path.join(OUT, 'agent', 'headlessCore.js'));
+const {
+    createUriSerializer,
+    runLspDiagnostics
+} = require(path.join(OUT, 'agent', 'lspDiagnostics.js'));
+const {
+    defaultFormatDir,
+    materializedFormatConfigPath,
+    resolveEffectiveFormatConfigPath,
+    writeMaterializedFormatConfig
+} = require(path.join(OUT, 'agent', 'formatConfig.js'));
+const { createWindowToolBackend } = require(path.join(OUT, 'agent', 'windowBridge.js'));
 
 let failures = 0;
 function report(ok, label, detail) {
@@ -923,6 +934,468 @@ async function checkHeadlessEndToEnd(tempRoot) {
     );
 }
 
+// ── 5. Pure-Node window helpers: lspDiagnostics, formatConfig, windowBridge ──
+
+async function checkWindowBridgeHelpers(tempRoot) {
+    console.log('\n── Window Bridge Pure-Node Modules (lspDiagnostics, formatConfig, windowBridge) ──');
+
+    const realWs = path.join(tempRoot, 'lsp-ws-real');
+    const symWs = path.join(tempRoot, 'lsp-ws-link [a]{b}*c');
+    writeFile(path.join(realWs, 'Kit', 'Model.swift'), 'public struct Model { public init() {} }\n');
+    writeFile(path.join(realWs, 'Main', 'App.swift'), 'let x: Int = "bad"\n');
+    writeFile(path.join(realWs, 'Main', 'Clean.swift'), 'struct Clean {}\n');
+    writeFile(path.join(realWs, 'Unmatched.swift'), 'struct Unmatched {}\n');
+    fs.symlinkSync(realWs, symWs);
+
+    const openDocs = [
+        {
+            fsPath: path.join(symWs, 'Kit', 'Model.swift'),
+            uri: `file://${encodeURI(path.join(symWs, 'Kit', 'Model.swift'))}`,
+            isDirty: true
+        }
+    ];
+    const keeper = new Map([
+        [path.join(realWs, 'Kit', 'Model.swift').toLowerCase(), 'Kit'],
+        [path.join(realWs, 'Main', 'App.swift').toLowerCase(), 'Main'],
+        [path.join(realWs, 'Main', 'Clean.swift').toLowerCase(), 'Main']
+    ]);
+    const deps = new Map([
+        ['Kit', []],
+        ['Mid', ['Kit']],
+        ['App', ['Mid']]
+    ]);
+
+    const events = [];
+    let serving = true;
+    let simulateCrash = false;
+    let openDuringPull = false;
+    const serialize = createUriSerializer();
+
+    const adapter = {
+        isServing: () => serving,
+        openDocuments: () => openDocs,
+        filePathToUri: (fsPath) => `file://${encodeURI(fsPath)}`,
+        keeperOf: () => keeper,
+        graphDependencies: () => deps,
+        didOpen: async (uri) => { events.push(`open:${path.basename(uri)}`); },
+        didClose: async (uri) => { events.push(`close:${path.basename(uri)}`); },
+        pullDiagnostics: async (uri) => {
+            events.push(`pull-start:${path.basename(uri)}`);
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            if (simulateCrash) {
+                serving = false;
+                throw new Error('server crashed');
+            }
+            if (openDuringPull && uri.endsWith('App.swift')) {
+                openDocs.push({
+                    fsPath: path.join(symWs, 'Main', 'App.swift'),
+                    uri,
+                    isDirty: false
+                });
+            }
+            events.push(`pull-end:${path.basename(uri)}`);
+            if (uri.endsWith('App.swift')) {
+                return {
+                    kind: 'full',
+                    items: [{
+                        range: { start: { line: 0, character: 13 } },
+                        severity: 1,
+                        message: "cannot convert value of type 'String' to specified type 'Int'",
+                        relatedInformation: [{
+                            location: {
+                                uri: `file://${encodeURI(path.join(realWs, 'Kit', 'Model.swift'))}`,
+                                range: { start: { line: 0, character: 0 } }
+                            },
+                            message: 'declared here'
+                        }]
+                    }]
+                };
+            }
+            if (uri.endsWith('Clean.swift')) {
+                return { kind: 'unchanged', resultId: 'r1' };
+            }
+            return { kind: 'full', items: [] };
+        }
+    };
+
+    const diagRes = await runLspDiagnostics(
+        symWs,
+        ['Kit/Model.swift', 'Main/App.swift', 'Main/Clean.swift', 'Unmatched.swift'],
+        adapter,
+        serialize
+    );
+    const modelRep = diagRes?.ok ? diagRes.files.find((f) => f.path === 'Kit/Model.swift') : undefined;
+    const appRep = diagRes?.ok ? diagRes.files.find((f) => f.path === 'Main/App.swift') : undefined;
+    const cleanRep = diagRes?.ok ? diagRes.files.find((f) => f.path === 'Main/Clean.swift') : undefined;
+    const unmatchedRep = diagRes?.ok ? diagRes.files.find((f) => f.path === 'Unmatched.swift') : undefined;
+    const staleTargets = diagRes?.ok ? diagRes.staleDependents.map((s) => `${s.target}->${s.dependsOn}`) : [];
+
+    report(
+        diagRes?.ok === true && diagRes.engine === 'sourcekit-lsp'
+            && modelRep?.target === 'Kit' && modelRep?.unsavedBuffer === true
+            && !events.includes('open:Model.swift') && !events.includes('close:Model.swift')
+            && appRep?.target === 'Main' && appRep?.unsavedBuffer === false
+            && appRep?.diagnostics[0]?.line === 1 && appRep?.diagnostics[0]?.column === 14
+            && appRep?.diagnostics[0]?.notes[0]?.file === 'Kit/Model.swift' && appRep?.diagnostics[0]?.notes[0]?.line === 1
+            && cleanRep?.diagnostics.length === 0
+            && unmatchedRep?.target === null && typeof unmatchedRep?.warning === 'string'
+            && !events.includes('open:Unmatched.swift')
+            && staleTargets.includes('Mid->Kit') && staleTargets.includes('App->Kit'),
+        'lspDiagnostics handles symlinked open dirty tabs, full/unchanged reports, relatedInformation notes, unmatched files, and transitive staleDependents',
+        `events=[${events.join(',')}] stale=[${staleTargets.join(',')}]`
+    );
+
+    // Concurrent transient pulls serialize per URI (no interleaved open/open/close/close)
+    events.length = 0;
+    await Promise.all([
+        runLspDiagnostics(symWs, ['Main/App.swift'], adapter, serialize),
+        runLspDiagnostics(symWs, ['Main/App.swift'], adapter, serialize)
+    ]);
+    const serializedOrder = events.join(',');
+    report(
+        serializedOrder === 'open:App.swift,pull-start:App.swift,pull-end:App.swift,close:App.swift,open:App.swift,pull-start:App.swift,pull-end:App.swift,close:App.swift',
+        'lspDiagnostics serializes concurrent transient didOpen/pull/didClose calls per URI',
+        serializedOrder
+    );
+
+    // Mid-pull opened tab skips didClose
+    events.length = 0;
+    openDuringPull = true;
+    await runLspDiagnostics(symWs, ['Main/App.swift'], adapter, serialize);
+    openDuringPull = false;
+    openDocs.splice(1); // restore openDocs
+    report(
+        events.includes('open:App.swift') && !events.includes('close:App.swift'),
+        'lspDiagnostics skips didClose when user opens the file mid-pull',
+        events.join(',')
+    );
+
+    // Server crash mid-pull returns undefined for clean fallback
+    simulateCrash = true;
+    const crashedRes = await runLspDiagnostics(symWs, ['Main/App.swift'], adapter, serialize);
+    simulateCrash = false;
+    serving = true;
+    report(
+        crashedRes === undefined,
+        'lspDiagnostics returns undefined when SourceKit-LSP crashes mid-pull'
+    );
+
+    // Boundary & existence errors
+    const escRes = await runLspDiagnostics(symWs, ['../outside.swift'], adapter, serialize);
+    const missRes = await runLspDiagnostics(symWs, ['Main/Missing.swift'], adapter, serialize);
+    report(
+        escRes?.ok === false && escRes.code === 'WORKSPACE_ESCAPE'
+            && missRes?.ok === false && missRes.code === 'FILE_NOT_FOUND',
+        'lspDiagnostics rejects escaping and missing files with WORKSPACE_ESCAPE / FILE_NOT_FOUND'
+    );
+
+    // 5b. formatConfig: atomic 0600/0700 write, idempotent rewrite skip, VSXCODE_FORMAT_DIR & fallback
+    const fmtDir = path.join(tempRoot, 'format-config-dir');
+    const prevFmtEnv = process.env.VSXCODE_FORMAT_DIR;
+    process.env.VSXCODE_FORMAT_DIR = fmtDir;
+    try {
+        const expectedPath = materializedFormatConfigPath(symWs);
+        const writtenPath = await writeMaterializedFormatConfig(symWs, JSON.stringify({ version: 1, lineLength: 100 }, null, 2));
+        const dirMode = fs.statSync(fmtDir).mode & 0o777;
+        const fileMode = fs.statSync(writtenPath).mode & 0o777;
+        const mtime1 = fs.statSync(writtenPath).mtimeMs;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        await writeMaterializedFormatConfig(symWs, JSON.stringify({ version: 1, lineLength: 100 }, null, 2));
+        const mtime2 = fs.statSync(writtenPath).mtimeMs;
+        const resolvedMat = resolveEffectiveFormatConfigPath(symWs);
+
+        const localOnlyWs = path.join(tempRoot, 'fmt-local-only');
+        writeFile(path.join(localOnlyWs, '.vscode', '.swift-format'), '{"version":1}\n');
+        const resolvedLocal = resolveEffectiveFormatConfigPath(localOnlyWs);
+
+        report(
+            defaultFormatDir() === fmtDir
+                && writtenPath === expectedPath
+                && dirMode === 0o700 && fileMode === 0o600
+                && mtime1 === mtime2
+                && resolvedMat === writtenPath
+                && resolvedLocal === path.join(fs.realpathSync(localOnlyWs), '.vscode', '.swift-format'),
+            'formatConfig writes atomically with 0700/0600 perms, skips identical rewrites, respects VSXCODE_FORMAT_DIR, and falls back to .vscode/.swift-format',
+            `dirMode=${dirMode.toString(8)} fileMode=${fileMode.toString(8)}`
+        );
+    } finally {
+        if (prevFmtEnv === undefined) { delete process.env.VSXCODE_FORMAT_DIR; } else { process.env.VSXCODE_FORMAT_DIR = prevFmtEnv; }
+    }
+
+    // 5c. windowBridge over real Unix socket: trust gates, sensitive modal, select, status, package fallback, dispose
+    const wbWs = path.join(tempRoot, 'wb-ws');
+    setupMacFixture(wbWs);
+    const wbSocketsDir = path.join(tempRoot, 'wb-sockets');
+    const wbStorage = {
+        runsBaseDir: path.join(tempRoot, 'wb-runs'),
+        derivedDataBaseDir: path.join(tempRoot, 'wb-dd'),
+        indexBaseDir: path.join(tempRoot, 'wb-index'),
+        formatBaseDir: path.join(tempRoot, 'wb-format')
+    };
+    const wbFmtPath = await writeMaterializedFormatConfig(wbWs, '{"version":1,"lineLength":120}\n', wbStorage.formatBaseDir);
+
+    let trusted = false;
+    let lspServing = true;
+    let activeConfig = undefined; // start undefined to verify seeding via select + fallback handling!
+    let modalAnswer = false;
+    const modalCalls = [];
+    const appliedSelections = [];
+    let projectMutatedCount = 0;
+    let buildCalls = 0;
+    let testListCalls = 0;
+    let testRunCalls = 0;
+
+    const wbBackend = createWindowToolBackend({
+        workspacePath: wbWs,
+        isTrusted: () => trusted,
+        getBuildConfig: () => activeConfig,
+        getLanguageStatus: () => (lspServing ? {
+            serving: true,
+            targetCount: 3,
+            swiftVersion: '6.4.2',
+            moduleCachePath: path.join(wbStorage.indexBaseDir, 'mc'),
+            productsRoot: path.join(wbStorage.indexBaseDir, 'products')
+        } : undefined),
+        runLspDiagnostics: async (files) => ({
+            ok: true,
+            engine: 'sourcekit-lsp',
+            files: files.map((f) => ({ path: f, target: 'VSXcodeCheckMain', unsavedBuffer: false, diagnostics: [] })),
+            staleDependents: [],
+            warnings: []
+        }),
+        getFormatInfo: () => ({
+            enabled: true,
+            binaryPath: '/usr/bin/swift-format',
+            configPath: wbFmtPath,
+            profileMode: 'global'
+        }),
+        runBuild: async (req) => {
+            buildCalls += 1;
+            return {
+                ok: true,
+                status: 'passed',
+                action: req.forTesting ? 'build-for-testing' : 'build',
+                scheme: req.config.schemeName,
+                target: req.config.targetName,
+                configuration: req.config.buildConfiguration || 'Debug',
+                destination: { type: req.config.destinationType || 'mac', name: req.config.simulatorDevice },
+                durationMs: 12,
+                exitCode: 0,
+                errorCount: 0,
+                warningCount: 0,
+                errors: [],
+                warnings: [],
+                recordPath: '/tmp/r.json',
+                logPath: '/tmp/r.log'
+            };
+        },
+        listTests: async () => {
+            testListCalls += 1;
+            return { ok: true, source: 'sourcekit-lsp', targets: [], counts: { targets: 0, classes: 0, tests: 0 }, warnings: [] };
+        },
+        runTests: async () => {
+            testRunCalls += 1;
+            return {
+                ok: true,
+                status: 'passed',
+                passed: 1,
+                failed: 0,
+                skipped: 0,
+                failures: [],
+                tests: [{ id: 'VSXcodeCheckTests/KitTests/testShout', status: 'passed' }],
+                durationMs: 15,
+                exitCode: 0,
+                recordPath: '/tmp/t.json',
+                logPath: '/tmp/t.log'
+            };
+        },
+        confirmSensitiveSetting: async (details) => {
+            modalCalls.push(details);
+            return modalAnswer;
+        },
+        applySelection: async (nextConfig, changed) => {
+            // Brief async yield exercises real selectChain serialization under concurrent select() calls.
+            await new Promise((r) => setTimeout(r, 15));
+            activeConfig = nextConfig;
+            appliedSelections.push({ nextConfig, changed });
+        },
+        onProjectMutated: () => { projectMutatedCount += 1; },
+        storageOverrides: wbStorage
+    });
+
+    const wbServer = await startWorkspaceSocketServer(wbWs, wbBackend, {
+        socketsDir: wbSocketsDir,
+        extensionVersion: '4.2.0-test'
+    });
+    const wbClient = createRoutedToolBackend(wbWs, () => createHeadlessBackend(wbWs, wbStorage), { socketsDir: wbSocketsDir });
+
+    // Untrusted workspace: mutating/executing tools refused, read-only & live LSP diagnostics allowed!
+    const untrustedBuild = await wbClient.callTool('build', { destination: 'mac' });
+    const untrustedTestRun = await wbClient.callTool('test', { action: 'run', destination: 'mac' });
+    const untrustedSelect = await wbClient.callTool('select', { destination: 'mac' });
+    const untrustedAdd = await wbClient.callTool('add_files', { paths: ['Main/UsesKit.swift'] });
+    const untrustedSet = await wbClient.callTool('set_build_setting', { key: 'SWIFT_VERSION', value: '6.0' });
+    const untrustedSync = await wbClient.syncProject({});
+    const untrustedValXb = await wbClient.callTool('validate', { checkXcodebuild: true });
+    // Headless diagnostics fallback is also refused when untrusted!
+    lspServing = false;
+    const untrustedDiagFallback = await wbClient.callTool('diagnostics', { files: ['Main/UsesKit.swift'], destination: 'mac' });
+    lspServing = true;
+
+    const untrustedStatus = await wbClient.callTool('status', {});
+    const untrustedProject = await wbClient.callTool('project', {});
+    const untrustedWhich = await wbClient.callTool('which_targets', { paths: ['Main/UsesKit.swift'] });
+    const untrustedValOffline = await wbClient.callTool('validate', {});
+    const untrustedTestList = await wbClient.callTool('test', { action: 'list' });
+    const untrustedLiveDiag = await wbClient.callTool('diagnostics', { files: ['Main/UsesKit.swift'] });
+
+    report(
+        untrustedBuild.code === 'WORKSPACE_UNTRUSTED'
+            && untrustedTestRun.code === 'WORKSPACE_UNTRUSTED'
+            && untrustedSelect.code === 'WORKSPACE_UNTRUSTED'
+            && untrustedAdd.code === 'WORKSPACE_UNTRUSTED'
+            && untrustedSet.code === 'WORKSPACE_UNTRUSTED'
+            && untrustedSync.code === 'WORKSPACE_UNTRUSTED'
+            && untrustedValXb.code === 'WORKSPACE_UNTRUSTED'
+            && untrustedDiagFallback.code === 'WORKSPACE_UNTRUSTED'
+            && buildCalls === 0 && testRunCalls === 0
+            && untrustedStatus.ok && untrustedStatus.mode === 'window' && untrustedStatus.swiftFormatConfigPath === wbFmtPath
+            && untrustedProject.ok
+            && untrustedWhich.ok
+            && untrustedValOffline.ok
+            && untrustedTestList.ok && untrustedTestList.source === 'scan'
+            && untrustedLiveDiag.ok && untrustedLiveDiag.engine === 'sourcekit-lsp',
+        'windowBridge enforces WORKSPACE_UNTRUSTED on all executing/mutating ops (including validate checkXcodebuild & headless diagnostics fallback) while allowing read-only tools & live LSP',
+        `status=${untrustedStatus.mode} list=${untrustedTestList.source}`
+    );
+
+    // Trust workspace and test select (seeding from undefined + destination reset), sensitive setting modal, and diagnostics fallback
+    trusted = true;
+    const seededSelect = await wbClient.callTool('select', { scheme: 'VSXcodeCheckMain', configuration: 'Release', destination: 'mac' });
+    report(
+        seededSelect.ok && seededSelect.scheme === 'VSXcodeCheckMain'
+            && seededSelect.configuration === 'Release'
+            && seededSelect.destination.type === 'mac'
+            && appliedSelections.length === 1 && appliedSelections[0].changed.seeded === true
+            && activeConfig.isPhysicalDevice === undefined && activeConfig.deviceIdentifier === undefined,
+        'windowBridge select seeds undefined buildTaskConfig cleanly and updates live state',
+        JSON.stringify(seededSelect)
+    );
+
+    // Live test list now delegates to host.listTests() because activeConfig exists for same project
+    const liveTestList = await wbClient.callTool('test', { action: 'list' });
+    const liveBuild = await wbClient.callTool('build', {});
+    const liveTestRun = await wbClient.callTool('test', { action: 'run' });
+    report(
+        liveTestList.ok && testListCalls === 1
+            && liveBuild.ok && buildCalls === 1
+            && liveTestRun.ok && testRunCalls === 1,
+        'windowBridge routes live test(list/run) and build to WindowBridgeHost when activeConfig matches'
+    );
+
+    // Sensitive build setting: invalid key / escaping projectFile fail BEFORE modal; allowSensitive ignored; decline vs allow
+    const badKeySet = await wbClient.callTool('set_build_setting', { key: 'DEVELOPMENT_TEAM[sdk=iphoneos*]', value: 'X' });
+    const escProjSet = await wbClient.callTool('set_build_setting', { key: 'DEVELOPMENT_TEAM', value: 'X', projectFile: '../escape.xcodeproj' });
+    const modalCountBeforeDecline = modalCalls.length;
+    modalAnswer = false;
+    const declinedSet = await wbClient.callTool('set_build_setting', {
+        key: 'DEVELOPMENT_TEAM',
+        value: 'TEAM999',
+        target: 'VSXcodeCheckMain',
+        allowSensitive: true
+    });
+    const pbxAfterDecline = fs.readFileSync(path.join(wbWs, 'VSXcodeCheck.xcodeproj', 'project.xcproj'), 'utf8');
+    modalAnswer = true;
+    const approvedSet = await wbClient.callTool('set_build_setting', {
+        key: 'DEVELOPMENT_TEAM',
+        value: 'TEAM999',
+        target: 'VSXcodeCheckMain'
+    });
+    const pbxAfterApprove = fs.readFileSync(path.join(wbWs, 'VSXcodeCheck.xcodeproj', 'project.xcproj'), 'utf8');
+    report(
+        badKeySet.code === 'INVALID_SETTING_KEY'
+            && escProjSet.code === 'WORKSPACE_ESCAPE'
+            && modalCountBeforeDecline === 0
+            && declinedSet.code === 'USER_DECLINED'
+            && !pbxAfterDecline.includes('TEAM999')
+            && approvedSet.ok && approvedSet.changed === true
+            && pbxAfterApprove.includes('TEAM999')
+            && projectMutatedCount === 1,
+        'windowBridge validates key/boundary before modal, ignores agent allowSensitive, blocks on decline, and applies + refreshes on approval',
+        `modals=${modalCalls.length} mutated=${projectMutatedCount}`
+    );
+
+    // Package-mode diagnostics fallback forwards activeConfig (with symbolic DestinationType, NOT stale device/sim UDID)
+    // even in multi-project workspaces, and does NOT leak activeConfig's destination/scheme when targeting a different projectFile.
+    const secondBundle = path.join(wbWs, 'Second.xcodeproj');
+    fs.mkdirSync(secondBundle, { recursive: true });
+    fs.copyFileSync(
+        path.join(wbWs, 'VSXcodeCheck.xcodeproj', 'project.xcproj'),
+        path.join(secondBundle, 'project.xcproj')
+    );
+    lspServing = false;
+    const savedActiveConfig = activeConfig;
+    activeConfig = {
+        ...savedActiveConfig,
+        destinationType: 'device',
+        isPhysicalDevice: true,
+        simulatorDevice: 'Unplugged iPhone',
+        simulatorUdid: '00000000-DEAD-BEEF-0000-000000000000',
+        deviceIdentifier: 'UNPLUGGED-DEVICE-ID'
+    };
+    const pkgFallbackStaleDeviceDiag = await wbClient.callTool('diagnostics', { files: ['Main/UsesKit.swift'] });
+    const siblingProjectDiag = await wbClient.callTool('diagnostics', {
+        files: ['Main/UsesKit.swift'],
+        projectFile: 'Second.xcodeproj'
+    });
+    activeConfig = savedActiveConfig;
+    fs.rmSync(secondBundle, { recursive: true, force: true });
+    report(
+        pkgFallbackStaleDeviceDiag.ok && pkgFallbackStaleDeviceDiag.engine === 'swiftc-frontend'
+            && pkgFallbackStaleDeviceDiag.cacheState === 'cold'
+            && pkgFallbackStaleDeviceDiag.warnings.some((w) => w.includes('not currently serving'))
+            && siblingProjectDiag.ok && siblingProjectDiag.engine === 'swiftc-frontend'
+            && siblingProjectDiag.warnings.some((w) => w.includes('differed from active VS Code selection')),
+        'windowBridge diagnostics fallback forwards symbolic DestinationType (immune to unplugged device IDs) and avoids leaking active destination into sibling projects',
+        pkgFallbackStaleDeviceDiag.warnings?.[0]
+    );
+
+    // Parallel select calls mutating distinct fields (configuration + scheme) serialize so neither overwrites the other
+    const [selA, selB] = await Promise.all([
+        wbClient.callTool('select', { configuration: 'Debug' }),
+        wbClient.callTool('select', { scheme: 'VSXcodeCheckKit' })
+    ]);
+    report(
+        selA.ok && selB.ok
+            && activeConfig.buildConfiguration === 'Debug'
+            && activeConfig.schemeName === 'VSXcodeCheckKit',
+        'windowBridge serializes concurrent select calls mutating distinct fields without lost updates',
+        `config=${activeConfig.buildConfiguration} scheme=${activeConfig.schemeName}`
+    );
+
+    // Explicit configuration override differing from active selection ('Debug') also falls back to headlessCore
+    lspServing = true;
+    const overrideFallbackDiag = await wbClient.callTool('diagnostics', {
+        files: ['Main/UsesKit.swift'],
+        configuration: 'Release',
+        destination: 'mac'
+    });
+    report(
+        overrideFallbackDiag.ok && overrideFallbackDiag.engine === 'swiftc-frontend'
+            && overrideFallbackDiag.warnings.some((w) => w.includes('differed from active VS Code selection')),
+        'windowBridge diagnostics falls back to headlessCore when explicit configuration override differs from active selection'
+    );
+
+    // Dispose cleans up socket discovery JSON
+    const discoveryExistsBefore = fs.existsSync(wbServer.discoveryPath);
+    await wbServer.dispose();
+    const discoveryExistsAfter = fs.existsSync(wbServer.discoveryPath);
+    report(
+        discoveryExistsBefore && !discoveryExistsAfter,
+        'windowBridge server.dispose() removes discovery JSON cleanly'
+    );
+}
+
 async function main() {
     const tempRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'vsxcode-agent-mcp-')));
     try {
@@ -930,6 +1403,7 @@ async function main() {
         await checkSocketBridge(tempRoot);
         checkCommandLinesAndArgs(tempRoot);
         await checkHeadlessEndToEnd(tempRoot);
+        await checkWindowBridgeHelpers(tempRoot);
     } finally {
         fs.rmSync(tempRoot, { recursive: true, force: true });
     }

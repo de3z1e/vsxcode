@@ -14,11 +14,15 @@ import { lldbQuoted, testingViewCommandLine } from '../generators/buildTasks';
 import { listSimulatorAppProcesses, waitForNewSimulatorAppProcess } from '../utils/simulator';
 import { currentXcodeToolchain, resultStreamMeasured, revealSimulator } from '../utils/xcodeToolchain';
 import { formatXcodeVersion, readBuildResultBundle, removeTransientResultBundle, runDestinationFromConfig, startRun, tryCreateTransientResultBundlePath } from '../utils/runRecords';
+import type { TestRunRecord } from '../utils/runRecords';
 import type { UserActivity } from '../utils/userActivity';
 import { consoleTestId, countTree, DiscoveryQueue, scanTestFiles, testTreeFromSourceKit } from '../utils/testTree';
 import type { LanguageTests, TestNode } from '../utils/testTree';
 import { ResultStreamReader, RunResults } from '../utils/testResultStream';
 import type { RunDecision, RunMessage } from '../utils/testResultStream';
+import { toolError } from '../agent/tools';
+import type { TestListResult, TestRunToolResult } from '../agent/tools';
+import type { AgentTestRunRequest } from '../agent/windowBridge';
 
 const execFile = promisify(cp.execFile);
 
@@ -126,6 +130,8 @@ export class XCTestController implements vscode.Disposable {
     private fromSourceKit = false;
     /** Every item of the tree by id, which is xcodebuild's identifier. */
     private index = new Map<string, vscode.TestItem>();
+    private lastNodes: TestNode[] = [];
+    private discoveredProjectFile: string | undefined;
     /** The test targets of each module, for the module an XCTest console line names; the scan takes the module for the target. */
     private targetsOfModule = new Map<string, string[]>();
 
@@ -205,6 +211,288 @@ export class XCTestController implements vscode.Disposable {
         this.controller.dispose();
     }
 
+    async listTests(): Promise<TestListResult> {
+        const activeProject = this.workspaceState.get<BuildTaskConfig>('buildTaskConfig')?.projectFile;
+        if (this.lastNodes.length === 0 || (activeProject !== undefined && this.discoveredProjectFile !== activeProject)) {
+            await this.queue.ask(true);
+        }
+        const counts = countTree(this.lastNodes);
+        const warnings: string[] = [];
+        if (counts.targets === 0) {
+            warnings.push('No test targets were discovered for the active project.');
+        }
+        return {
+            ok: true,
+            source: this.fromSourceKit ? 'sourcekit-lsp' : 'scan',
+            targets: this.lastNodes,
+            counts,
+            warnings
+        };
+    }
+
+    async runTestsForAgent(request: AgentTestRunRequest, signal?: AbortSignal): Promise<TestRunToolResult> {
+        if (signal?.aborted || this.disposed) {
+            return toolError('CANCELLED', 'Test request was cancelled before starting');
+        }
+
+        // Trigger lazy discovery when unopened or stale after a project switch.
+        const projectMatches = (): boolean => this.discoveredProjectFile === request.config.projectFile;
+        if (this.testTargets.length === 0 || this.index.size === 0 || !projectMatches()) {
+            await new Promise<void>((resolve) => {
+                let settled = false;
+                const done = (): void => {
+                    if (settled) { return; }
+                    settled = true;
+                    signal?.removeEventListener('abort', done);
+                    resolve();
+                };
+                signal?.addEventListener('abort', done, { once: true });
+                void this.queue.ask(true).finally(done);
+            });
+            if (signal?.aborted || this.disposed) {
+                return toolError('CANCELLED', 'Test request was cancelled before starting');
+            }
+        }
+
+        const effectiveTestTargets = projectMatches() && this.testTargets.length > 0
+            ? this.testTargets
+            : this.loadTestTargets(request.config);
+        if (effectiveTestTargets.length === 0) {
+            return toolError('NO_TEST_TARGETS', `No test targets found in ${request.config.projectFile}`);
+        }
+
+        const knownTargetNames = new Set(effectiveTestTargets.map((t) => t.name));
+        for (const targetName of request.targets) {
+            if (!knownTargetNames.has(targetName)) {
+                return toolError(
+                    'TARGET_NOT_FOUND',
+                    `Test target "${targetName}" not found in ${request.config.projectFile}`
+                );
+            }
+        }
+
+        const includeFilters = [...request.targets, ...request.tests];
+        const excludeFilters = [...request.exclude];
+        const config = request.config;
+
+        const cts = new vscode.CancellationTokenSource();
+        const onSignalAbort = (): void => { cts.cancel(); };
+        if (signal?.aborted) {
+            cts.cancel();
+        } else {
+            signal?.addEventListener('abort', onSignalAbort, { once: true });
+        }
+
+        let finalRecord: TestRunRecord | undefined;
+        try {
+            await this.asRun(cts.token, async (startEpoch) => {
+                let runCancelled = false;
+                const isCancelled = (): boolean =>
+                    cts.token.isCancellationRequested || runCancelled || this.disposed || this.cancelEpoch !== startEpoch;
+
+                await this.markDerivedDataWorkspace();
+                if (isCancelled()) {
+                    return;
+                }
+
+                // Exclude unselected tests (and any stale items from a prior project) so settle() does not mark them skipped.
+                const indexMatchesProject = projectMatches();
+                const matchedIncludeItems: vscode.TestItem[] = [];
+                if (indexMatchesProject && includeFilters.length > 0) {
+                    for (const id of includeFilters) {
+                        const item = this.index.get(id);
+                        if (item) { matchedIncludeItems.push(item); }
+                    }
+                }
+                const matchedExcludeItems: vscode.TestItem[] = [];
+                if (indexMatchesProject) {
+                    for (const id of excludeFilters) {
+                        const item = this.index.get(id);
+                        if (item) { matchedExcludeItems.push(item); }
+                    }
+                }
+
+                const rawLeaves = !indexMatchesProject
+                    ? []
+                    : includeFilters.length > 0
+                        ? this.collectLeafItems(matchedIncludeItems)
+                        : this.collectLeafItems(this.getAllTopLevelItems());
+                const seenLeafIds = new Set<string>();
+                const leafItems = rawLeaves.filter((leaf) => {
+                    if (seenLeafIds.has(leaf.id)) { return false; }
+                    seenLeafIds.add(leaf.id);
+                    return !excludeFilters.some((ex) => leaf.id === ex || leaf.id.startsWith(`${ex}/`));
+                });
+
+                const testRunRequest = new vscode.TestRunRequest(
+                    includeFilters.length > 0 ? matchedIncludeItems : undefined,
+                    matchedExcludeItems.length > 0 ? matchedExcludeItems : undefined
+                );
+                const run = this.controller.createTestRun(testRunRequest, 'Xcode Tests [Agent]');
+                const toolchain = currentXcodeToolchain();
+                const headlessToolchain = { ...toolchain, simulatorUI: null };
+                const session = startRun({
+                    kind: 'test',
+                    workspacePath: this.rootPath,
+                    projectFile: config.projectFile,
+                    schemeName: config.schemeName,
+                    targetName: config.targetName,
+                    configuration: DEFAULT_BUILD_CONFIGURATION,
+                    destination: runDestinationFromConfig(config),
+                    devBundleId: config.devBundleId === true,
+                    xcodeVersion: formatXcodeVersion(toolchain),
+                    log: this.log,
+                });
+
+                let activeProc: cp.ChildProcess | undefined;
+                let activeStream: ResultStreamFile | undefined;
+                let stopStreamTimer: (() => void) | undefined;
+
+                const cleanup = async (): Promise<void> => {
+                    this.activeRunCleanups.delete(cleanup);
+                    runCancelled = true;
+                    cts.cancel();
+                    stopStreamTimer?.();
+                    stopStreamTimer = undefined;
+                    await killChildAndWait(activeProc);
+                    activeStream?.dispose();
+                    activeStream = undefined;
+                    const rec = await session.finish({
+                        status: 'cancelled',
+                        exitCode: 0,
+                        passed: 0,
+                        failed: 0,
+                        skipped: 0,
+                        failures: [],
+                        tests: [],
+                    });
+                    finalRecord ??= rec as TestRunRecord;
+                };
+                this.activeRunCleanups.add(cleanup);
+
+                try {
+                    for (const leaf of leafItems) {
+                        run.enqueued(leaf);
+                    }
+                    if (isCancelled()) {
+                        return;
+                    }
+                    const stream = this.resultStreamFor(config, run, false);
+                    activeStream = stream;
+                    const fallbackBundle = stream?.bundle === undefined
+                        ? this.nextTestResultBundlePath(config.schemeName)
+                        : undefined;
+                    const commandLine = testingViewCommandLine(config, this.rootPath, {
+                        action: 'test',
+                        include: includeFilters,
+                        exclude: excludeFilters,
+                        resultBundlePath: fallbackBundle,
+                        resultStream: stream && { file: stream.file, bundle: stream.bundle },
+                    }, headlessToolchain);
+
+                    const resolveAgentConsoleId = (qualifiedClassName: string, methodName: string): string => {
+                        if (indexMatchesProject) {
+                            const indexed = this.findTestItem(qualifiedClassName, methodName)?.id;
+                            if (indexed !== undefined) {
+                                return indexed;
+                            }
+                        }
+                        const dot = qualifiedClassName.indexOf('.');
+                        const moduleName = dot > 0 ? qualifiedClassName.slice(0, dot) : undefined;
+                        const className = dot > 0 ? qualifiedClassName.slice(dot + 1) : qualifiedClassName;
+                        const mappedTargets = indexMatchesProject && moduleName ? this.targetsOfModule.get(moduleName) : undefined;
+                        const targetName = (mappedTargets && mappedTargets.length > 0 ? mappedTargets[0] : undefined)
+                            ?? (moduleName && knownTargetNames.has(moduleName) ? moduleName : undefined)
+                            ?? effectiveTestTargets[0]?.name
+                            ?? moduleName
+                            ?? 'Tests';
+                        return `${targetName}/${className}/${methodName}`;
+                    };
+
+                    const { results, exitCode } = await this.executeAndParse(
+                        run,
+                        commandLine,
+                        cts.token,
+                        isCancelled,
+                        stream,
+                        (chunk) => session.appendLog(chunk),
+                        (proc) => { activeProc = proc; },
+                        (stop) => { stopStreamTimer = stop; },
+                        {
+                            knownIds: indexMatchesProject ? this.index.keys() : [],
+                            resolveConsoleId: resolveAgentConsoleId
+                        }
+                    );
+                    activeStream = undefined;
+
+                    const cancelled = isCancelled();
+                    this.settle(run, results, leafItems, cancelled);
+
+                    const summary = results.summary();
+                    const includeBuildDiagnostics = !cancelled && exitCode !== 0 && summary.failed === 0;
+                    let xcresult = undefined;
+                    if (includeBuildDiagnostics) {
+                        const bundle = stream?.bundle ?? fallbackBundle;
+                        if (bundle) {
+                            xcresult = await readBuildResultBundle(bundle, this.log);
+                        }
+                    }
+                    const status = cancelled
+                        ? 'cancelled'
+                        : (exitCode === 0 && summary.failed === 0 ? 'passed' : 'failed');
+                    finalRecord = (await session.finish({
+                        status,
+                        exitCode,
+                        ...summary,
+                        includeBuildDiagnostics,
+                        ...(xcresult !== undefined ? { xcresult } : {}),
+                    })) as TestRunRecord;
+                } finally {
+                    stopStreamTimer?.();
+                    stopStreamTimer = undefined;
+                    activeStream?.dispose();
+                    activeStream = undefined;
+                    this.activeRunCleanups.delete(cleanup);
+                    const fallback = await session.finish({
+                        status: isCancelled() ? 'cancelled' : 'failed',
+                        exitCode: isCancelled() ? 0 : 1,
+                        passed: 0,
+                        failed: 0,
+                        skipped: 0,
+                        failures: [],
+                        tests: [],
+                    });
+                    finalRecord ??= fallback as TestRunRecord;
+                    run.end();
+                }
+            });
+        } finally {
+            signal?.removeEventListener('abort', onSignalAbort);
+            cts.dispose();
+        }
+
+        if (!finalRecord) {
+            return toolError('CANCELLED', 'Test request was cancelled before starting');
+        }
+        const status: 'passed' | 'failed' | 'cancelled' =
+            finalRecord.status === 'running' ? 'cancelled' : finalRecord.status;
+        return {
+            ok: true,
+            status,
+            passed: finalRecord.test.passed,
+            failed: finalRecord.test.failed,
+            skipped: finalRecord.test.skipped,
+            failures: finalRecord.test.failures,
+            tests: finalRecord.test.tests,
+            ...(finalRecord.test.buildErrors?.length ? { buildErrors: finalRecord.test.buildErrors } : {}),
+            ...(finalRecord.test.buildWarnings?.length ? { buildWarnings: finalRecord.test.buildWarnings } : {}),
+            durationMs: finalRecord.durationMs ?? 0,
+            exitCode: finalRecord.exitCode ?? (status === 'passed' || status === 'cancelled' ? 0 : 1),
+            recordPath: finalRecord.recordPath,
+            logPath: finalRecord.logPath,
+        };
+    }
+
     // ── Test discovery ───────────────────────────────────────────
 
     /**
@@ -214,8 +502,9 @@ export class XCTestController implements vscode.Disposable {
     private async discover(): Promise<void> {
         const config = this.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
         if (!config) { return; }
-        // Read on both paths: coverage leaves these folders' files out.
-        this.testTargets = this.loadTestTargets(config);
+        const projectFile = config.projectFile;
+        // Read on both paths: coverage leaves these folders' files out. Commit atomically with discoveredProjectFile after mayApply().
+        const loadedTargets = this.loadTestTargets(config);
 
         let answer = this.source ? await this.source.tests() : undefined;
         if (answer === 'stopped') {
@@ -234,18 +523,21 @@ export class XCTestController implements vscode.Disposable {
             for (const target of answer.targets) {
                 targetsOfModule.set(target.moduleName, [...(targetsOfModule.get(target.moduleName) ?? []), target.name]);
             }
-        } else if (this.fromSourceKit && this.source?.active()) {
+        } else if (this.fromSourceKit && this.source?.active() && this.discoveredProjectFile === projectFile) {
             // The server is gone for a moment (the library restarts one that crashed); its next refresh brings the tree.
             return;
         } else {
-            nodes = this.testTargets.map((target) => scanTestFiles(target.name, target.absolutePath));
+            nodes = loadedTargets.map((target) => scanTestFiles(target.name, target.absolutePath));
             from = "from a scan of the targets' folders";
         }
         if (!this.queue.mayApply()) {
             return;
         }
+        this.testTargets = loadedTargets;
         this.fromSourceKit = from === 'from SourceKit-LSP';
         this.targetsOfModule = targetsOfModule;
+        this.discoveredProjectFile = projectFile;
+        this.lastNodes = nodes;
         this.apply(nodes);
         const counts = countTree(nodes);
         this.log(`[tests] the Testing view lists ${counts.tests} test(s) in ${counts.classes} class(es) of ${counts.targets} target(s), ${from}`
@@ -876,9 +1168,13 @@ export class XCTestController implements vscode.Disposable {
         stream?: ResultStreamFile,
         onOutput?: (rawChunk: string) => void,
         onProcess?: (proc: cp.ChildProcess | undefined) => void,
-        onStreamTimer?: (stop: (() => void) | undefined) => void
+        onStreamTimer?: (stop: (() => void) | undefined) => void,
+        agentOptions?: {
+            knownIds?: Iterable<string>;
+            resolveConsoleId?: (className: string, method: string) => string | undefined;
+        }
     ): Promise<{ results: RunResults; exitCode: number }> {
-        const results = new RunResults(this.index.keys());
+        const results = new RunResults(agentOptions?.knownIds ?? this.index.keys());
         if (isCancelled()) {
             stream?.dispose();
             return Promise.resolve({ results, exitCode: 0 });
@@ -939,7 +1235,7 @@ export class XCTestController implements vscode.Disposable {
                 const lines = buffer.split('\n');
                 buffer = lines.pop() || '';
                 for (const line of lines) {
-                    currentTestItem = this.parseLine(run, line, results, currentTestItem);
+                    currentTestItem = this.parseLine(run, line, results, currentTestItem, agentOptions?.resolveConsoleId);
                 }
             };
 
@@ -955,7 +1251,7 @@ export class XCTestController implements vscode.Disposable {
                 this.activeSpawns--;
                 cancelListener.dispose();
                 if (buffer.length > 0) {
-                    this.parseLine(run, buffer, results, currentTestItem);
+                    this.parseLine(run, buffer, results, currentTestItem, agentOptions?.resolveConsoleId);
                 }
                 stopTimer();
                 readStream();
@@ -974,11 +1270,15 @@ export class XCTestController implements vscode.Disposable {
         run: vscode.TestRun,
         line: string,
         results: RunResults,
-        currentTestItem: vscode.TestItem | undefined
+        currentTestItem: vscode.TestItem | undefined,
+        resolveConsoleId?: (className: string, method: string) => string | undefined
     ): vscode.TestItem | undefined {
         // Console lines name tests `-[Module.Class method]`: findTestItem maps the module-qualified class to the tree's item.
         const output = line + '\r\n';
-        const { parsed, id, decisions } = results.console(line, (className, method) => this.findTestItem(className, method)?.id);
+        const { parsed, id, decisions } = results.console(
+            line,
+            resolveConsoleId ?? ((className, method) => this.findTestItem(className, method)?.id)
+        );
         const item = id === undefined ? undefined : this.index.get(id);
         switch (parsed?.kind) {
             case 'started':

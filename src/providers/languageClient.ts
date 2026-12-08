@@ -39,6 +39,10 @@ import type { UserActivity } from '../utils/userActivity';
 import type { LanguageToolchain } from '../utils/languageMode';
 import { isXcodeFirstLaunchComplete } from '../utils/version';
 import type { LanguageTests, SourceKitTestItem, TestTargetSources } from '../utils/testTree';
+import { createUriSerializer, runLspDiagnostics } from '../agent/lspDiagnostics';
+import type { LspDocumentDiagnosticReport, LspOpenDocumentInfo } from '../agent/lspDiagnostics';
+import type { DiagnosticsResult } from '../agent/tools';
+import type { LanguageSupportStatus } from '../agent/windowBridge';
 
 /** SourceKit-LSP's scheme for the documents it generates (interfaces, macro expansions). */
 const SERVER_SCHEME = 'sourcekit-lsp';
@@ -149,6 +153,9 @@ export interface LanguageSupport {
      * failed otherwise.
      */
     workspaceTests(): Promise<LanguageTests | 'stopped' | undefined>;
+    status(): LanguageSupportStatus;
+    /** Pulls live diagnostics, or returns `undefined` if the server is unavailable or disconnects mid-request. */
+    diagnostics(filePaths: readonly string[], signal?: AbortSignal): Promise<DiagnosticsResult | undefined>;
 }
 
 // vscode.Uri does not round-trip a query that holds both `=` and `%3D`, which SourceKit-LSP's URIs do; Node's URL does.
@@ -1535,9 +1542,88 @@ export async function startLanguageSupport(options: LanguageSupportOptions): Pro
             void refresh('[models]');
         }
 
+        const serializeDiagnosticUri = createUriSerializer();
+        const languageIdForUri = (uri: string): string => {
+            const lower = uri.toLowerCase();
+            if (lower.endsWith('.mm')) { return 'objective-cpp'; }
+            if (lower.endsWith('.m')) { return 'objective-c'; }
+            if (lower.endsWith('.cpp') || lower.endsWith('.cc') || lower.endsWith('.cxx') || lower.endsWith('.hpp')) { return 'cpp'; }
+            if (lower.endsWith('.c') || lower.endsWith('.h')) { return 'c'; }
+            return 'swift';
+        };
+
         return {
             refresh,
             diskChanged,
+            status(): LanguageSupportStatus {
+                return {
+                    serving: Boolean(serving && !stopped && !gone && started.isRunning()),
+                    targetCount: model.targets.filter((target) => !target.notBuildable).length,
+                    swiftVersion: toolchain.swiftVersion,
+                    moduleCachePath,
+                    productsRoot: editorProductsRoot(root)
+                };
+            },
+            async diagnostics(filePaths: readonly string[], signal?: AbortSignal): Promise<DiagnosticsResult | undefined> {
+                if (!serving || stopped || gone || !started.isRunning()) {
+                    return undefined;
+                }
+                return runLspDiagnostics(
+                    root,
+                    filePaths,
+                    {
+                        isServing: () => Boolean(serving && !stopped && !gone && started.isRunning()),
+                        openDocuments: (): readonly LspOpenDocumentInfo[] =>
+                            vscode.workspace.textDocuments
+                                .filter((doc) => doc.uri.scheme === 'file')
+                                .map((doc) => ({
+                                    fsPath: doc.uri.fsPath,
+                                    uri: started.code2ProtocolConverter.asUri(doc.uri),
+                                    isDirty: doc.isDirty
+                                })),
+                        filePathToUri: (fsPath: string): string =>
+                            started.code2ProtocolConverter.asUri(vscode.Uri.file(fsPath)),
+                        keeperOf: () => keeperOf,
+                        graphDependencies: () => graphDependencies,
+                        didOpen: async (uri: string, text: string): Promise<void> => {
+                            await started.sendNotification('textDocument/didOpen', {
+                                textDocument: {
+                                    uri,
+                                    languageId: languageIdForUri(uri),
+                                    version: 1,
+                                    text
+                                }
+                            });
+                        },
+                        didClose: async (uri: string): Promise<void> => {
+                            await started.sendNotification('textDocument/didClose', {
+                                textDocument: { uri }
+                            });
+                        },
+                        pullDiagnostics: async (uri: string, pullSignal?: AbortSignal): Promise<LspDocumentDiagnosticReport> => {
+                            const cts = new vscode.CancellationTokenSource();
+                            const onAbort = (): void => { cts.cancel(); };
+                            if (pullSignal?.aborted) {
+                                cts.cancel();
+                            } else {
+                                pullSignal?.addEventListener('abort', onAbort, { once: true });
+                            }
+                            try {
+                                return await started.sendRequest<LspDocumentDiagnosticReport>(
+                                    'textDocument/diagnostic',
+                                    { textDocument: { uri } },
+                                    cts.token
+                                );
+                            } finally {
+                                pullSignal?.removeEventListener('abort', onAbort);
+                                cts.dispose();
+                            }
+                        }
+                    },
+                    serializeDiagnosticUri,
+                    signal
+                );
+            },
             async workspaceTests(): Promise<LanguageTests | 'stopped' | undefined> {
                 if (stopped) {
                     return 'stopped';

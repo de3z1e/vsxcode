@@ -116,6 +116,10 @@ import type { BuildTaskConfig, DestinationType } from './types/interfaces';
 
 import type { DeploymentTarget } from './types/interfaces';
 import { DEFAULT_PLATFORM } from './types/constants';
+import { startWorkspaceSocketServer } from './agent/socketBridge';
+import type { WorkspaceSocketServer } from './agent/socketBridge';
+import { createWindowToolBackend } from './agent/windowBridge';
+import type { WindowBridgeHost } from './agent/windowBridge';
 
 // Required for SourceKit-LSP intellisense on iOS-only packages: its background
 // index build runs `swift build` against the host platform, which fails to
@@ -205,6 +209,12 @@ let languageMode: LanguageMode = 'package';
 let packageWritesStopped = false;
 /** The in-memory support, running or starting, stopped on close; yields nothing after a failed start, undefined while none was begun. */
 let languageSupport: Promise<LanguageSupport | undefined> | undefined;
+/** Settled handle of `languageSupport` for synchronous availability checks. */
+let resolvedLanguageSupport: LanguageSupport | undefined;
+/** Active local Unix-socket server promise for MCP/CLI window routing; disposed on deactivate(). */
+let windowSocketStart: Promise<WorkspaceSocketServer | undefined> | undefined;
+/** Counts socket server starts and deactivation so an in-flight listen() that settles late disposes immediately. */
+let windowSocketGeneration = 0;
 /** Counts the starts of the language support and what ends them (a leave, the window's end): only the latest decides. */
 let supportGeneration = 0;
 /** Set once the window closes: no start begins after. */
@@ -1663,7 +1673,16 @@ export function activate(context: vscode.ExtensionContext): void {
     };
 
     // Register TaskProvider and DebugConfigurationProvider
-    const buildTaskProvider = new XcodeBuildTaskProvider(context.workspaceState, userActivity, log);
+    const SHORT_BUILD_TASKS = new Set(['build', 'build-install', 'test']);
+    let activeTestCtrl: XCTestController | undefined;
+    const isShortBuildOrTestBusy = (): boolean =>
+        activeTestCtrl?.isBusy === true
+        || activeBuildAndRuns > 0
+        || vscode.tasks.taskExecutions.some(
+            (exec) => exec.task.definition.type === TASK_TYPE
+                && SHORT_BUILD_TASKS.has(String(exec.task.definition.task))
+        );
+    const buildTaskProvider = new XcodeBuildTaskProvider(context.workspaceState, userActivity, log, isShortBuildOrTestBusy);
     activeTaskProvider = buildTaskProvider;
     const taskProvider = vscode.tasks.registerTaskProvider(TASK_TYPE, buildTaskProvider);
     const debugProvider = vscode.debug.registerDebugConfigurationProvider(
@@ -1673,6 +1692,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
     // Register test controller (Testing sidebar integration)
     const testController = new XCTestController(context.workspaceState, projectRoot, userActivity, log);
+    activeTestCtrl = testController;
     activeTestController = testController;
     // Waits for the mode's decision, so a Testing view restored as the window opens doesn't get the scan in in-memory mode.
     testController.setLanguageTests({
@@ -2368,10 +2388,19 @@ export function activate(context: vscode.ExtensionContext): void {
 
     function beginLanguageSupport(toolchain: LanguageToolchain): { start: Promise<LanguageSupport>; generation: number } {
         const generation = (supportGeneration += 1);
+        resolvedLanguageSupport = undefined;
         const start = startInMemoryLanguageSupport(toolchain, generation);
         // Kept from the first moment: a window closed during the start stops what the start brings up, and a refresh
         // asked for meanwhile runs once it resolves.
-        languageSupport = start.catch(() => undefined);
+        languageSupport = start.then(
+            (running) => {
+                if (generation === supportGeneration && !windowClosing && languageMode === 'in-memory') {
+                    resolvedLanguageSupport = running;
+                }
+                return running;
+            },
+            () => undefined
+        );
         return { start, generation };
     }
 
@@ -2441,6 +2470,7 @@ export function activate(context: vscode.ExtensionContext): void {
     /** The client library gave up on SourceKit-LSP: as after a failed start, the Swift extension's server answers for the packages. */
     function languageSupportGone(generation: number): void {
         if (generation !== supportGeneration || languageMode !== 'in-memory') { return; }
+        resolvedLanguageSupport = undefined;
         ownClientRuns = false;
         void removeSwiftExclusions("VSXcode's SourceKit-LSP stopped and is not started again");
         log("[language] VSXcode's SourceKit-LSP stopped and the client library will not start it again: run VSXcode: Restart Language Server to start it");
@@ -2454,6 +2484,7 @@ export function activate(context: vscode.ExtensionContext): void {
         supportGeneration += 1;
         languageMode = 'package';
         languageSupport = undefined;
+        resolvedLanguageSupport = undefined;
         laterStartArmed = false;
         ownClientRuns = false;
         diskWatcher?.dispose();
@@ -2486,6 +2517,7 @@ export function activate(context: vscode.ExtensionContext): void {
         }
         let failure: { error: unknown } | undefined;
         const generation = (supportGeneration += 1);
+        resolvedLanguageSupport = undefined;
         const restarted = (async (): Promise<LanguageSupport> => {
             await (await previous)?.stop().catch((error) => log(`[language] stopping failed: ${(error as { message?: string }).message || String(error)}`));
             try {
@@ -2495,7 +2527,15 @@ export function activate(context: vscode.ExtensionContext): void {
             }
             return startInMemoryLanguageSupport(toolchain, generation);
         })();
-        languageSupport = restarted.catch(() => undefined);
+        languageSupport = restarted.then(
+            (running) => {
+                if (generation === supportGeneration && !windowClosing && languageMode === 'in-memory') {
+                    resolvedLanguageSupport = running;
+                }
+                return running;
+            },
+            () => undefined
+        );
         await followStart(restarted, 'could not start again', generation);
         if (failure) {
             throw (failure as { error: unknown }).error;
@@ -4939,6 +4979,85 @@ export function activate(context: vscode.ExtensionContext): void {
         ...projectWatchers, ...projectWatcherListeners, dyldTracker, macLaunchTracker, onDebugStart, onDebugEnd, onTaskEnd
     );
 
+    const windowBridgeHost: WindowBridgeHost = {
+        workspacePath: projectRoot,
+        isTrusted: () => vscode.workspace.isTrusted === true,
+        getBuildConfig: () => context.workspaceState.get<BuildTaskConfig>('buildTaskConfig'),
+        getLanguageStatus: () => resolvedLanguageSupport?.status(),
+        runLspDiagnostics: async (filePaths, signal) => resolvedLanguageSupport?.diagnostics(filePaths, signal),
+        getFormatInfo: () => swiftFormatProvider.getAgentFormatInfo(projectRoot),
+        runBuild: (request, signal) => buildTaskProvider.runAgentBuild(request, signal),
+        listTests: () => testController.listTests(),
+        runTests: (request, signal) => testController.runTestsForAgent(request, signal),
+        confirmSensitiveSetting: async (details) => {
+            const scopeLabel = [details.target, details.configuration].filter(Boolean).join(' / ') || 'project';
+            const choice = await vscode.window.showWarningMessage(
+                `An AI agent wants to change sensitive build setting ${details.key} = "${details.value}" (${scopeLabel}) in ${details.projectFile}. Allow this change?`,
+                { modal: true },
+                'Allow'
+            );
+            return choice === 'Allow';
+        },
+        applySelection: async (nextConfig, changed) => {
+            const current = context.workspaceState.get<BuildTaskConfig>('buildTaskConfig');
+            const persisted = context.workspaceState.update('buildTaskConfig', nextConfig);
+            if (!current) {
+                void vscode.commands.executeCommand('setContext', 'vsxcode.buildTasksConfigured', true);
+                sidebarProvider.refresh();
+            } else if (nextConfig.projectFile !== current.projectFile) {
+                sidebarProvider.refresh();
+            } else {
+                sidebarProvider.notifyConfigChanged();
+                if (SELECTION_FIELDS_IN_DATA.some((field) => nextConfig[field] !== current[field])) {
+                    sidebarProvider.loadProjectData(nextConfig).catch((error) => log(`[sidebar] reload failed: ${error}`));
+                }
+            }
+            await persisted;
+            refreshLanguageSupport('[selection]');
+            if (changed.seeded || changed.configurationChanged || changed.targetChanged || changed.projectChanged) {
+                await reseedBundleIdBaseline();
+            }
+            if ((changed.seeded || changed.destinationChanged) && workspaceManaged && languageMode === 'package') {
+                await reconfigureSourceKitLSP(projectRoot, nextConfig, log);
+            }
+            if (changed.seeded || changed.projectChanged || changed.schemeChanged) {
+                testController.refresh();
+            }
+        },
+        onProjectMutated: () => {
+            refreshLanguageSupport('[project-sync]');
+            sidebarProvider.refresh();
+        }
+    };
+
+    const extensionVersion = (context.extension.packageJSON as { version?: string } | undefined)?.version ?? '0.0.0';
+    const previousSocketStart = windowSocketStart;
+    const socketGen = (windowSocketGeneration += 1);
+    const agentBackend = createWindowToolBackend(windowBridgeHost);
+    windowSocketStart = (async (): Promise<WorkspaceSocketServer | undefined> => {
+        if (previousSocketStart) {
+            await previousSocketStart.then((srv) => srv?.dispose()).catch(() => undefined);
+        }
+        if (windowClosing || socketGen !== windowSocketGeneration) {
+            return undefined;
+        }
+        try {
+            const server = await startWorkspaceSocketServer(projectRoot, agentBackend, {
+                extensionVersion
+            });
+            if (windowClosing || socketGen !== windowSocketGeneration) {
+                await server.dispose().catch(() => undefined);
+                return undefined;
+            }
+            log(`[agent] workspace MCP socket listening at ${server.socketPath}`);
+            return server;
+        } catch (error) {
+            log(`[agent] failed to start workspace MCP socket: ${(error as Error)?.message || String(error)}`);
+            return undefined;
+        }
+    })();
+    void swiftFormatProvider.materializeEffectiveConfig(projectRoot);
+
     // One-time migration notice for users with old file-based build tasks
     const oldScriptsExist = fs.existsSync(path.join(projectRoot, '.vscode', 'scripts', 'build.sh'));
     const noticeShown = context.workspaceState.get<boolean>('migrationNoticeShown');
@@ -4998,10 +5117,19 @@ export function deactivate(): Promise<void> {
     // stop of a mode that was left; from here no start begins, and none under way decides anything.
     windowClosing = true;
     supportGeneration += 1;
+    windowSocketGeneration += 1;
     const channel = outputChannel;
     const support = languageSupport;
     languageSupport = undefined;
-    return Promise.allSettled([stopping, support?.then((running) => running?.stop()), ...runFinalizers, ...pendingRunFinalizers])
+    resolvedLanguageSupport = undefined;
+    const socketStart = windowSocketStart;
+    windowSocketStart = undefined;
+    const socketStop = socketStart
+        ?.then((srv) => srv?.dispose())
+        .catch((error: unknown) => {
+            channel?.appendLine(`[${new Date().toLocaleTimeString()}] [agent] stopping workspace MCP socket failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
+    return Promise.allSettled([stopping, support?.then((running) => running?.stop()), socketStop, ...runFinalizers, ...pendingRunFinalizers])
         .then((results) => {
             for (const result of results) {
                 if (result.status === 'rejected') {

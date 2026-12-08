@@ -44,6 +44,7 @@ import { consoleTestId, countTree, scanTestFiles, scanTestSources } from '../uti
 import type { TestNode } from '../utils/testTree';
 import { detectXcodeToolchain, resultStreamMeasured } from '../utils/xcodeToolchain';
 import type { XcodeToolchain } from '../utils/xcodeToolchain';
+import { resolveEffectiveFormatConfigPath } from './formatConfig';
 import {
     addProjectFiles,
     inspectProject,
@@ -77,7 +78,6 @@ const execFile = promisify(execFileCallback) as (
     options?: ExecFileOptionsWithStringEncoding
 ) => Promise<{ stdout: string; stderr: string }>;
 
-const FORMAT_SEGMENTS = ['Library', 'Developer', 'VSCode', 'Format'];
 const STREAM_POLL_MS = 100;
 const FRONTEND_DIAG_LINE = /^(.+?):(\d+)(?::(\d+))?:\s+(error|warning|note):\s+(.+)$/;
 
@@ -118,21 +118,8 @@ function hostArchitecture(): string {
     return os.arch() === 'x64' ? 'x86_64' : 'arm64';
 }
 
-function defaultFormatBaseDir(override?: string): string {
-    return override ?? path.join(os.homedir(), ...FORMAT_SEGMENTS);
-}
-
 export function resolveSwiftFormatConfigPath(workspacePath: string, formatBaseDir?: string): string | null {
-    const canonicalWs = resolveRealPath(workspacePath);
-    const materialized = path.join(defaultFormatBaseDir(formatBaseDir), `${workspaceKey(canonicalWs)}.json`);
-    if (fs.existsSync(materialized)) {
-        return materialized;
-    }
-    const workspaceLocal = path.join(canonicalWs, '.vscode', '.swift-format');
-    if (fs.existsSync(workspaceLocal)) {
-        return workspaceLocal;
-    }
-    return null;
+    return resolveEffectiveFormatConfigPath(workspacePath, formatBaseDir);
 }
 
 /** Returns true if the implicit module cache contains at least one `.pcm` within depth 2. */

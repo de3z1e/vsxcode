@@ -599,7 +599,12 @@ function prepare(installed) {
     }
     setup.codegenRoot = require(path.join(REPO, 'out', 'utils', 'coreDataCodegen.js')).derivedSourcesPathForWorkspace(setup.workspace);
     setup.runsRoot = require(path.join(REPO, 'out', 'utils', 'runRecords.js')).runsPathForWorkspace(setup.workspace);
+    const { workspaceKey } = require(path.join(REPO, 'out', 'utils', 'coreDataCodegen.js'));
+    const realWorkspace = fs.realpathSync(setup.workspace);
+    const agentWorkspaceKey = workspaceKey(process.platform === 'darwin' ? realWorkspace.normalize('NFC') : realWorkspace);
     const developerFolder = path.join(os.homedir(), 'Library', 'Developer', 'VSCode');
+    setup.formatConfigFile = path.join(developerFolder, 'Format', `${agentWorkspaceKey}.json`);
+    setup.socketDiscoveryFile = path.join(developerFolder, 'Sockets', `${agentWorkspaceKey}.json`);
     if (path.dirname(setup.indexRoot) !== path.join(developerFolder, 'Index')
         || path.dirname(setup.codegenRoot) !== path.join(developerFolder, 'DerivedSources')
         || path.dirname(setup.runsRoot) !== path.join(developerFolder, 'Runs')) {
@@ -1762,11 +1767,13 @@ async function main() {
         unpark(setup);
         // The marker goes first: a waiting script of a stopped build ends with it.
         fs.rmSync(setup.marker, { force: true });
-        // The index, generated classes, DerivedData, and Run Records of a temp workspace are of no use to anyone.
+        // The index, generated classes, DerivedData, Run Records, and agent state of a temp workspace are of no use to anyone.
         fs.rmSync(setup.indexRoot, { recursive: true, force: true });
         fs.rmSync(setup.codegenRoot, { recursive: true, force: true });
         fs.rmSync(setup.derivedDataWorkspace, { recursive: true, force: true });
         fs.rmSync(setup.runsRoot, { recursive: true, force: true });
+        fs.rmSync(setup.formatConfigFile, { force: true });
+        fs.rmSync(setup.socketDiscoveryFile, { force: true });
     }
     if (suspendedMs > 0) {
         console.log(`\n  NOTE  the run was suspended for ${Math.round(suspendedMs / 1000)} s (the Mac slept): what failed may have failed because of that, so run the check again`);

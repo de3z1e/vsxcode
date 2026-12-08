@@ -4,6 +4,12 @@ import * as fs from 'fs';
 import { promisify } from 'util';
 import { execFile as execFileCallback, spawn } from 'child_process';
 import type { SwiftFormatConfig, SwiftFormatRule } from '../types/interfaces';
+import {
+    materializedFormatConfigPath,
+    resolveEffectiveFormatConfigPath,
+    writeMaterializedFormatConfig
+} from '../agent/formatConfig';
+import type { AgentFormatInfo } from '../agent/windowBridge';
 
 const execFile = promisify(execFileCallback);
 
@@ -143,6 +149,8 @@ export class SwiftFormatProvider implements vscode.Disposable, vscode.DocumentFo
     private defaultDumpConfig: DumpConfig | null = null;
     private _writingConfigFile = false;
     private formattingFiles = new Set<string>();
+    private materializeGeneration = 0;
+    private materializeChain: Promise<void> = Promise.resolve();
 
     private _onDidSyncConfig = new vscode.EventEmitter<void>();
     readonly onDidSyncConfig = this._onDidSyncConfig.event;
@@ -247,6 +255,7 @@ export class SwiftFormatProvider implements vscode.Disposable, vscode.DocumentFo
         if (this.getConfig().lintMode) {
             this.lintOpenDocuments();
         }
+        await this.materializeEffectiveConfig();
     }
 
     /** Save current local settings to the global profile */
@@ -258,6 +267,7 @@ export class SwiftFormatProvider implements vscode.Disposable, vscode.DocumentFo
         }
         await this.globalState.update('swiftFormatGlobalProfile', profile);
         this.log('[swift-format] saved local settings to global profile');
+        await this.materializeEffectiveConfig();
     }
 
     /** Save global profile settings to the local workspace config */
@@ -271,6 +281,7 @@ export class SwiftFormatProvider implements vscode.Disposable, vscode.DocumentFo
         const current = this.workspaceState.get<Partial<SwiftFormatConfig>>('swiftFormatConfig') || {};
         await this.workspaceState.update('swiftFormatConfig', { ...current, ...local });
         this.log('[swift-format] saved global settings to local profile');
+        await this.materializeEffectiveConfig();
     }
 
     hasConfigFile(): boolean {
@@ -343,6 +354,7 @@ export class SwiftFormatProvider implements vscode.Disposable, vscode.DocumentFo
         } else {
             this.lintOpenDocuments();
         }
+        await this.materializeEffectiveConfig();
     }
 
     // ── Path & version resolution ────────────────────────────
@@ -365,6 +377,7 @@ export class SwiftFormatProvider implements vscode.Disposable, vscode.DocumentFo
         }
 
         this._pathResolved = true;
+        await this.materializeEffectiveConfig();
     }
 
     getResolvedPath(): string | null { return this.resolvedPath; }
@@ -488,6 +501,46 @@ export class SwiftFormatProvider implements vscode.Disposable, vscode.DocumentFo
         this._writingConfigFile = true;
         await fs.promises.writeFile(this.getConfigFilePath(), this.buildConfigJson() + '\n');
         setTimeout(() => { this._writingConfigFile = false; }, 500);
+    }
+
+    async materializeEffectiveConfig(workspacePath?: string, formatBaseDir?: string): Promise<string | null> {
+        const rootPath = workspacePath ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        if (!rootPath) { return null; }
+        const generation = (this.materializeGeneration += 1);
+        const previous = this.materializeChain;
+        let release!: () => void;
+        this.materializeChain = previous.then(() => new Promise<void>((resolve) => { release = resolve; }));
+        await previous;
+        try {
+            // Re-read effective JSON inside the turn so stale snapshots never win; yield if a newer turn is queued.
+            if (generation !== this.materializeGeneration) {
+                return materializedFormatConfigPath(rootPath, formatBaseDir);
+            }
+            return await writeMaterializedFormatConfig(rootPath, this.buildConfigJson() + '\n', formatBaseDir);
+        } catch (error) {
+            this.log(`[swift-format] failed to materialize effective config: ${(error as Error)?.message || String(error)}`);
+            return null;
+        } finally {
+            release();
+        }
+    }
+
+    getAgentFormatInfo(workspacePath?: string, formatBaseDir?: string): AgentFormatInfo {
+        const rootPath = workspacePath ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        const config = this.getConfig();
+        let configPath: string | null = null;
+        if (rootPath) {
+            const candidate = materializedFormatConfigPath(rootPath, formatBaseDir);
+            configPath = fs.existsSync(candidate)
+                ? candidate
+                : resolveEffectiveFormatConfigPath(rootPath, formatBaseDir);
+        }
+        return {
+            enabled: config.enabled,
+            binaryPath: this.resolvedPath,
+            configPath,
+            profileMode: this.getProfileMode()
+        };
     }
 
     // ── Formatting ───────────────────────────────────────────
@@ -771,6 +824,7 @@ export class SwiftFormatProvider implements vscode.Disposable, vscode.DocumentFo
             if (this.getConfig().lintMode) {
                 this.lintOpenDocuments();
             }
+            await this.materializeEffectiveConfig();
             this._onDidSyncConfig.fire();
         } catch { /* file may not exist or be invalid */ }
     }
@@ -792,6 +846,7 @@ export class SwiftFormatProvider implements vscode.Disposable, vscode.DocumentFo
         if (this.getConfig().lintMode) {
             this.lintOpenDocuments();
         }
+        await this.materializeEffectiveConfig();
         this._onDidSyncConfig.fire();
     }
 

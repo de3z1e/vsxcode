@@ -4,7 +4,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import type { BuildTaskConfig } from '../types/interfaces';
-import { buildCommandLine, buildForTestingCommandLine, buildInstallCommandLine, runAndDebugCommandLine, debugConsoleCommandLine, testCommandLine } from '../generators/buildTasks';
+import { buildCommandLine, buildForTestingCommandLine, buildInstallCommandLine, runAndDebugCommandLine, debugConsoleCommandLine, testCommandLine, testingViewCommandLine } from '../generators/buildTasks';
 import { currentXcodeToolchain, resultStreamMeasured } from '../utils/xcodeToolchain';
 import type { XcodeToolchain } from '../utils/xcodeToolchain';
 import { buildConfigurationOf, builtAppPath, DEFAULT_BUILD_CONFIGURATION, derivedDataWorkspacePath, getDestinationType, testResultBundlePath } from '../utils/destination';
@@ -12,9 +12,12 @@ import { writeWorkspaceMarker } from '../utils/coreDataCodegen';
 import { resolveBundleIdForLaunch } from '../utils/bundleId';
 import { resolveProjectFile } from '../utils/projectFile';
 import { formatXcodeVersion, resolveLaunchOutcome, runDestinationFromConfig, startRun, stripAnsi, stripLaunchTimestamp, tryCreateTransientResultBundlePath } from '../utils/runRecords';
-import type { BuildRunAction, DapAttachEndState, RunMetadataUpdate, RunRecordSession } from '../utils/runRecords';
+import type { BuildRunAction, BuildRunRecord, DapAttachEndState, RunMetadataUpdate, RunRecordSession } from '../utils/runRecords';
 import { ResultStreamReader, RunResults } from '../utils/testResultStream';
 import type { UserActivity, UserActivityBracket } from '../utils/userActivity';
+import { toolError } from '../agent/tools';
+import type { BuildToolResult } from '../agent/tools';
+import type { AgentBuildRequest } from '../agent/windowBridge';
 
 export const TASK_TYPE = 'xcode-build';
 const TASK_SOURCE = 'xcode';
@@ -84,6 +87,7 @@ export class TaskTerminal implements vscode.Pseudoterminal {
     private exitSilenced = false;
     private killTimer?: NodeJS.Timeout;
     private settled = false;
+    private opened = false;
 
     constructor(
         private commandLine: string,
@@ -91,7 +95,12 @@ export class TaskTerminal implements vscode.Pseudoterminal {
         private options?: TaskTerminalOptions,
     ) {}
 
+    get wasOpened(): boolean {
+        return this.opened;
+    }
+
     open(): void {
+        this.opened = true;
         if (this.closed || this.killed || this.stopping) {
             this.finish(0, { cancelled: true });
             return;
@@ -287,11 +296,14 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
     private activeLaunch?: ActiveLaunchHandle;
     private launchGeneration = 0;
     private readonly activeRunCleanups = new Set<() => Promise<void>>();
+    private activeAgentBuildCount = 0;
+    private agentBuildChain: Promise<void> = Promise.resolve();
 
     constructor(
         private workspaceState: vscode.Memento,
         private userActivity?: UserActivity,
-        private log: (message: string) => void = () => {}
+        private log: (message: string) => void = () => {},
+        private isBuildOrTestBusy?: () => boolean
     ) {}
 
     /** Writes `workspace.json` before xcodebuild creates a scheme folder under the workspace's DerivedData tree; non-fatal. */
@@ -409,7 +421,11 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
         cwd: string,
         action: BuildRunAction,
         configuration: string,
-        buildCommand: (resultBundlePath: string | undefined, toolchain: XcodeToolchain) => string
+        buildCommand: (resultBundlePath: string | undefined, toolchain: XcodeToolchain) => string,
+        hooks?: {
+            onFinished?: (record: BuildRunRecord) => void;
+            onTerminalCreated?: (terminal: TaskTerminal, cleanup: () => Promise<void>) => void;
+        }
     ): TaskTerminal {
         const toolchain = currentXcodeToolchain();
         const useBundle = !(action === 'build-install' && getDestinationType(config) === 'mac');
@@ -428,13 +444,21 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
             log: this.log,
         });
         let terminal!: TaskTerminal;
+        let notified = false;
+        const notifyOnce = (record: BuildRunRecord): void => {
+            if (notified) { return; }
+            notified = true;
+            hooks?.onFinished?.(record);
+        };
         const cleanup = async (): Promise<void> => {
+            this.activeRunCleanups.delete(cleanup);
             await terminal.killAndWait();
-            await session.finish({
+            const record = await session.finish({
                 status: 'cancelled',
                 exitCode: 0,
                 resultBundlePath: transientBundle,
             });
+            notifyOnce(record as BuildRunRecord);
         };
         this.activeRunCleanups.add(cleanup);
         terminal = new TaskTerminal(buildCommand(transientBundle, toolchain), cwd, {
@@ -444,10 +468,270 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
             onClose: async (exitCode, info) => {
                 this.activeRunCleanups.delete(cleanup);
                 const status = info.cancelled ? 'cancelled' : (exitCode === 0 ? 'passed' : 'failed');
-                await session.finish({ status, exitCode, resultBundlePath: transientBundle });
+                const record = await session.finish({ status, exitCode, resultBundlePath: transientBundle });
+                notifyOnce(record as BuildRunRecord);
             },
         });
+        hooks?.onTerminalCreated?.(terminal, cleanup);
         return terminal;
+    }
+
+    private createImmediateCloseTerminal(): vscode.Pseudoterminal {
+        const writeEmitter = new vscode.EventEmitter<string>();
+        const closeEmitter = new vscode.EventEmitter<number | void>();
+        return {
+            onDidWrite: writeEmitter.event,
+            onDidClose: closeEmitter.event,
+            open: () => { closeEmitter.fire(0); },
+            close: () => {}
+        };
+    }
+
+    async runAgentBuild(request: AgentBuildRequest, signal?: AbortSignal): Promise<BuildToolResult> {
+        if (signal?.aborted) {
+            return toolError('CANCELLED', 'Build request was cancelled before starting');
+        }
+        const folder = vscode.workspace.workspaceFolders?.[0];
+        if (!folder) {
+            return toolError('PROJECT_NOT_FOUND', 'No workspace folder is open in VS Code');
+        }
+        const cwd = folder.uri.fsPath;
+        const busyNow = (): boolean => this.activeAgentBuildCount > 0 || (this.isBuildOrTestBusy?.() === true);
+
+        if (!request.waitIfBusy && busyNow()) {
+            return toolError('BUSY', 'A build or test run is already active in this VS Code window');
+        }
+
+        // Reserve a FIFO slot on agentBuildChain so concurrent agent builds never race on DerivedData.
+        let releaseSlot!: () => void;
+        const mySlot = new Promise<void>((resolve) => { releaseSlot = resolve; });
+        const previous = this.agentBuildChain;
+        this.agentBuildChain = previous.then(() => mySlot);
+        let slotReleased = false;
+        const releaseOnce = (): void => {
+            if (slotReleased) { return; }
+            slotReleased = true;
+            releaseSlot();
+        };
+
+        let countedActive = false;
+        if (!request.waitIfBusy) {
+            this.activeAgentBuildCount += 1;
+            countedActive = true;
+        }
+
+        let waitAborted = false;
+        let triggerWaitAbort!: () => void;
+        const waitAbortPromise = new Promise<void>((resolve) => { triggerWaitAbort = resolve; });
+        const onWaitSignalAbort = (): void => {
+            waitAborted = true;
+            triggerWaitAbort();
+        };
+        const waitCleanup = async (): Promise<void> => {
+            waitAborted = true;
+            triggerWaitAbort();
+        };
+
+        try {
+            if (request.waitIfBusy) {
+                signal?.addEventListener('abort', onWaitSignalAbort, { once: true });
+                this.activeRunCleanups.add(waitCleanup);
+                try {
+                    await Promise.race([previous, waitAbortPromise]);
+                    if (waitAborted || signal?.aborted) {
+                        return toolError('CANCELLED', 'Build request was cancelled while waiting for active run');
+                    }
+                    while (busyNow()) {
+                        let pollTimer: NodeJS.Timeout | undefined;
+                        await Promise.race([
+                            new Promise<void>((resolve) => {
+                                pollTimer = setTimeout(resolve, 200);
+                            }),
+                            waitAbortPromise
+                        ]);
+                        if (pollTimer) { clearTimeout(pollTimer); }
+                        if (waitAborted || signal?.aborted) {
+                            return toolError('CANCELLED', 'Build request was cancelled while waiting for active run');
+                        }
+                    }
+                    this.activeAgentBuildCount += 1;
+                    countedActive = true;
+                } finally {
+                    signal?.removeEventListener('abort', onWaitSignalAbort);
+                    this.activeRunCleanups.delete(waitCleanup);
+                }
+            }
+
+            if (signal?.aborted) {
+                return toolError('CANCELLED', 'Build request was cancelled before starting');
+            }
+
+            const { config, forTesting, isTestTarget } = request;
+            const action: 'build' | 'build-for-testing' = forTesting ? 'build-for-testing' : 'build';
+            const configuration = forTesting ? DEFAULT_BUILD_CONFIGURATION : buildConfigurationOf(config);
+            const taskName = forTesting ? 'Build for Testing [Agent]' : 'Build [Agent]';
+
+            const buildResultFromRecord = (record: BuildRunRecord): BuildToolResult => {
+                const status: 'passed' | 'failed' | 'cancelled' = record.status === 'running' ? 'cancelled' : record.status;
+                return {
+                    ok: true,
+                    status,
+                    action,
+                    scheme: record.schemeName,
+                    target: record.targetName,
+                    configuration: record.configuration,
+                    destination: record.destination,
+                    durationMs: record.durationMs ?? 0,
+                    exitCode: record.exitCode ?? (status === 'passed' || status === 'cancelled' ? 0 : 1),
+                    errorCount: record.build.errorCount,
+                    warningCount: record.build.warningCount,
+                    errors: record.build.errors,
+                    warnings: record.build.warnings,
+                    recordPath: record.recordPath,
+                    logPath: record.logPath,
+                };
+            };
+
+            return await new Promise<BuildToolResult>((resolve) => {
+                let settled = false;
+                let execution: vscode.TaskExecution | undefined;
+                let createdTerminal: TaskTerminal | undefined;
+                let createdCleanup: (() => Promise<void>) | undefined;
+                let endTaskSub: vscode.Disposable | undefined;
+
+                const finish = (result: BuildToolResult): void => {
+                    if (settled) { return; }
+                    settled = true;
+                    signal?.removeEventListener('abort', onRunAbort);
+                    endTaskSub?.dispose();
+                    endTaskSub = undefined;
+                    resolve(result);
+                };
+
+                const onRunAbort = (): void => {
+                    if (settled) { return; }
+                    try { execution?.terminate(); } catch { /* ignore */ }
+                    if (createdCleanup) {
+                        void createdCleanup();
+                    } else {
+                        finish(toolError('CANCELLED', 'Build request was cancelled before starting'));
+                    }
+                };
+
+                signal?.addEventListener('abort', onRunAbort, { once: true });
+
+                const task = new vscode.Task(
+                    { type: TASK_TYPE, task: 'build', dontTriggerTestDiscovery: true },
+                    folder,
+                    taskName,
+                    TASK_SOURCE,
+                    new vscode.CustomExecution(async () => {
+                        if (signal?.aborted || settled) {
+                            finish(toolError('CANCELLED', 'Build request was cancelled before starting'));
+                            return this.createImmediateCloseTerminal();
+                        }
+                        await this.markDerivedDataWorkspace(cwd);
+                        if (signal?.aborted || settled) {
+                            finish(toolError('CANCELLED', 'Build request was cancelled before starting'));
+                            return this.createImmediateCloseTerminal();
+                        }
+                        return this.createRecordedBuildTerminal(
+                            config,
+                            cwd,
+                            action,
+                            configuration,
+                            (resultBundlePath, toolchain) => {
+                                const headlessToolchain: XcodeToolchain = { ...toolchain, simulatorUI: null };
+                                if (forTesting) {
+                                    return testingViewCommandLine(
+                                        config,
+                                        cwd,
+                                        {
+                                            action: 'build-for-testing',
+                                            include: isTestTarget ? [config.targetName] : [],
+                                            exclude: [],
+                                            resultBundlePath
+                                        },
+                                        headlessToolchain
+                                    );
+                                }
+                                return buildCommandLine(
+                                    config,
+                                    cwd,
+                                    resultBundlePath ? { resultBundlePath } : undefined
+                                );
+                            },
+                            {
+                                onTerminalCreated: (terminal, cleanup) => {
+                                    createdTerminal = terminal;
+                                    createdCleanup = cleanup;
+                                    if (signal?.aborted && !settled) {
+                                        try { execution?.terminate(); } catch { /* ignore */ }
+                                        void cleanup();
+                                    }
+                                },
+                                onFinished: (record) => {
+                                    finish(buildResultFromRecord(record));
+                                }
+                            }
+                        );
+                    }),
+                    BUILD_PROBLEM_MATCHER
+                );
+                task.group = vscode.TaskGroup.Build;
+                task.presentationOptions = {
+                    reveal: vscode.TaskRevealKind.Always,
+                    focus: false,
+                    panel: vscode.TaskPanelKind.Dedicated,
+                    clear: true
+                };
+
+                endTaskSub = vscode.tasks.onDidEndTask((event) => {
+                    if (execution && event.execution !== execution) {
+                        return;
+                    }
+                    if (!execution && event.execution.task !== task) {
+                        return;
+                    }
+                    queueMicrotask(() => {
+                        if (settled) { return; }
+                        if (createdTerminal && !createdTerminal.wasOpened && createdCleanup) {
+                            void createdCleanup();
+                        } else if (!createdTerminal) {
+                            finish(
+                                signal?.aborted
+                                    ? toolError('CANCELLED', 'Build request was cancelled')
+                                    : toolError('INTERNAL_ERROR', 'VS Code ended the build task before execution started')
+                            );
+                        }
+                    });
+                });
+
+                Promise.resolve(vscode.tasks.executeTask(task)).then(
+                    (exec) => {
+                        execution = exec;
+                        if (signal?.aborted && !settled) {
+                            onRunAbort();
+                        }
+                    },
+                    (error) => {
+                        finish(
+                            signal?.aborted
+                                ? toolError('CANCELLED', 'Build request was cancelled')
+                                : toolError(
+                                    'INTERNAL_ERROR',
+                                    `Failed to start VS Code build task: ${(error as Error)?.message || String(error)}`
+                                )
+                        );
+                    }
+                );
+            });
+        } finally {
+            if (countedActive) {
+                this.activeAgentBuildCount -= 1;
+            }
+            releaseOnce();
+        }
     }
 
     private async createRecordedLaunchTerminal(
