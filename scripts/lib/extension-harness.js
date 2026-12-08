@@ -965,6 +965,7 @@ function runSteps(workspace, steps, options = {}) {
     const ownsSocketsDir = !(options.environment && options.environment.VSXCODE_SOCKETS_DIR);
     const socketsDir = ownsSocketsDir ? path.join(isolatedRoot, 'sockets') : options.environment.VSXCODE_SOCKETS_DIR;
     const formatDir = (options.environment && options.environment.VSXCODE_FORMAT_DIR) || path.join(isolatedRoot, 'format');
+    const binDir = (options.environment && options.environment.VSXCODE_BIN_DIR) || path.join(isolatedRoot, 'bin');
     try {
         const child = spawnSync(process.execPath, [__filename, '--child', JSON.stringify({
             ...workspace, steps, languageClient: options.languageClient || {}, missingExtensions: options.missingExtensions, globalStatePath: options.globalStatePath,
@@ -981,6 +982,7 @@ function runSteps(workspace, steps, options = {}) {
                 ...process.env,
                 VSXCODE_SOCKETS_DIR: socketsDir,
                 VSXCODE_FORMAT_DIR: formatDir,
+                VSXCODE_BIN_DIR: binDir,
                 ...options.environment
             }
         });

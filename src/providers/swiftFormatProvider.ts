@@ -10,6 +10,8 @@ import {
     writeMaterializedFormatConfig
 } from '../agent/formatConfig';
 import type { AgentFormatInfo } from '../agent/windowBridge';
+import { findSwiftFormatBinary } from '../utils/swiftFormatBinary';
+export { findSwiftFormatBinary };
 
 const execFile = promisify(execFileCallback);
 
@@ -42,46 +44,6 @@ const DEFAULT_CONFIG: SwiftFormatConfig = {
 };
 
 // ── Binary detection ─────────────────────────────────────────────
-
-export async function findSwiftFormatBinary(customPath: string): Promise<string | null> {
-    if (customPath) {
-        try {
-            await fs.promises.access(customPath, fs.constants.X_OK);
-            return customPath;
-        } catch {
-            return null;
-        }
-    }
-
-    // xcrun (ships with Swift toolchain)
-    try {
-        const { stdout } = await execFile('xcrun', ['--find', 'swift-format'], { encoding: 'utf8', timeout: 5000 });
-        const resolved = stdout.trim();
-        if (resolved) {
-            await fs.promises.access(resolved, fs.constants.X_OK);
-            return resolved;
-        }
-    } catch { /* not found via xcrun */ }
-
-    const candidates = [
-        '/opt/homebrew/bin/swift-format',
-        '/usr/local/bin/swift-format',
-    ];
-    for (const candidate of candidates) {
-        try {
-            await fs.promises.access(candidate, fs.constants.X_OK);
-            return candidate;
-        } catch { /* try next */ }
-    }
-
-    try {
-        const { stdout } = await execFile('which', ['swift-format'], { encoding: 'utf8' });
-        const resolved = stdout.trim();
-        if (resolved) { return resolved; }
-    } catch { /* not in PATH */ }
-
-    return null;
-}
 
 async function getSwiftFormatVersion(binaryPath: string): Promise<string | null> {
     try {

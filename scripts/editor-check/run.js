@@ -740,7 +740,15 @@ async function ensureWindow(setup) {
     const launched = spawnSync('code', [
         '--user-data-dir', setup.userData, '--extensions-dir', setup.extensions, '--log', `${EXTENSION_ID}:trace`,
         `--extensionDevelopmentPath=${REPO}`, `--extensionDevelopmentPath=${HELPER}`, '--new-window', setup.workspace
-    ], { env: { ...process.env, ...shimEnvironment(setup.shim), VSXCODE_EDITOR_CHECK: setup.control }, encoding: 'utf8' });
+    ], {
+        env: {
+            ...process.env,
+            ...shimEnvironment(setup.shim),
+            VSXCODE_EDITOR_CHECK: setup.control,
+            VSXCODE_BIN_DIR: path.join(setup.root, 'bin')
+        },
+        encoding: 'utf8'
+    });
     setup.running = launched.status === 0 && await parked(setup, 120000);
     report(setup.running, 'VS Code starts with VSXcode and the helper, on an empty folder in the place of the workspace',
         launched.status === 0 ? '' : `exit ${launched.status}`);

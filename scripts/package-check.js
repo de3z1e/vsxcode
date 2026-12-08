@@ -74,6 +74,20 @@ function loadFromPackage(vsix, temp) {
     fs.mkdirSync(extracted);
     execFileSync('/usr/bin/unzip', ['-q', vsix, 'extension/*', '-d', extracted], { stdio: ['ignore', 'pipe', 'pipe'] });
     const extension = path.join(extracted, 'extension');
+
+    // Run the packaged CLI BEFORE planting the fake `vscode` module so plain-Node purity is proven.
+    const cliPath = path.join(extension, 'out', 'cli', 'vsxcodeCli.js');
+    const cliRun = spawnSync(process.execPath, [cliPath, '--version'], {
+        cwd: extracted,
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH, HOME: extracted }
+    });
+    const cliVersion = {
+        status: cliRun.status,
+        stdout: (cliRun.stdout || '').trim(),
+        stderr: (cliRun.stderr || '').trim()
+    };
+
     fs.mkdirSync(path.join(extension, 'node_modules', 'vscode'), { recursive: true });
     fs.writeFileSync(path.join(extension, 'node_modules', 'vscode', 'index.js'), VSCODE_STAND_IN);
     const script = `
@@ -88,7 +102,7 @@ function loadFromPackage(vsix, temp) {
     const child = spawnSync(process.execPath, ['-e', script, path.join(extension, 'out'), extracted, JSON.stringify(REQUIRED)],
         { cwd: extracted, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: extracted } });
     try {
-        return JSON.parse(child.stdout);
+        return { ...JSON.parse(child.stdout), cliVersion };
     } catch {
         throw new Error(`the load test did not run (exit ${child.status}): ${(child.stderr || '').trim().split('\n').pop()}`);
     }
@@ -121,7 +135,13 @@ function check(temp) {
     report(strangers.length === 0, 'nothing else under node_modules is in the package',
         strangers.length > 0 ? `${strangers.length} file(s), first ${strangers[0]}` : `${archived.filter((file) => under('node_modules', file)).length} files under node_modules of ${archived.length}`);
 
-    const { loaded, outside } = loadFromPackage(vsix, temp);
+    const { loaded, outside, cliVersion } = loadFromPackage(vsix, temp);
+    report(archivedSet.has('out/cli/vsxcodeCli.js'), 'the package includes out/cli/vsxcodeCli.js');
+    report(
+        cliVersion.status === 0 && cliVersion.stdout === manifest.version,
+        'out/cli/vsxcodeCli.js --version runs cleanly from the extracted package without vscode',
+        cliVersion.status === 0 ? `v${cliVersion.stdout}` : `exit=${cliVersion.status} ${cliVersion.stderr}`
+    );
     for (const request of REQUIRED) {
         report(loaded[request] === 'loaded', `${request} loads from the extracted package`, loaded[request] === 'loaded' ? '' : loaded[request]);
     }

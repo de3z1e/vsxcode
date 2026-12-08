@@ -120,6 +120,7 @@ import { startWorkspaceSocketServer } from './agent/socketBridge';
 import type { WorkspaceSocketServer } from './agent/socketBridge';
 import { createWindowToolBackend } from './agent/windowBridge';
 import type { WindowBridgeHost } from './agent/windowBridge';
+import { ensureLauncherShim } from './agent/launcher';
 
 // Required for SourceKit-LSP intellisense on iOS-only packages: its background
 // index build runs `swift build` against the host platform, which fails to
@@ -5057,6 +5058,26 @@ export function activate(context: vscode.ExtensionContext): void {
         }
     })();
     void swiftFormatProvider.materializeEffectiveConfig(projectRoot);
+    const extRoot = context.extensionPath || context.extensionUri?.fsPath;
+    if (extRoot) {
+        const cliScriptPath = path.join(extRoot, 'out', 'cli', 'vsxcodeCli.js');
+        void ensureLauncherShim({
+            cliScriptPath,
+            vscodeExecPath: process.execPath,
+            extensionVersion
+        }).then(
+            ({ launcherPath, updated }) => {
+                if (!windowClosing && updated) {
+                    log(`[agent] updated CLI launcher shim at ${launcherPath}`);
+                }
+            },
+            (error: unknown) => {
+                if (!windowClosing) {
+                    log(`[agent] failed to update CLI launcher shim: ${error instanceof Error ? error.message : String(error)}`);
+                }
+            }
+        );
+    }
 
     // One-time migration notice for users with old file-based build tasks
     const oldScriptsExist = fs.existsSync(path.join(projectRoot, '.vscode', 'scripts', 'build.sh'));
