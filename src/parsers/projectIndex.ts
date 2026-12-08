@@ -572,6 +572,38 @@ export function locateKey(contents: string, ownerId: string, key: string): KeyLo
     }
 }
 
+/** One top-level `entryKey = value;` inside an owner's `dictKey = { … };` dictionary, matched by decoded key token; undefined when absent. */
+export function locateDictionaryKey(
+    contents: string,
+    ownerId: string,
+    dictKey: string,
+    entryKey: string
+): KeyLocation | undefined {
+    const dict = valueOf(contents, ownerId, dictKey);
+    if (!dict || dict.first.type !== '{') { return undefined; }
+    try {
+        for (;;) {
+            const keyToken = dict.tokens.next();
+            if (!keyToken || keyToken.type === '}') { return undefined; }
+            dict.tokens.expect('=');
+            const first = dict.tokens.value();
+            const last = dict.tokens.skipValue(first);
+            const semicolon = dict.tokens.expect(';');
+            if (keyToken.type === 'string' && keyToken.value === entryKey) {
+                const start = lineStart(contents, keyToken.start);
+                const span = { valueStart: first.start, valueEnd: last.end };
+                if (start === 0 || contents[start - 1] === '\n') {
+                    return { startIndex: start, endIndex: pastLineBreak(contents, semicolon.end), ...span };
+                }
+                const following = dict.tokens.next();
+                return { startIndex: keyToken.start, endIndex: following ? following.start : semicolon.end, ...span };
+            }
+        }
+    } catch {
+        return undefined;
+    }
+}
+
 interface WalkedObject {
     id: string;
     location: ObjectLocation;

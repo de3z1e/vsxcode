@@ -4,6 +4,7 @@ import {
     buildFilesFor,
     displayName,
     locateDictionary,
+    locateDictionaryKey,
     locateKey,
     locateList,
     locateListEntry,
@@ -43,7 +44,20 @@ export function generateUniqueId(existingIds: Set<string>): string {
 // ── Helpers ──────────────────────────────────────────────
 
 function needsQuoting(value: string): boolean {
-    return /[^A-Za-z0-9._]/.test(value);
+    return value.length === 0 || /[^A-Za-z0-9._]/.test(value);
+}
+
+function escapeOpenStepString(value: string): string {
+    return value
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"')
+        .replace(/\n/g, '\\n')
+        .replace(/\r/g, '\\r')
+        .replace(/\t/g, '\\t');
+}
+
+function formatPbxValue(value: string): string {
+    return needsQuoting(value) ? `"${escapeOpenStepString(value)}"` : value;
 }
 
 function formatPath(fileName: string): string {
@@ -608,29 +622,25 @@ export function updateBuildSetting(
 ): string {
     // pbxproj text only; isXcprojText runs no plutil, which readProject would on each successive call's new text.
     if (isXcprojText(pbxContents)) { return pbxContents; }
+    const formattedValue = formatPbxValue(value);
+    const existing = locateDictionaryKey(pbxContents, configId, 'buildSettings', key);
+    if (existing) {
+        return pbxContents.slice(0, existing.valueStart) + formattedValue + pbxContents.slice(existing.valueEnd);
+    }
+
     const block = locateDictionary(pbxContents, configId, 'buildSettings');
     if (!block) { return pbxContents; }
 
     const settingsBlock = pbxContents.slice(block.openIndex, block.closeIndex);
-    const settingRegex = new RegExp(`([ \\t]*)${key} = [^;]*;`);
-    const existingMatch = settingRegex.exec(settingsBlock);
-
-    let newSettings: string;
-    if (existingMatch) {
-        newSettings = settingsBlock.replace(settingRegex, `${existingMatch[1]}${key} = ${value};`);
-    } else {
-        // Insert new setting before the closing of buildSettings block
-        const indentMatch = /^([ \t]+)\w/.exec(settingsBlock.split('\n').find(l => /^\s+\w/.test(l)) || '');
-        const indent = indentMatch ? indentMatch[1] : '\t\t\t\t';
-        const newLine = `\n${indent}${key} = ${value};`;
-        // Try inserting before trailing whitespace, or append before end
-        const trailingMatch = /(\n)([ \t]*$)/.exec(settingsBlock);
-        if (trailingMatch) {
-            newSettings = settingsBlock.replace(/(\n)([ \t]*$)/, `${newLine}\n$2`);
-        } else {
-            newSettings = settingsBlock + newLine + '\n';
-        }
-    }
+    // Slice by index instead of String.replace so $$/$&/$1 in value are never expanded.
+    const indentLine = settingsBlock.split('\n').find((line) => /^\s+[\w"]/.test(line)) || '';
+    const indentMatch = /^([ \t]+)/.exec(indentLine);
+    const indent = indentMatch ? indentMatch[1] : '\t\t\t\t';
+    const newLine = `\n${indent}${formatPbxValue(key)} = ${formattedValue};`;
+    const trailingMatch = /(\n)([ \t]*)$/.exec(settingsBlock);
+    const newSettings = trailingMatch
+        ? settingsBlock.slice(0, trailingMatch.index) + newLine + '\n' + trailingMatch[2]
+        : settingsBlock + newLine + '\n';
 
     return pbxContents.slice(0, block.openIndex) + newSettings + pbxContents.slice(block.closeIndex);
 }

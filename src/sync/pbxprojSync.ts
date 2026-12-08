@@ -1,7 +1,11 @@
-import * as vscode from 'vscode';
+// No vscode import: headless sync and agent tools load this in plain Node.
 import * as path from 'path';
 import { promises as fsp } from 'fs';
 import * as fs from 'fs';
+
+export interface Disposable {
+    dispose(): void;
+}
 
 import { parseNativeTargets, isTestTarget, parseBuildPhaseIds } from '../parsers/targets';
 import { parseGroups, findMainGroupId, resolveGroupForPath, buildGroupDirectories } from '../parsers/groups';
@@ -142,7 +146,7 @@ export function enqueueWrite<T>(op: () => Promise<T>): Promise<T> {
     return result;
 }
 
-export interface OperationScheduler extends vscode.Disposable {
+export interface OperationScheduler extends Disposable {
     /** Debounce per path, then run the operation on the shared pbxproj write queue. */
     schedule(filePath: string, operation: () => Promise<void>): void;
 }
@@ -177,7 +181,7 @@ export function createOperationScheduler(log: (message: string) => void, logPref
     };
 }
 
-export interface BatchScheduler extends vscode.Disposable {
+export interface BatchScheduler extends Disposable {
     /** Queues a path for the next batch, unless it is filtered out. */
     add(filePath: string): void;
 }
