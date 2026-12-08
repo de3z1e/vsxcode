@@ -219,6 +219,19 @@ export function scanTestFiles(targetName: string, folder: string): TestNode {
     return { id: targetName, label: targetName, kind: 'target', children: [...classes.values()] };
 }
 
+/** Scans a test target's explicit `.swift` files directly to avoid walking unrelated or shared directories. */
+export function scanTestSources(targetName: string, files: readonly string[]): TestNode {
+    const classes = new Map<string, TestNode>();
+    for (const filePath of files) {
+        if (!filePath.endsWith('.swift')) { continue; }
+        for (const node of scanTestFile(targetName, filePath)) {
+            classes.delete(node.id);
+            classes.set(node.id, node);
+        }
+    }
+    return { id: targetName, label: targetName, kind: 'target', children: [...classes.values()] };
+}
+
 function scanTestFile(targetName: string, filePath: string): TestNode[] {
     let content: string;
     try {

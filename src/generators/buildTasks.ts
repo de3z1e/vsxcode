@@ -8,14 +8,14 @@ import type { XcodeToolchain } from '../utils/xcodeToolchain';
 const TEST_CONFIGURATION = DEFAULT_BUILD_CONFIGURATION;
 
 /** xcodebuild's words for the user's tasks, every value one single-quoted word: names can hold spaces, quotes, `$` and backticks. */
-function xcodebuildArgs(config: BuildTaskConfig, workspacePath: string, configuration: string): string[] {
+function xcodebuildArgs(config: BuildTaskConfig, workspacePath: string, configuration: string, derivedDataPath?: string): string[] {
     return [
         'set -eo pipefail; xcodebuild',
         `-project ${shellQuoted(config.projectFile)}`,
         `-scheme ${shellQuoted(config.schemeName)}`,
         `-configuration ${shellQuoted(configuration)}`,
         ...xcodebuildDestinationArgs(config).map(shellQuoted),
-        `-derivedDataPath ${shellQuoted(derivedDataPathForScheme(workspacePath, config.schemeName))}`,
+        `-derivedDataPath ${shellQuoted(derivedDataPath ?? derivedDataPathForScheme(workspacePath, config.schemeName))}`,
         ...devBundleIdOverrideArgs(config),
     ];
 }
@@ -30,8 +30,8 @@ function devicectlId(config: BuildTaskConfig): string {
  * scheme, configuration or product name holding a quote, a backtick or `$` is text. Every command uses it as it is,
  * never inside quotes of its own, `/Info.plist` appended unquoted.
  */
-export function appBundleShellWord(config: BuildTaskConfig, workspacePath: string): string {
-    return shellQuoted(builtAppPath(config, workspacePath));
+export function appBundleShellWord(config: BuildTaskConfig, workspacePath: string, derivedDataPath?: string): string {
+    return shellQuoted(builtAppPath(config, workspacePath, derivedDataPath));
 }
 
 /** Build & Run's install on a simulator, from VS Code: one /bin/sh line, every value single-quoted; boot and terminate may fail. */
@@ -65,6 +65,7 @@ export function lldbQuoted(text: string): string {
 
 export interface BuildCommandOptions {
     resultBundlePath?: string;
+    derivedDataPath?: string;
 }
 
 export interface TestCommandOptions extends BuildCommandOptions {
@@ -74,14 +75,14 @@ export interface TestCommandOptions extends BuildCommandOptions {
 
 export function buildCommandLine(config: BuildTaskConfig, workspacePath: string, options?: BuildCommandOptions): string {
     const parts = [
-        ...xcodebuildArgs(config, workspacePath, buildConfigurationOf(config)),
+        ...xcodebuildArgs(config, workspacePath, buildConfigurationOf(config), options?.derivedDataPath),
         ...(options?.resultBundlePath !== undefined ? [`-resultBundlePath ${shellQuoted(options.resultBundlePath)}`] : []),
         'build 2>&1',
     ];
     // IconServices keys its icon cache on the .app wrapper's mod date, which incremental
     // xcodebuild never bumps — Dock/Finder otherwise serve a stale icon after asset edits.
     if (getDestinationType(config) === 'mac') {
-        parts.push(`&& touch -c ${appBundleShellWord(config, workspacePath)}`);
+        parts.push(`&& touch -c ${appBundleShellWord(config, workspacePath, options?.derivedDataPath)}`);
     }
     return parts.join(' ');
 }
@@ -163,7 +164,7 @@ export function editorListingCommandLine(projectFile: string, scheme: string, de
 
 export function buildForTestingCommandLine(config: BuildTaskConfig, workspacePath: string, options?: BuildCommandOptions): string {
     return [
-        ...xcodebuildArgs(config, workspacePath, TEST_CONFIGURATION),
+        ...xcodebuildArgs(config, workspacePath, TEST_CONFIGURATION, options?.derivedDataPath),
         ...(options?.resultBundlePath !== undefined ? [`-resultBundlePath ${shellQuoted(options.resultBundlePath)}`] : []),
         `build-for-testing -only-testing:${shellQuoted(config.targetName)} 2>&1`,
     ].join(' ');
@@ -191,7 +192,7 @@ export function buildInstallCommandLine(
     if (getDestinationType(config) === 'mac') {
         return `echo 'error: Build and Install is not used for macOS targets. Use Build & Run (Cmd+R) instead.' >&2; exit 1`;
     }
-    const appPath = appBundleShellWord(config, workspacePath);
+    const appPath = appBundleShellWord(config, workspacePath, options?.derivedDataPath);
     const resultBundleArg = options?.resultBundlePath !== undefined
         ? [`-resultBundlePath ${shellQuoted(options.resultBundlePath)}`]
         : [];
@@ -199,7 +200,7 @@ export function buildInstallCommandLine(
     if (getDestinationType(config) === 'device') {
         const devId = devicectlId(config);
         return [
-            ...xcodebuildArgs(config, workspacePath, buildConfigurationOf(config)),
+            ...xcodebuildArgs(config, workspacePath, buildConfigurationOf(config), options?.derivedDataPath),
             ...resultBundleArg,
             'build 2>&1',
             `&& ${BUNDLE_ID_FROM_INFOPLIST(appPath)}`,
@@ -210,7 +211,7 @@ export function buildInstallCommandLine(
 
     const udid = config.simulatorUdid || config.simulatorDevice;
     return [
-        ...xcodebuildArgs(config, workspacePath, buildConfigurationOf(config)),
+        ...xcodebuildArgs(config, workspacePath, buildConfigurationOf(config), options?.derivedDataPath),
         ...resultBundleArg,
         'build 2>&1',
         `&& ${BUNDLE_ID_FROM_INFOPLIST(appPath)}`,
@@ -245,7 +246,7 @@ export function testCommandLine(
     options?: TestCommandOptions
 ): string {
     const args = [
-        ...xcodebuildArgs(config, workspacePath, TEST_CONFIGURATION),
+        ...xcodebuildArgs(config, workspacePath, TEST_CONFIGURATION, options?.derivedDataPath),
         ...(options?.resultBundlePath !== undefined ? [`-resultBundlePath ${shellQuoted(options.resultBundlePath)}`] : []),
         ...(options?.resultStreamPath !== undefined ? [`-resultStreamPath ${shellQuoted(options.resultStreamPath)}`] : []),
         `test -only-testing:${shellQuoted(config.targetName)} 2>&1`,
@@ -269,6 +270,7 @@ export interface TestingViewRun {
     resultStream?: { file: string; bundle?: string };
     /** Optional bundle for `build-for-testing` or non-stream test runs when neither `coverageBundle` nor `resultStream.bundle` is set. */
     resultBundlePath?: string;
+    derivedDataPath?: string;
 }
 
 /**
@@ -285,7 +287,7 @@ export function testingViewCommandLine(config: BuildTaskConfig, workspacePath: s
         '-scheme', shellQuoted(config.schemeName),
         '-configuration', shellQuoted(TEST_CONFIGURATION),
         ...xcodebuildDestinationArgs(config).map(shellQuoted),
-        '-derivedDataPath', shellQuoted(derivedDataPathForScheme(workspacePath, config.schemeName)),
+        '-derivedDataPath', shellQuoted(run.derivedDataPath ?? derivedDataPathForScheme(workspacePath, config.schemeName)),
         // A test run installs the same host app, so it must resolve to the same bundle id a build does.
         ...devBundleIdOverrideArgs(config),
         ...(run.coverageBundle !== undefined ? ['-enableCodeCoverage', 'YES', '-resultBundlePath', shellQuoted(run.coverageBundle)] : []),

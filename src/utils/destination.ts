@@ -48,31 +48,31 @@ export function decodeSchemeFolderName(folderName: string): string {
 }
 
 /** Absolute path to one workspace's DerivedData root, keyed like the index and Core Data trees so parallel worktrees never collide. */
-export function derivedDataWorkspacePath(workspacePath: string): string {
-    return path.join(derivedDataBasePath(), workspaceKey(workspacePath));
+export function derivedDataWorkspacePath(workspacePath: string, baseOverride?: string): string {
+    return path.join(baseOverride ?? derivedDataBasePath(), workspaceKey(workspacePath));
 }
 
 /** Absolute path to one scheme's DerivedData tree inside its workspace's isolated DerivedData root. */
-export function derivedDataPathForScheme(workspacePath: string, schemeName: string): string {
-    return path.join(derivedDataWorkspacePath(workspacePath), schemeFolderName(schemeName));
+export function derivedDataPathForScheme(workspacePath: string, schemeName: string, baseOverride?: string): string {
+    return path.join(derivedDataWorkspacePath(workspacePath, baseOverride), schemeFolderName(schemeName));
 }
 
 /** Where SourceKit-LSP keeps a workspace's index and module cache when VSXcode runs it: outside the workspace, keyed like the Core Data tree. */
-export function indexPathForWorkspace(workspacePath: string): string {
-    return path.join(os.homedir(), ...INDEX_SEGMENTS, workspaceKey(workspacePath));
+export function indexPathForWorkspace(workspacePath: string, baseOverride?: string): string {
+    return path.join(baseOverride ?? path.join(os.homedir(), ...INDEX_SEGMENTS), workspaceKey(workspacePath));
 }
 
 /**
  * Where VSXcode builds for the editor: a DerivedData tree of the workspace's own inside its index folder, shared by
  * the workspace's schemes and destinations as Xcode shares its own. The user's builds never go there.
  */
-export function editorDerivedDataPath(workspacePath: string): string {
-    return path.join(indexPathForWorkspace(workspacePath), 'DerivedData');
+export function editorDerivedDataPath(workspacePath: string, baseOverride?: string): string {
+    return path.join(indexPathForWorkspace(workspacePath, baseOverride), 'DerivedData');
 }
 
 /** Xcode's products root in the editor's DerivedData tree. */
-export function editorProductsRoot(workspacePath: string): string {
-    return path.join(editorDerivedDataPath(workspacePath), 'Build', 'Products');
+export function editorProductsRoot(workspacePath: string, baseOverride?: string): string {
+    return path.join(editorDerivedDataPath(workspacePath, baseOverride), 'Build', 'Products');
 }
 
 /**
@@ -176,10 +176,10 @@ export function testResultBundlePath(workspacePath: string, schemeName: string, 
 /**
  * Absolute path to the built `.app` bundle in the extension's DerivedData, in the selected configuration's folder.
  */
-export function builtAppPath(config: BuildTaskConfig, workspacePath: string): string {
+export function builtAppPath(config: BuildTaskConfig, workspacePath: string, derivedDataPath?: string): string {
     const productDir = productDirForDestination(getDestinationType(config), buildConfigurationOf(config));
     return path.join(
-        derivedDataPathForScheme(workspacePath, config.schemeName),
+        derivedDataPath ?? derivedDataPathForScheme(workspacePath, config.schemeName),
         'Build', 'Products', productDir, `${config.productName}.app`
     );
 }
