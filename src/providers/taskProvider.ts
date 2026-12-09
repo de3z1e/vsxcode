@@ -296,6 +296,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
     private activeLaunch?: ActiveLaunchHandle;
     private launchGeneration = 0;
     private readonly activeRunCleanups = new Set<() => Promise<void>>();
+    private cancelEpoch = 0;
     private activeAgentBuildCount = 0;
     private agentBuildChain: Promise<void> = Promise.resolve();
 
@@ -411,6 +412,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
     }
 
     async cancelActiveRuns(): Promise<void> {
+        this.cancelEpoch += 1;
         const cleanups = [...this.activeRunCleanups];
         this.activeRunCleanups.clear();
         await Promise.allSettled(cleanups.map((cleanup) => cleanup()));
@@ -445,20 +447,33 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
         });
         let terminal!: TaskTerminal;
         let notified = false;
+        let cleanupPromise: Promise<void> | undefined;
+        let closeFinishPromise: Promise<void> | undefined;
         const notifyOnce = (record: BuildRunRecord): void => {
             if (notified) { return; }
             notified = true;
             hooks?.onFinished?.(record);
         };
-        const cleanup = async (): Promise<void> => {
-            this.activeRunCleanups.delete(cleanup);
-            await terminal.killAndWait();
-            const record = await session.finish({
-                status: 'cancelled',
-                exitCode: 0,
-                resultBundlePath: transientBundle,
-            });
-            notifyOnce(record as BuildRunRecord);
+        const cleanup = (): Promise<void> => {
+            if (cleanupPromise) { return cleanupPromise; }
+            cleanupPromise = (async () => {
+                try {
+                    await terminal.killAndWait();
+                    if (closeFinishPromise) {
+                        await closeFinishPromise;
+                    } else {
+                        const record = await session.finish({
+                            status: 'cancelled',
+                            exitCode: 0,
+                            resultBundlePath: transientBundle,
+                        });
+                        notifyOnce(record as BuildRunRecord);
+                    }
+                } finally {
+                    this.activeRunCleanups.delete(cleanup);
+                }
+            })();
+            return cleanupPromise;
         };
         this.activeRunCleanups.add(cleanup);
         terminal = new TaskTerminal(buildCommand(transientBundle, toolchain), cwd, {
@@ -466,10 +481,17 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
             activity: this.userActivity,
             onOutput: (chunk) => session.appendLog(chunk),
             onClose: async (exitCode, info) => {
-                this.activeRunCleanups.delete(cleanup);
-                const status = info.cancelled ? 'cancelled' : (exitCode === 0 ? 'passed' : 'failed');
-                const record = await session.finish({ status, exitCode, resultBundlePath: transientBundle });
-                notifyOnce(record as BuildRunRecord);
+                const finishWork = (async () => {
+                    const status = info.cancelled ? 'cancelled' : (exitCode === 0 ? 'passed' : 'failed');
+                    const record = await session.finish({ status, exitCode, resultBundlePath: transientBundle });
+                    notifyOnce(record as BuildRunRecord);
+                })();
+                closeFinishPromise = finishWork;
+                try {
+                    await finishWork;
+                } finally {
+                    this.activeRunCleanups.delete(cleanup);
+                }
             },
         });
         hooks?.onTerminalCreated?.(terminal, cleanup);
@@ -488,6 +510,8 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
     }
 
     async runAgentBuild(request: AgentBuildRequest, signal?: AbortSignal): Promise<BuildToolResult> {
+        const startEpoch = this.cancelEpoch;
+        const isEpochCancelled = (): boolean => this.cancelEpoch !== startEpoch;
         if (signal?.aborted) {
             return toolError('CANCELLED', 'Build request was cancelled before starting');
         }
@@ -538,7 +562,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
                 this.activeRunCleanups.add(waitCleanup);
                 try {
                     await Promise.race([previous, waitAbortPromise]);
-                    if (waitAborted || signal?.aborted) {
+                    if (waitAborted || signal?.aborted || isEpochCancelled()) {
                         return toolError('CANCELLED', 'Build request was cancelled while waiting for active run');
                     }
                     while (busyNow()) {
@@ -550,7 +574,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
                             waitAbortPromise
                         ]);
                         if (pollTimer) { clearTimeout(pollTimer); }
-                        if (waitAborted || signal?.aborted) {
+                        if (waitAborted || signal?.aborted || isEpochCancelled()) {
                             return toolError('CANCELLED', 'Build request was cancelled while waiting for active run');
                         }
                     }
@@ -562,7 +586,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
                 }
             }
 
-            if (signal?.aborted) {
+            if (signal?.aborted || isEpochCancelled()) {
                 return toolError('CANCELLED', 'Build request was cancelled before starting');
             }
 
@@ -594,30 +618,47 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
 
             return await new Promise<BuildToolResult>((resolve) => {
                 let settled = false;
+                let runAborted = false;
                 let execution: vscode.TaskExecution | undefined;
                 let createdTerminal: TaskTerminal | undefined;
                 let createdCleanup: (() => Promise<void>) | undefined;
+                let runCleanupPromise: Promise<void> | undefined;
                 let endTaskSub: vscode.Disposable | undefined;
+
+                const isCancelled = (): boolean => Boolean(signal?.aborted) || runAborted || isEpochCancelled();
 
                 const finish = (result: BuildToolResult): void => {
                     if (settled) { return; }
                     settled = true;
+                    this.activeRunCleanups.delete(runCleanup);
                     signal?.removeEventListener('abort', onRunAbort);
                     endTaskSub?.dispose();
                     endTaskSub = undefined;
                     resolve(result);
                 };
 
-                const onRunAbort = (): void => {
-                    if (settled) { return; }
-                    try { execution?.terminate(); } catch { /* ignore */ }
-                    if (createdCleanup) {
-                        void createdCleanup();
-                    } else {
-                        finish(toolError('CANCELLED', 'Build request was cancelled before starting'));
+                const runCleanup = (): Promise<void> => {
+                    runAborted = true;
+                    if (runCleanupPromise) {
+                        return runCleanupPromise;
                     }
+                    runCleanupPromise = (async () => {
+                        try { execution?.terminate(); } catch { /* ignore */ }
+                        if (createdCleanup) {
+                            await createdCleanup();
+                            return;
+                        }
+                        finish(toolError('CANCELLED', 'Build request was cancelled before starting'));
+                    })();
+                    return runCleanupPromise;
                 };
 
+                const onRunAbort = (): void => {
+                    if (settled) { return; }
+                    void runCleanup();
+                };
+
+                this.activeRunCleanups.add(runCleanup);
                 signal?.addEventListener('abort', onRunAbort, { once: true });
 
                 const task = new vscode.Task(
@@ -626,12 +667,12 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
                     taskName,
                     TASK_SOURCE,
                     new vscode.CustomExecution(async () => {
-                        if (signal?.aborted || settled) {
+                        if (settled || isCancelled()) {
                             finish(toolError('CANCELLED', 'Build request was cancelled before starting'));
                             return this.createImmediateCloseTerminal();
                         }
                         await this.markDerivedDataWorkspace(cwd);
-                        if (signal?.aborted || settled) {
+                        if (settled || isCancelled()) {
                             finish(toolError('CANCELLED', 'Build request was cancelled before starting'));
                             return this.createImmediateCloseTerminal();
                         }
@@ -665,9 +706,8 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
                                 onTerminalCreated: (terminal, cleanup) => {
                                     createdTerminal = terminal;
                                     createdCleanup = cleanup;
-                                    if (signal?.aborted && !settled) {
-                                        try { execution?.terminate(); } catch { /* ignore */ }
-                                        void cleanup();
+                                    if (isCancelled() && !settled) {
+                                        void runCleanup();
                                     }
                                 },
                                 onFinished: (record) => {
@@ -699,7 +739,7 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
                             void createdCleanup();
                         } else if (!createdTerminal) {
                             finish(
-                                signal?.aborted
+                                isCancelled()
                                     ? toolError('CANCELLED', 'Build request was cancelled')
                                     : toolError('INTERNAL_ERROR', 'VS Code ended the build task before execution started')
                             );
@@ -710,13 +750,16 @@ export class XcodeBuildTaskProvider implements vscode.TaskProvider {
                 Promise.resolve(vscode.tasks.executeTask(task)).then(
                     (exec) => {
                         execution = exec;
-                        if (signal?.aborted && !settled) {
-                            onRunAbort();
+                        if (settled || isCancelled()) {
+                            try { exec.terminate(); } catch { /* ignore */ }
+                            if (!settled) {
+                                void runCleanup();
+                            }
                         }
                     },
                     (error) => {
                         finish(
-                            signal?.aborted
+                            isCancelled()
                                 ? toolError('CANCELLED', 'Build request was cancelled')
                                 : toolError(
                                     'INTERNAL_ERROR',

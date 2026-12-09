@@ -86,7 +86,7 @@ export interface WindowBridgeHost {
     runLspDiagnostics(filePaths: readonly string[], signal?: AbortSignal): Promise<DiagnosticsResult | undefined>;
     getFormatInfo(): AgentFormatInfo;
     runBuild(request: AgentBuildRequest, signal?: AbortSignal): Promise<BuildToolResult>;
-    listTests(): Promise<TestListResult>;
+    listTests(signal?: AbortSignal): Promise<TestListResult>;
     runTests(request: AgentTestRunRequest, signal?: AbortSignal): Promise<TestRunToolResult>;
     confirmSensitiveSetting(details: SensitiveSettingConfirmDetails): Promise<boolean>;
     applySelection(nextConfig: BuildTaskConfig, changed: SelectionChangedFields): Promise<void>;
@@ -490,15 +490,28 @@ async function resolveEffectiveSelection(
     const schemeFiles = readSchemeFiles(bundlePath, username);
     const schemeNames = [...schemeFiles.keys()].sort();
 
+    let target = overrides.target !== undefined ? targetByName.get(overrides.target) : undefined;
+    if (overrides.target !== undefined && !target) {
+        return { ok: false, error: toolError('TARGET_NOT_FOUND', `Target "${overrides.target}" not found in ${projectFileRel}`) };
+    }
+
     let schemeName = overrides.scheme;
     if (schemeName !== undefined) {
         if (!schemeFiles.has(schemeName) && !targetByName.has(schemeName)) {
             return { ok: false, error: toolError('SCHEME_NOT_FOUND', `Scheme "${schemeName}" not found in ${projectFileRel}`) };
         }
+    } else if (overrides.target !== undefined) {
+        const baseSchemeMatchesTarget = !projectChanged
+            && baseConfig?.schemeName !== undefined
+            && (schemeFiles.get(baseConfig.schemeName)?.has(overrides.target) === true
+                || (!schemeFiles.has(baseConfig.schemeName) && baseConfig.schemeName === overrides.target));
+        if (baseSchemeMatchesTarget) {
+            schemeName = baseConfig!.schemeName;
+        } else {
+            schemeName = schemeNames.find((s) => schemeFiles.get(s)?.has(overrides.target!)) ?? overrides.target;
+        }
     } else if (!projectChanged && baseConfig?.schemeName && (schemeFiles.has(baseConfig.schemeName) || targetByName.has(baseConfig.schemeName))) {
         schemeName = baseConfig.schemeName;
-    } else if (overrides.target !== undefined && targetByName.has(overrides.target)) {
-        schemeName = schemeNames.find((s) => schemeFiles.get(s)?.has(overrides.target!)) ?? overrides.target;
     } else if (schemeNames.length > 0) {
         const appScheme = schemeNames.find((s) => {
             const members = schemeFiles.get(s);
@@ -517,10 +530,6 @@ async function resolveEffectiveSelection(
 
     const schemeChanged = baseConfig !== undefined && baseConfig.schemeName !== schemeName;
 
-    let target = overrides.target !== undefined ? targetByName.get(overrides.target) : undefined;
-    if (overrides.target !== undefined && !target) {
-        return { ok: false, error: toolError('TARGET_NOT_FOUND', `Target "${overrides.target}" not found in ${projectFileRel}`) };
-    }
     if (!target) {
         if (!projectChanged && !schemeChanged && baseConfig?.targetName && targetByName.has(baseConfig.targetName)) {
             target = targetByName.get(baseConfig.targetName);
@@ -616,12 +625,16 @@ function destinationMatchesConfig(requested: string, config: BuildTaskConfig): b
 
 export function createWindowToolBackend(host: WindowBridgeHost): AgentToolBackend {
     const root = canonicalRealPath(host.workspacePath);
+    const storageRoot = path.resolve(host.workspacePath);
     let cachedHeadless: AgentToolBackend | undefined;
     let selectChain: Promise<void> = Promise.resolve();
 
     const getHeadless = (): AgentToolBackend => {
         if (!cachedHeadless) {
-            cachedHeadless = loadHeadlessCore().createHeadlessBackend(root, host.storageOverrides);
+            cachedHeadless = loadHeadlessCore().createHeadlessBackend(root, {
+                ...host.storageOverrides,
+                storageWorkspacePath: storageRoot
+            });
         }
         return cachedHeadless;
     };
@@ -639,59 +652,72 @@ export function createWindowToolBackend(host: WindowBridgeHost): AgentToolBacken
     const handleStatus = async (args: Record<string, unknown>): Promise<StatusResult | AgentToolErrorResult> => {
         const projectFileArg = optionalStringArg(args, 'projectFile');
         if (!projectFileArg.ok) { return projectFileArg.error; }
-        if (projectFileArg.value !== undefined) {
-            const checked = resolveProjectBundlePath(root, projectFileArg.value, undefined);
-            if (!checked.ok && checked.error.code === 'WORKSPACE_ESCAPE') {
-                return checked.error;
-            }
-        }
 
         const config = host.getBuildConfig();
-        const langStatus = host.getLanguageStatus();
-        const formatInfo = host.getFormatInfo();
-        const indexPath = indexPathForWorkspace(root, host.storageOverrides?.indexBaseDir);
-        const moduleCachePath = langStatus?.moduleCachePath ?? path.join(indexPath, 'ModuleCache');
-        const moduleCacheWarm = loadHeadlessCore().isImplicitModuleCacheWarm(moduleCachePath);
-        const runRecords = loadRunRecords();
-        const latestRuns = await runRecords.readLatestRunsIndex(root, host.storageOverrides?.runsBaseDir);
-        const toolchain = currentXcodeToolchain();
-
         const effectiveProjectFile = projectFileArg.value ?? config?.projectFile;
+        let resolvedProjectFile: string | undefined;
         let format: 'pbxproj' | 'xcproj' | undefined;
         let projectError: string | undefined;
         let code: StatusResult['code'];
         if (effectiveProjectFile) {
             const resolved = resolveProjectBundlePath(root, effectiveProjectFile, undefined);
             if (resolved.ok) {
+                resolvedProjectFile = resolved.projectFileRel;
                 format = resolved.format;
             } else {
+                if (projectFileArg.value !== undefined && resolved.error.code === 'WORKSPACE_ESCAPE') {
+                    return resolved.error;
+                }
                 projectError = resolved.error.error;
                 code = resolved.error.code;
             }
         } else {
             const bundles = projectBundleNames(root);
             if (bundles.length === 1) {
+                resolvedProjectFile = bundles[0];
                 const def = resolveProjectFile(path.join(root, bundles[0]));
-                if (!('error' in def)) { format = def.format; }
+                if (!('error' in def)) {
+                    format = def.format;
+                } else {
+                    projectError = def.error === 'both'
+                        ? `${bundles[0]} contains both project.pbxproj and project.xcproj`
+                        : `${bundles[0]} has no project.pbxproj or project.xcproj`;
+                    code = def.error === 'both' ? 'AMBIGUOUS_PROJECT' : 'PROJECT_NOT_FOUND';
+                }
             }
         }
 
+        const langStatus = host.getLanguageStatus();
+        const formatInfo = host.getFormatInfo();
+        const indexPath = indexPathForWorkspace(storageRoot, host.storageOverrides?.indexBaseDir);
+        const moduleCachePath = langStatus?.moduleCachePath ?? path.join(indexPath, 'ModuleCache');
+        const moduleCacheWarm = loadHeadlessCore().isImplicitModuleCacheWarm(moduleCachePath);
+        const runRecords = loadRunRecords();
+        const latestRuns = await runRecords.readLatestRunsIndex(storageRoot, host.storageOverrides?.runsBaseDir);
+        const toolchain = currentXcodeToolchain();
+
         const swiftFormatConfigPath = formatInfo.configPath
             ?? resolveEffectiveFormatConfigPath(root, host.storageOverrides?.formatBaseDir);
+
+        const reportedProjectFile = resolvedProjectFile
+            ?? (projectFileArg.value === undefined ? config?.projectFile : undefined);
+        const configMatchesProject = config !== undefined
+            && (projectFileArg.value === undefined
+                || (resolvedProjectFile !== undefined && sameProjectRel(resolvedProjectFile, config.projectFile)));
 
         return {
             ok: true,
             mode: 'window',
             workspacePath: root,
-            ...(config?.projectFile ? { projectFile: config.projectFile } : {}),
+            ...(reportedProjectFile ? { projectFile: reportedProjectFile } : {}),
             ...(format ? { format } : {}),
-            ...(config?.schemeName ? { scheme: config.schemeName } : {}),
-            ...(config?.targetName ? { target: config.targetName } : {}),
-            ...(config ? { configuration: buildConfigurationOf(config) } : {}),
-            ...(config ? { destination: runRecords.runDestinationFromConfig(config) } : {}),
-            ...(config ? { devBundleId: config.devBundleId === true } : {}),
-            ...(config?.schemeName
-                ? { derivedDataPath: derivedDataPathForScheme(root, config.schemeName, host.storageOverrides?.derivedDataBaseDir) }
+            ...(configMatchesProject && config.schemeName ? { scheme: config.schemeName } : {}),
+            ...(configMatchesProject && config.targetName ? { target: config.targetName } : {}),
+            ...(configMatchesProject ? { configuration: buildConfigurationOf(config) } : {}),
+            ...(configMatchesProject ? { destination: runRecords.runDestinationFromConfig(config) } : {}),
+            ...(configMatchesProject ? { devBundleId: config.devBundleId === true } : {}),
+            ...(configMatchesProject && config.schemeName
+                ? { derivedDataPath: derivedDataPathForScheme(storageRoot, config.schemeName, host.storageOverrides?.derivedDataBaseDir) }
                 : {}),
             indexPath,
             moduleCacheWarm,
@@ -875,7 +901,7 @@ export function createWindowToolBackend(host: WindowBridgeHost): AgentToolBacken
             if (!activeConfig || differentProject) {
                 return (await getHeadless().callTool('test', args, signal)) as TestListResult;
             }
-            return host.listTests();
+            return host.listTests(signal);
         }
 
         const untrusted = requireTrusted('test');
@@ -946,8 +972,29 @@ export function createWindowToolBackend(host: WindowBridgeHost): AgentToolBacken
         const myTurn = new Promise<void>((resolve) => { releaseSelect = resolve; });
         const previousSelect = selectChain;
         selectChain = previousSelect.then(() => myTurn);
-        await previousSelect;
         try {
+            if (signal) {
+                let onSelectAbort: (() => void) | undefined;
+                try {
+                    await Promise.race([
+                        previousSelect,
+                        new Promise<void>((resolve) => {
+                            if (signal.aborted) {
+                                resolve();
+                                return;
+                            }
+                            onSelectAbort = () => resolve();
+                            signal.addEventListener('abort', onSelectAbort, { once: true });
+                        })
+                    ]);
+                } finally {
+                    if (onSelectAbort) {
+                        signal.removeEventListener('abort', onSelectAbort);
+                    }
+                }
+            } else {
+                await previousSelect;
+            }
             if (signal?.aborted) {
                 return toolError('CANCELLED', 'Select request was cancelled');
             }
@@ -1019,17 +1066,43 @@ export function createWindowToolBackend(host: WindowBridgeHost): AgentToolBacken
             if (signal?.aborted) {
                 return toolError('CANCELLED', 'Request was cancelled before confirmation');
             }
-            const approved = await host.confirmSensitiveSetting({
+            const confirmDetails: SensitiveSettingConfirmDetails = {
                 key,
                 value,
                 target: targetArg.value,
                 configuration: configArg.value,
                 projectFile: projectCheck.projectFileRel
-            });
-            if (signal?.aborted) {
+            };
+            const confirmOutcome = await (async (): Promise<{ cancelled: true } | { cancelled: false; approved: boolean }> => {
+                const confirmPromise = Promise.resolve().then(() => host.confirmSensitiveSetting(confirmDetails));
+                // Swallow any late rejection if signal aborted first so Node never raises an unhandled rejection.
+                confirmPromise.catch(() => undefined);
+                if (!signal) {
+                    return { cancelled: false, approved: await confirmPromise };
+                }
+                let onConfirmAbort: (() => void) | undefined;
+                try {
+                    return await Promise.race([
+                        confirmPromise.then((approved) => ({ cancelled: false as const, approved })),
+                        new Promise<{ cancelled: true }>((resolve) => {
+                            if (signal.aborted) {
+                                resolve({ cancelled: true });
+                                return;
+                            }
+                            onConfirmAbort = () => resolve({ cancelled: true });
+                            signal.addEventListener('abort', onConfirmAbort, { once: true });
+                        })
+                    ]);
+                } finally {
+                    if (onConfirmAbort) {
+                        signal.removeEventListener('abort', onConfirmAbort);
+                    }
+                }
+            })();
+            if (confirmOutcome.cancelled || signal?.aborted) {
                 return toolError('CANCELLED', 'Request was cancelled while awaiting confirmation');
             }
-            if (!approved) {
+            if (!confirmOutcome.approved) {
                 return toolError(
                     'USER_DECLINED',
                     `User declined modifying sensitive build setting "${key}"`
@@ -1123,7 +1196,8 @@ export function createWindowToolBackend(host: WindowBridgeHost): AgentToolBacken
                     }
                     return loadProjectOps().validateProject(root, {
                         projectFile: projectFile.value,
-                        checkXcodebuild: checkXcodebuild.value === true
+                        checkXcodebuild: checkXcodebuild.value === true,
+                        signal
                     });
                 }
             }

@@ -29,7 +29,7 @@ Calls route automatically to the open VS Code window for the workspace (sharing 
 | `set_build_setting` | Safely update a build setting across one or all configurations in both project formats (pre-validated; sensitive signing/team/entitlements/sandbox keys require live human confirmation and are refused headlessly) |
 | `validate` | Fast offline syntax/format check (`plutil -lint -` / `xcprojformatter`), plus optional `checkXcodebuild: true` (`xcodebuild -list -json`) |
 
-- **Workspace trust:** In an untrusted VS Code window, read-only tools (`status`, `project`, `which_targets`, `validate`, `test` `action: "list"`) succeed while mutating or executing tools return `WORKSPACE_UNTRUSTED` until the user trusts the workspace.
+- **Workspace trust:** In an untrusted VS Code window, read-only tools (`status`, `project`, `which_targets`, offline `validate` with `checkXcodebuild` omitted/`false`, `test` `action: "list"`, and live `sourcekit-lsp` `diagnostics` when serving the active configuration) succeed while mutating or process-executing operations (headless `diagnostics` fallback, `validate` with `checkXcodebuild: true`, `build`, `test` `action: "run"`, `select`, `add_files`, `set_build_setting`, and `vsxcode sync`) return `WORKSPACE_UNTRUSTED` until the user trusts the workspace.
 - **Coexistence with Xcode 27 `xcrun mcpbridge`:** VSXcode MCP owns the VS Code-native live session, worktree-isolated DerivedData, `Runs/` records, warm `sourcekit-lsp` + `staleDependents`, and safe dual-format project operations. If Xcode 27's native `xcrun mcpbridge` is also enabled, the two servers complement each other (e.g., use Xcode's bridge for SwiftUI previews or Apple documentation search).
 
 ### `vsxcode` CLI (`~/Library/Developer/VSCode/bin/vsxcode`)

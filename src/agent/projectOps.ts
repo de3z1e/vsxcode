@@ -64,7 +64,8 @@ export type ProjectOpErrorCode =
     | 'CONFIGURATION_NOT_FOUND'
     | 'SENSITIVE_SETTING_REQUIRES_CONFIRMATION'
     | 'VALIDATION_FAILED'
-    | 'WRITE_DECLINED';
+    | 'WRITE_DECLINED'
+    | 'CANCELLED';
 
 export const SENSITIVE_BUILD_SETTING_KEYS: ReadonlySet<string> = new Set([
     'DEVELOPMENT_TEAM',
@@ -1589,6 +1590,99 @@ export interface ValidateProjectOptions {
     projectFile?: string;
     /** Opt-in: runs `xcodebuild -list -json -project <bundle>` (slower; may trigger SPM resolution). Defaults to false. */
     checkXcodebuild?: boolean;
+    signal?: AbortSignal;
+}
+
+const XCODEBUILD_LIST_MAX_BYTES = 16 * 1024 * 1024;
+const XCODEBUILD_KILL_AFTER_MS = 500;
+
+function runXcodebuildList(
+    bundlePath: string,
+    signal?: AbortSignal
+): Promise<{ exitCode: number | null; stdout: string; stderr: string; cancelled: boolean; errorMessage?: string }> {
+    return new Promise((resolve) => {
+        if (signal?.aborted) {
+            resolve({ exitCode: null, stdout: '', stderr: '', cancelled: true });
+            return;
+        }
+        const child = spawn('xcodebuild', ['-list', '-json', '-project', bundlePath], {
+            env: process.env,
+            detached: true,
+            stdio: ['ignore', 'pipe', 'pipe']
+        });
+        const stdoutChunks: Buffer[] = [];
+        const stderrChunks: Buffer[] = [];
+        let stdoutBytes = 0;
+        let stderrBytes = 0;
+        let cancelled = false;
+        let overflowed = false;
+        let settled = false;
+        let killTimer: ReturnType<typeof setTimeout> | undefined;
+
+        const signalGroup = (sig: NodeJS.Signals): void => {
+            if (child.pid) {
+                try {
+                    process.kill(-child.pid, sig);
+                    return;
+                } catch { /* fall through */ }
+            }
+            try { child.kill(sig); } catch { /* already gone */ }
+        };
+
+        const terminateChild = (): void => {
+            signalGroup('SIGTERM');
+            if (!killTimer) {
+                killTimer = setTimeout(() => signalGroup('SIGKILL'), XCODEBUILD_KILL_AFTER_MS);
+                killTimer.unref();
+            }
+        };
+
+        const onAbort = (): void => {
+            cancelled = true;
+            terminateChild();
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+
+        child.stdout?.on('data', (chunk: Buffer) => {
+            if (overflowed) { return; }
+            if (stdoutBytes + chunk.length > XCODEBUILD_LIST_MAX_BYTES) {
+                overflowed = true;
+                terminateChild();
+                return;
+            }
+            stdoutBytes += chunk.length;
+            stdoutChunks.push(chunk);
+        });
+        child.stderr?.on('data', (chunk: Buffer) => {
+            if (overflowed) { return; }
+            if (stderrBytes + chunk.length > XCODEBUILD_LIST_MAX_BYTES) {
+                overflowed = true;
+                terminateChild();
+                return;
+            }
+            stderrBytes += chunk.length;
+            stderrChunks.push(chunk);
+        });
+
+        const done = (code: number | null, errorMessage?: string): void => {
+            if (settled) { return; }
+            settled = true;
+            if (killTimer) {
+                clearTimeout(killTimer);
+                killTimer = undefined;
+            }
+            signal?.removeEventListener('abort', onAbort);
+            resolve({
+                exitCode: code,
+                stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+                stderr: Buffer.concat(stderrChunks).toString('utf8'),
+                cancelled,
+                errorMessage: overflowed ? 'xcodebuild -list output exceeded buffer limit' : errorMessage
+            });
+        };
+        child.on('close', (code) => done(code));
+        child.on('error', (err) => done(null, err.message));
+    });
 }
 
 export async function validateProject(
@@ -1604,6 +1698,9 @@ export async function validateProject(
         warnings: [],
         errors: []
     };
+    if (options.signal?.aborted) {
+        return { ...empty, code: 'CANCELLED', error: 'Project validation was cancelled', errors: ['Project validation was cancelled'] };
+    }
     const resolved = resolveWorkspaceProject(workspacePath, options.projectFile);
     if (!resolved.ok) {
         return { ...empty, code: resolved.code, error: resolved.error, errors: [resolved.error] };
@@ -1611,6 +1708,16 @@ export async function validateProject(
     const { bundlePath, projectFileRel, definitionPath, format } = resolved.value;
 
     const contents = await fsp.readFile(definitionPath, 'utf8');
+    if (options.signal?.aborted) {
+        return {
+            ...empty,
+            projectFile: projectFileRel,
+            format,
+            code: 'CANCELLED',
+            error: 'Project validation was cancelled',
+            errors: ['Project validation was cancelled']
+        };
+    }
     const pre = await preValidateProjectText(format, contents);
     if (!pre.ok) {
         return {
@@ -1631,6 +1738,21 @@ export async function validateProject(
     let schemes = [...readSchemeFiles(bundlePath, username).keys()].sort();
     const warnings: string[] = [];
 
+    if (options.signal?.aborted) {
+        return {
+            ...empty,
+            projectFile: projectFileRel,
+            format,
+            parsed: true,
+            lintOk: true,
+            schemes,
+            targets,
+            code: 'CANCELLED',
+            error: 'Project validation was cancelled',
+            errors: ['Project validation was cancelled']
+        };
+    }
+
     if (options.checkXcodebuild !== true) {
         return {
             ok: true,
@@ -1645,14 +1767,25 @@ export async function validateProject(
         };
     }
 
-    try {
-        const { stdout } = await execFile('xcodebuild', ['-list', '-json', '-project', bundlePath], {
-            encoding: 'utf8',
-            maxBuffer: 16 * 1024 * 1024
-        });
+    const run = await runXcodebuildList(bundlePath, options.signal);
+    if (run.cancelled || options.signal?.aborted) {
+        return {
+            ...empty,
+            projectFile: projectFileRel,
+            format,
+            parsed: true,
+            lintOk: true,
+            schemes,
+            targets,
+            code: 'CANCELLED',
+            error: 'Project validation was cancelled',
+            errors: ['Project validation was cancelled']
+        };
+    }
+    if (run.exitCode === 0 && !run.errorMessage) {
         let listedTargets = targets;
         try {
-            const parsed = JSON.parse(stdout) as { project?: { schemes?: string[]; targets?: string[] } };
+            const parsed = JSON.parse(run.stdout) as { project?: { schemes?: string[]; targets?: string[] } };
             if (Array.isArray(parsed.project?.schemes)) { schemes = parsed.project.schemes; }
             if (Array.isArray(parsed.project?.targets)) { listedTargets = parsed.project.targets; }
         } catch { /* keep parsed targets/schemes */ }
@@ -1669,41 +1802,39 @@ export async function validateProject(
             warnings,
             errors: []
         };
-    } catch (error) {
-        const err = error as { stderr?: string; stdout?: string; message?: string };
-        const combined = `${err.stderr || ''}\n${err.stdout || ''}\n${err.message || ''}`.trim();
-        if (PACKAGE_RESOLUTION_ERROR_RE.test(combined)) {
-            const matchedLine = combined.split('\n').find((line) => PACKAGE_RESOLUTION_ERROR_RE.test(line))?.trim()
-                || combined.split('\n')[0];
-            warnings.push(`xcodebuild -list could not resolve package dependencies (project syntax/format is valid): ${matchedLine}`);
-            return {
-                ok: true,
-                projectFile: projectFileRel,
-                format,
-                parsed: true,
-                lintOk: true,
-                xcodebuildListOk: false,
-                packageResolutionBlocked: true,
-                schemes,
-                targets,
-                warnings,
-                errors: []
-            };
-        }
+    }
+    const combined = `${run.stderr || ''}\n${run.stdout || ''}\n${run.errorMessage || ''}`.trim();
+    if (PACKAGE_RESOLUTION_ERROR_RE.test(combined)) {
+        const matchedLine = combined.split('\n').find((line) => PACKAGE_RESOLUTION_ERROR_RE.test(line))?.trim()
+            || combined.split('\n')[0];
+        warnings.push(`xcodebuild -list could not resolve package dependencies (project syntax/format is valid): ${matchedLine}`);
         return {
-            ok: false,
+            ok: true,
             projectFile: projectFileRel,
             format,
             parsed: true,
             lintOk: true,
             xcodebuildListOk: false,
-            packageResolutionBlocked: false,
+            packageResolutionBlocked: true,
             schemes,
             targets,
             warnings,
-            errors: [combined || 'xcodebuild -list failed'],
-            code: 'VALIDATION_FAILED',
-            error: combined.split('\n')[0] || 'xcodebuild -list failed'
+            errors: []
         };
     }
+    return {
+        ok: false,
+        projectFile: projectFileRel,
+        format,
+        parsed: true,
+        lintOk: true,
+        xcodebuildListOk: false,
+        packageResolutionBlocked: false,
+        schemes,
+        targets,
+        warnings,
+        errors: [combined || 'xcodebuild -list failed'],
+        code: 'VALIDATION_FAILED',
+        error: combined.split('\n')[0] || 'xcodebuild -list failed'
+    };
 }

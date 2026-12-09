@@ -389,6 +389,44 @@ async function checkSocketBridge(tempRoot) {
     await sleep(40);
     report(serverADisconnectCancelled, 'client socket disconnect aborts server-side in-flight AbortController');
 
+    // dispose() awaits in-flight async cleanup before resolving and immediately removes discovery JSON
+    let drainCleanupFinished = false;
+    let drainAbortObserved = false;
+    const drainWs = path.join(tempRoot, 'wt-drain');
+    fs.mkdirSync(drainWs, { recursive: true });
+    const drainSrv = await startWorkspaceSocketServer(
+        drainWs,
+        {
+            async callTool(_name, _args, signal) {
+                return new Promise((resolve) => {
+                    signal?.addEventListener('abort', () => {
+                        drainAbortObserved = true;
+                        setTimeout(() => {
+                            drainCleanupFinished = true;
+                            resolve(toolError('CANCELLED', 'drained'));
+                        }, 60);
+                    }, { once: true });
+                });
+            },
+            async syncProject() { return toolError('INTERNAL_ERROR', 'unused'); }
+        },
+        { socketsDir, tempDir: sockTempDir }
+    );
+    const drainClient = createSocketToolClient(drainSrv.socketPath);
+    const drainReq = drainClient.callTool('build', {});
+    await sleep(30);
+    const drainDisposePromise = drainSrv.dispose();
+    const drainClientRes = await drainReq;
+    await drainDisposePromise;
+    report(
+        !drainClientRes.ok && drainClientRes.code === 'SOCKET_DISCONNECTED'
+            && drainAbortObserved
+            && drainCleanupFinished
+            && !fs.existsSync(drainSrv.discoveryPath),
+        'socketBridge.dispose() removes discovery JSON and awaits in-flight async handler cleanup before resolving',
+        `aborted=${drainAbortObserved} cleaned=${drainCleanupFinished}`
+    );
+
     // Mid-execution server disconnect returns SOCKET_DISCONNECTED WITHOUT falling back to headlessCore
     let dropFallbackCalled = false;
     const dropWs = path.join(tempRoot, 'wt-drop');
@@ -564,6 +602,36 @@ function checkCommandLinesAndArgs(tempRoot) {
     report(
         parsedUnknown.globalWarnings.some((w) => w.includes("unknown argument: '-bogus-flag'")),
         'parseSwiftFrontendDiagnostics captures column-less <unknown>:0 errors'
+    );
+
+    // Case-mismatched and intra-workspace-symlinked paths on darwin in buildFrontendTypecheckArgs & parseSwiftFrontendDiagnostics
+    const caseWs = path.join(tempRoot, 'CaseSymWs');
+    const realSwift = path.join(caseWs, 'Sources', 'Alpha.swift');
+    const linkSwift = path.join(caseWs, 'Sources', 'AlphaLink.swift');
+    writeFile(realSwift, 'struct Alpha {}\n');
+    fs.symlinkSync('Alpha.swift', linkSwift);
+    const linkFeArgs = buildFrontendTypecheckArgs(
+        ['-module-name', 'App', linkSwift, '-DDEBUG'],
+        realSwift
+    );
+    const caseFeArgs = buildFrontendTypecheckArgs(
+        ['-module-name', 'App', path.join(caseWs, 'sources', 'alpha.swift'), '-DDEBUG'],
+        realSwift
+    );
+    const parsedSymDiag = parseSwiftFrontendDiagnostics(
+        `${linkSwift}:3:5: error: type mismatch\n${path.join(caseWs, 'sources', 'alpha.swift')}:1:1: note: declared here\n`,
+        caseWs,
+        realSwift
+    );
+    report(
+        linkFeArgs.filter((a) => a === '-primary-file').length === 1
+            && !linkFeArgs.includes(realSwift)
+            && caseFeArgs.filter((a) => a === '-primary-file').length === 1
+            && parsedSymDiag.diagnostics.length === 1
+            && parsedSymDiag.diagnostics[0].notes.length === 1
+            && parsedSymDiag.diagnostics[0].notes[0].file === 'Sources/Alpha.swift',
+        'buildFrontendTypecheckArgs and parseSwiftFrontendDiagnostics normalize darwin casing and intra-workspace symlinks',
+        `noteFile=${parsedSymDiag.diagnostics[0]?.notes[0]?.file}`
     );
 
     // Nested framework .swiftmodule detection & freshness (including macOS symlinked Modules -> Versions/A/Modules and depth-4 PackageFrameworks)
@@ -814,6 +882,46 @@ async function checkHeadlessEndToEnd(tempRoot) {
             && orphanReport?.target === null && typeof orphanReport?.warning === 'string',
         'subsequent warm diagnostics runs fast without allowColdCache, catches 1-based type error, avoids false framework warnings, and handles unmatched files',
         `warm=${warmMs}ms line=${typeErr?.line}:${typeErr?.column} warnings=${warmDiag.warnings?.length}`
+    );
+
+    // Intra-workspace symlink + case-mismatched path in warm headless diagnostics + AbortSignal on diagnostics & validate
+    const linkUsesKit = path.join(ws, 'Main', 'LinkUsesKit.swift');
+    fs.symlinkSync('UsesKit.swift', linkUsesKit);
+    const symCaseDiag = await backend.callTool('diagnostics', {
+        files: ['Main/LinkUsesKit.swift', 'main/useskit.swift'],
+        destination: 'mac'
+    });
+    fs.unlinkSync(linkUsesKit);
+    const abortedCtrl = new AbortController();
+    abortedCtrl.abort();
+    const abortedDiag = await backend.callTool('diagnostics', { files: ['Main/UsesKit.swift'], destination: 'mac' }, abortedCtrl.signal);
+    const abortedVal = await backend.callTool('validate', { checkXcodebuild: true }, abortedCtrl.signal);
+    // Mid-flight AbortSignal against a real running xcrun swiftc child process group (fresh cold cache takes ~10-14s without abort)
+    const coldAbortBackend = createHeadlessBackend(ws, {
+        runsBaseDir,
+        derivedDataBaseDir,
+        indexBaseDir: path.join(tempRoot, 'index-cold-abort'),
+        formatBaseDir
+    });
+    const midDiagCtrl = new AbortController();
+    const tMid0 = Date.now();
+    const midDiagPromise = coldAbortBackend.callTool(
+        'diagnostics',
+        { files: ['Kit/Kit.swift'], destination: 'mac', allowColdCache: true },
+        midDiagCtrl.signal
+    );
+    setTimeout(() => midDiagCtrl.abort(), 80);
+    const midDiagRes = await midDiagPromise;
+    const midDiagMs = Date.now() - tMid0;
+    report(
+        symCaseDiag.ok
+            && symCaseDiag.files.length === 2
+            && symCaseDiag.files.every((f) => f.target === 'VSXcodeCheckMain')
+            && !abortedDiag.ok && abortedDiag.code === 'CANCELLED'
+            && !midDiagRes.ok && midDiagRes.code === 'CANCELLED' && midDiagMs < 5000
+            && !abortedVal.ok && abortedVal.code === 'CANCELLED',
+        'headless diagnostics matches darwin case-mismatched & symlinked files to owning target and honors pre-aborted & mid-flight AbortSignal alongside validate',
+        `targets=[${symCaseDiag.ok ? symCaseDiag.files.map((f) => f.target).join(',') : symCaseDiag.code}] midDiag=${midDiagMs}ms`
     );
 
     // test({ action: 'list' }) via scanTestSources

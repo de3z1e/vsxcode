@@ -237,8 +237,21 @@ export async function startWorkspaceSocketServer(
 
     const activeSockets = new Set<net.Socket>();
     const allInFlight = new Set<AbortController>();
+    const activePromises = new Set<Promise<void>>();
+    let disposing = false;
+
+    const trackPromise = (promise: Promise<void>): void => {
+        activePromises.add(promise);
+        void promise.finally(() => {
+            activePromises.delete(promise);
+        });
+    };
 
     const server = net.createServer((socket) => {
+        if (disposing) {
+            socket.destroy();
+            return;
+        }
         activeSockets.add(socket);
         const decoder = new StringDecoder('utf8');
         const perConnControllers = new Map<string, AbortController>();
@@ -253,7 +266,7 @@ export async function startWorkspaceSocketServer(
         };
 
         const handleMessage = (line: string): void => {
-            if (line.trim().length === 0) { return; }
+            if (disposing || line.trim().length === 0) { return; }
             let msg: Record<string, unknown>;
             try {
                 const parsed = JSON.parse(line);
@@ -306,17 +319,19 @@ export async function startWorkspaceSocketServer(
                     finish(toolError('UNKNOWN_TOOL', `Unknown VSXcode tool "${String(name)}"`));
                     return;
                 }
-                Promise.resolve()
-                    .then(() => {
-                        if (controller.signal.aborted) {
-                            return toolError('CANCELLED', 'Request was cancelled');
-                        }
-                        return backend.callTool(name, args, controller.signal);
-                    })
-                    .then(
-                        (res) => finish(res),
-                        (err) => finish(toolError('INTERNAL_ERROR', err instanceof Error ? err.message : String(err)))
-                    );
+                trackPromise(
+                    Promise.resolve()
+                        .then(() => {
+                            if (controller.signal.aborted) {
+                                return toolError('CANCELLED', 'Request was cancelled');
+                            }
+                            return backend.callTool(name, args, controller.signal);
+                        })
+                        .then(
+                            (res) => finish(res),
+                            (err) => finish(toolError('INTERNAL_ERROR', err instanceof Error ? err.message : String(err)))
+                        )
+                );
                 return;
             }
 
@@ -325,17 +340,19 @@ export async function startWorkspaceSocketServer(
                     ...(typeof params.projectFile === 'string' ? { projectFile: params.projectFile } : {}),
                     ...(typeof params.pruneMissing === 'boolean' ? { pruneMissing: params.pruneMissing } : {})
                 };
-                Promise.resolve()
-                    .then(() => {
-                        if (controller.signal.aborted) {
-                            return toolError('CANCELLED', 'Request was cancelled');
-                        }
-                        return backend.syncProject(syncParams, controller.signal);
-                    })
-                    .then(
-                        (res) => finish(res),
-                        (err) => finish(toolError('INTERNAL_ERROR', err instanceof Error ? err.message : String(err)))
-                    );
+                trackPromise(
+                    Promise.resolve()
+                        .then(() => {
+                            if (controller.signal.aborted) {
+                                return toolError('CANCELLED', 'Request was cancelled');
+                            }
+                            return backend.syncProject(syncParams, controller.signal);
+                        })
+                        .then(
+                            (res) => finish(res),
+                            (err) => finish(toolError('INTERNAL_ERROR', err instanceof Error ? err.message : String(err)))
+                        )
+                );
                 return;
             }
 
@@ -398,15 +415,16 @@ export async function startWorkspaceSocketServer(
         if (disposePromise) {
             return disposePromise;
         }
+        disposing = true;
+        for (const ctrl of allInFlight) {
+            ctrl.abort();
+        }
+        allInFlight.clear();
+        for (const sock of activeSockets) {
+            sock.destroy();
+        }
+        activeSockets.clear();
         disposePromise = (async () => {
-            for (const ctrl of allInFlight) {
-                ctrl.abort();
-            }
-            allInFlight.clear();
-            for (const sock of activeSockets) {
-                sock.destroy();
-            }
-            activeSockets.clear();
             await new Promise<void>((resolve) => {
                 server.close(() => resolve());
             });
@@ -416,6 +434,9 @@ export async function startWorkspaceSocketServer(
                 try { fs.unlinkSync(discoveryPath); } catch { /* already removed */ }
             }
             try { fs.rmSync(socketDir, { recursive: true, force: true }); } catch { /* ignore */ }
+            if (activePromises.size > 0) {
+                await Promise.allSettled([...activePromises]);
+            }
         })();
         return disposePromise;
     };

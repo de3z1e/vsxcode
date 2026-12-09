@@ -440,6 +440,21 @@ async function checkSyncAndCheckEndToEnd(tempRoot, launcherPath) {
         `warm=${warmElapsed}ms`
     );
 
+    // Subdirectory --workspace with relative --files resolves relative to --workspace (not ancestor workspaceRoot)
+    const subdirCheckRes = runSync(
+        launcherPath,
+        ['check', '--workspace', path.join(gitWs, 'Main'), '--files', 'UsesKit.swift', '--json'],
+        { env: baseEnv }
+    );
+    const subdirCheckJson = JSON.parse(subdirCheckRes.stdout);
+    report(
+        subdirCheckRes.status === 0 && subdirCheckJson.ok === true
+            && subdirCheckJson.files.length === 1
+            && subdirCheckJson.files[0] === 'Main/UsesKit.swift',
+        'vsxcode check resolves relative --files against subdirectory --workspace rather than ancestor workspace root',
+        `files=[${subdirCheckJson.files?.join(',')}]`
+    );
+
     // 5. --format & --lint (valid format in-place, lint findings exit 1, clean lint exit 0, syntax error untouched exit 1,
     //    invalid config JSON -> SWIFT_FORMAT_ERROR exit 2, missing binary via VSXCODE_SWIFT_FORMAT_PATH -> exit 2)
     const fmtFile = path.join(gitWs, 'Main', 'FormatTarget.swift');

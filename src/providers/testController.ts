@@ -211,10 +211,40 @@ export class XCTestController implements vscode.Disposable {
         this.controller.dispose();
     }
 
-    async listTests(): Promise<TestListResult> {
+    private async waitForDiscovery(entryEpoch: number, signal?: AbortSignal): Promise<boolean> {
+        if (signal?.aborted || this.disposed || this.cancelEpoch !== entryEpoch) {
+            return false;
+        }
+        await new Promise<void>((resolve) => {
+            let settled = false;
+            const discoveryCleanup = async (): Promise<void> => {
+                done();
+            };
+            const done = (): void => {
+                if (settled) { return; }
+                settled = true;
+                this.activeRunCleanups.delete(discoveryCleanup);
+                signal?.removeEventListener('abort', done);
+                resolve();
+            };
+            this.activeRunCleanups.add(discoveryCleanup);
+            signal?.addEventListener('abort', done, { once: true });
+            void this.queue.ask(true).catch(() => undefined).finally(done);
+        });
+        return !(signal?.aborted || this.disposed || this.cancelEpoch !== entryEpoch);
+    }
+
+    async listTests(signal?: AbortSignal): Promise<TestListResult> {
+        const entryEpoch = this.cancelEpoch;
+        if (signal?.aborted || this.disposed) {
+            return toolError('CANCELLED', 'Test list request was cancelled');
+        }
         const activeProject = this.workspaceState.get<BuildTaskConfig>('buildTaskConfig')?.projectFile;
         if (this.lastNodes.length === 0 || (activeProject !== undefined && this.discoveredProjectFile !== activeProject)) {
-            await this.queue.ask(true);
+            const ready = await this.waitForDiscovery(entryEpoch, signal);
+            if (!ready) {
+                return toolError('CANCELLED', 'Test list request was cancelled');
+            }
         }
         const counts = countTree(this.lastNodes);
         const warnings: string[] = [];
@@ -231,6 +261,7 @@ export class XCTestController implements vscode.Disposable {
     }
 
     async runTestsForAgent(request: AgentTestRunRequest, signal?: AbortSignal): Promise<TestRunToolResult> {
+        const entryEpoch = this.cancelEpoch;
         if (signal?.aborted || this.disposed) {
             return toolError('CANCELLED', 'Test request was cancelled before starting');
         }
@@ -238,18 +269,8 @@ export class XCTestController implements vscode.Disposable {
         // Trigger lazy discovery when unopened or stale after a project switch.
         const projectMatches = (): boolean => this.discoveredProjectFile === request.config.projectFile;
         if (this.testTargets.length === 0 || this.index.size === 0 || !projectMatches()) {
-            await new Promise<void>((resolve) => {
-                let settled = false;
-                const done = (): void => {
-                    if (settled) { return; }
-                    settled = true;
-                    signal?.removeEventListener('abort', done);
-                    resolve();
-                };
-                signal?.addEventListener('abort', done, { once: true });
-                void this.queue.ask(true).finally(done);
-            });
-            if (signal?.aborted || this.disposed) {
+            const ready = await this.waitForDiscovery(entryEpoch, signal);
+            if (!ready) {
                 return toolError('CANCELLED', 'Test request was cancelled before starting');
             }
         }
@@ -465,7 +486,7 @@ export class XCTestController implements vscode.Disposable {
                     finalRecord ??= fallback as TestRunRecord;
                     run.end();
                 }
-            });
+            }, entryEpoch);
         } finally {
             signal?.removeEventListener('abort', onSignalAbort);
             cts.dispose();
@@ -648,9 +669,13 @@ export class XCTestController implements vscode.Disposable {
     // ── Test execution ───────────────────────────────────────────
 
     /** A run of the user's, from its start to its end: no discovery replaces the tree it holds meanwhile. */
-    private async asRun(token: vscode.CancellationToken, run: (startEpoch: number) => Promise<void>): Promise<void> {
-        const startEpoch = this.cancelEpoch;
-        if (token.isCancellationRequested || this.disposed) {
+    private async asRun(
+        token: vscode.CancellationToken,
+        run: (startEpoch: number) => Promise<void>,
+        expectedEpoch?: number
+    ): Promise<void> {
+        const startEpoch = expectedEpoch ?? this.cancelEpoch;
+        if (token.isCancellationRequested || this.disposed || this.cancelEpoch !== startEpoch) {
             return;
         }
         this.activeRuns++;

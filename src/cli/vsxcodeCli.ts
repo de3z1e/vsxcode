@@ -783,7 +783,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         // Validate containment and existence before --format mutates disk.
         let targetFiles: Array<{ realPath: string; relPath: string }> = [];
         if (parsed.files !== undefined) {
-            const baseDir = parsed.workspace !== undefined ? workspaceRoot : process.cwd();
+            const baseDir = parsed.workspace !== undefined ? startDir : process.cwd();
             const seen = new Set<string>();
             for (const raw of parsed.files) {
                 const abs = path.isAbsolute(raw) ? raw : path.resolve(baseDir, raw);

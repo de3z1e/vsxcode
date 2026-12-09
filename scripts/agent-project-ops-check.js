@@ -823,6 +823,21 @@ async function checkValidateProject(tempRoot) {
         'validateProject (checkXcodebuild: true) separates unresolved package warning from unreadable project',
         vPkgFail.warnings[0] || vPkgFail.error
     );
+
+    // Pre-aborted and mid-flight AbortSignal cancellation on validateProject({ checkXcodebuild: true })
+    const preAbort = new AbortController();
+    preAbort.abort();
+    const preAbortRes = await validateProject(cleanXbWs, { checkXcodebuild: true, signal: preAbort.signal });
+    const midAbort = new AbortController();
+    const midPromise = validateProject(pkgFailWs, { checkXcodebuild: true, signal: midAbort.signal });
+    setTimeout(() => midAbort.abort(), 30);
+    const midAbortRes = await midPromise;
+    report(
+        !preAbortRes.ok && preAbortRes.code === 'CANCELLED'
+            && !midAbortRes.ok && midAbortRes.code === 'CANCELLED',
+        'validateProject honors pre-aborted and mid-flight AbortSignal with CANCELLED',
+        `pre=${preAbortRes.code} mid=${midAbortRes.code}`
+    );
 }
 
 async function main() {

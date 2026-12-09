@@ -90,6 +90,8 @@ export interface HeadlessCoreOptions {
     indexBaseDir?: string;
     /** Override `~/Library/Developer/VSCode/Format`. */
     formatBaseDir?: string;
+    /** Optional workspace path used to key `Index/`, `DerivedData/`, and `Runs/` storage trees (defaults to canonical realPath). */
+    storageWorkspacePath?: string;
     toolchain?: XcodeToolchain;
     logger?: (message: string) => void;
 }
@@ -99,19 +101,44 @@ function canonicalPath(filePath: string): string {
     return process.platform === 'darwin' ? normalized.normalize('NFC') : normalized;
 }
 
+function canonicalKey(filePath: string): string {
+    const c = canonicalPath(filePath);
+    return process.platform === 'darwin' ? c.toLowerCase() : c;
+}
+
+function tryRealPath(filePath: string): string {
+    try {
+        return canonicalPath(resolveRealPath(filePath));
+    } catch {
+        return canonicalPath(filePath);
+    }
+}
+
+function normalizeRealKey(filePath: string): string {
+    return canonicalKey(tryRealPath(filePath));
+}
+
 function isWithinRoot(root: string, target: string): boolean {
+    const cRoot = canonicalKey(root);
+    const cTarget = canonicalKey(target);
+    return cTarget === cRoot || cTarget.startsWith(cRoot.endsWith(path.sep) ? cRoot : cRoot + path.sep);
+}
+
+function toPosixRel(root: string, target: string): string {
     const cRoot = canonicalPath(root);
     const cTarget = canonicalPath(target);
     if (process.platform === 'darwin') {
         const lRoot = cRoot.toLowerCase();
         const lTarget = cTarget.toLowerCase();
-        return lTarget === lRoot || lTarget.startsWith(lRoot.endsWith(path.sep) ? lRoot : lRoot + path.sep);
+        if (lTarget === lRoot) {
+            return '';
+        }
+        const prefix = lRoot.endsWith(path.sep) ? lRoot : lRoot + path.sep;
+        if (lTarget.startsWith(prefix)) {
+            return cTarget.slice(prefix.length).split(path.sep).join('/');
+        }
     }
-    return cTarget === cRoot || cTarget.startsWith(cRoot.endsWith(path.sep) ? cRoot : cRoot + path.sep);
-}
-
-function toPosixRel(root: string, target: string): string {
-    return path.relative(canonicalPath(root), canonicalPath(target)).split(path.sep).join('/');
+    return path.relative(cRoot, cTarget).split(path.sep).join('/');
 }
 
 function hostArchitecture(): string {
@@ -229,7 +256,7 @@ export function hasBuiltSwiftModule(productsDir: string, moduleName: string): bo
 
 /** Translates driver args for `swiftc -frontend -typecheck`, replacing `primaryFile` in place to avoid duplicate-input errors. */
 export function buildFrontendTypecheckArgs(compilerArguments: readonly string[], primaryFile: string): string[] {
-    const canonicalPrimary = canonicalPath(primaryFile);
+    const primaryKey = normalizeRealKey(primaryFile);
     const out: string[] = ['-frontend', '-typecheck'];
     let replacedPrimary = false;
 
@@ -240,7 +267,12 @@ export function buildFrontendTypecheckArgs(compilerArguments: readonly string[],
             i += 1;
             continue;
         }
-        if (!replacedPrimary && canonicalPath(arg) === canonicalPrimary) {
+        if (
+            !replacedPrimary
+            && arg.length > 0
+            && !arg.startsWith('-')
+            && (canonicalKey(arg) === primaryKey || normalizeRealKey(arg) === primaryKey)
+        ) {
             out.push('-primary-file', arg);
             replacedPrimary = true;
             continue;
@@ -260,7 +292,8 @@ export function parseSwiftFrontendDiagnostics(
     workspaceRoot: string,
     targetFile: string
 ): { diagnostics: FileDiagnosticEntry[]; globalWarnings: string[] } {
-    const canonicalTarget = canonicalPath(targetFile);
+    const realRoot = tryRealPath(workspaceRoot);
+    const targetKey = normalizeRealKey(targetFile);
     const diagnostics: FileDiagnosticEntry[] = [];
     const globalWarnings: string[] = [];
     let lastDiag: FileDiagnosticEntry | undefined;
@@ -280,8 +313,8 @@ export function parseSwiftFrontendDiagnostics(
             continue;
         }
 
-        const resolvedFile = canonicalPath(path.isAbsolute(rawFile) ? rawFile : path.join(workspaceRoot, rawFile));
-        const relFile = isWithinRoot(workspaceRoot, resolvedFile) ? toPosixRel(workspaceRoot, resolvedFile) : rawFile;
+        const resolvedFile = tryRealPath(path.isAbsolute(rawFile) ? rawFile : path.join(realRoot, rawFile));
+        const relFile = isWithinRoot(realRoot, resolvedFile) ? toPosixRel(realRoot, resolvedFile) : rawFile;
 
         if (severity === 'note') {
             if (lastDiag) {
@@ -290,7 +323,7 @@ export function parseSwiftFrontendDiagnostics(
             continue;
         }
 
-        if (resolvedFile === canonicalTarget) {
+        if (normalizeRealKey(resolvedFile) === targetKey) {
             const entry: FileDiagnosticEntry = {
                 severity,
                 line: lineNum,
@@ -665,6 +698,8 @@ async function detectSwiftVersion(): Promise<string> {
     }
 }
 
+const SWIFTC_KILL_AFTER_MS = 500;
+
 function runSwiftcFrontend(
     args: readonly string[],
     cwd: string,
@@ -678,16 +713,32 @@ function runSwiftcFrontend(
         const child = spawn('xcrun', ['swiftc', ...args], {
             cwd,
             env: process.env,
+            detached: true,
             stdio: ['ignore', 'pipe', 'pipe']
         });
         let stderr = '';
         let cancelled = false;
         let settled = false;
+        let killTimer: ReturnType<typeof setTimeout> | undefined;
         const decoder = new StringDecoder('utf8');
+
+        const signalGroup = (sig: NodeJS.Signals): void => {
+            if (child.pid) {
+                try {
+                    process.kill(-child.pid, sig);
+                    return;
+                } catch { /* fall through */ }
+            }
+            try { child.kill(sig); } catch { /* already gone */ }
+        };
 
         const onAbort = (): void => {
             cancelled = true;
-            try { child.kill('SIGTERM'); } catch { /* ignore */ }
+            signalGroup('SIGTERM');
+            if (!killTimer) {
+                killTimer = setTimeout(() => signalGroup('SIGKILL'), SWIFTC_KILL_AFTER_MS);
+                killTimer.unref();
+            }
         };
         signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -697,6 +748,10 @@ function runSwiftcFrontend(
         const done = (code: number | null): void => {
             if (settled) { return; }
             settled = true;
+            if (killTimer) {
+                clearTimeout(killTimer);
+                killTimer = undefined;
+            }
             signal?.removeEventListener('abort', onAbort);
             stderr += decoder.end();
             resolve({ exitCode: code, stderr, cancelled });
@@ -743,6 +798,7 @@ export function createHeadlessBackend(
     options: HeadlessCoreOptions = {}
 ): AgentToolBackend {
     const root = resolveRealPath(workspacePath);
+    const storageRoot = options.storageWorkspacePath ? path.resolve(options.storageWorkspacePath) : root;
     const log = options.logger ?? (() => undefined);
     let toolchainPromise: Promise<XcodeToolchain> | undefined;
     let swiftVersionPromise: Promise<string> | undefined;
@@ -763,14 +819,14 @@ export function createHeadlessBackend(
     const handleStatus = async (args: Record<string, unknown>): Promise<StatusResult | AgentToolErrorResult> => {
         const projectFileArg = optionalStringArg(args, 'projectFile');
         if (!projectFileArg.ok) { return projectFileArg.error; }
-        const indexPath = indexPathForWorkspace(root, options.indexBaseDir);
+        const indexPath = indexPathForWorkspace(storageRoot, options.indexBaseDir);
         const moduleCachePath = path.join(indexPath, 'ModuleCache');
         const moduleCacheWarm = isImplicitModuleCacheWarm(moduleCachePath);
         const swiftFormatConfigPath = resolveSwiftFormatConfigPath(root, options.formatBaseDir);
         const [toolchain, swiftVersion, latestRuns] = await Promise.all([
             getToolchain(),
             getSwiftVersion(),
-            readLatestRunsIndex(root, options.runsBaseDir)
+            readLatestRunsIndex(storageRoot, options.runsBaseDir)
         ]);
 
         const ctx = await resolveBuildContext(root, { projectFile: projectFileArg.value }, true);
@@ -804,7 +860,7 @@ export function createHeadlessBackend(
             target: config.targetName,
             configuration,
             destination: runDestinationFromConfig(config),
-            derivedDataPath: derivedDataPathForScheme(root, config.schemeName, options.derivedDataBaseDir),
+            derivedDataPath: derivedDataPathForScheme(storageRoot, config.schemeName, options.derivedDataBaseDir),
             indexPath,
             moduleCacheWarm,
             xcodeVersion: formatXcodeVersion(toolchain),
@@ -834,7 +890,7 @@ export function createHeadlessBackend(
         if (!allowColdArg.ok) { return allowColdArg.error; }
         const rawFiles = filesArg.value;
 
-        const resolvedFiles: Array<{ canonical: string; relPath: string }> = [];
+        const resolvedFiles: Array<{ canonical: string; key: string; relPath: string }> = [];
         for (const raw of rawFiles) {
             const abs = path.isAbsolute(raw) ? raw : path.join(root, raw);
             let real: string;
@@ -855,7 +911,8 @@ export function createHeadlessBackend(
             if (!stat.isFile()) {
                 return toolError('FILE_NOT_FOUND', `Path is not a file: ${raw}`);
             }
-            resolvedFiles.push({ canonical: canonicalPath(real), relPath: toPosixRel(root, real) });
+            const canonical = canonicalPath(real);
+            resolvedFiles.push({ canonical, key: normalizeRealKey(real), relPath: toPosixRel(root, real) });
         }
 
         const ctx = await resolveBuildContext(
@@ -874,7 +931,7 @@ export function createHeadlessBackend(
 
         const { project, config, configuration, destinationType } = ctx.value;
         const projectDir = path.dirname(project.bundlePath);
-        const indexPath = indexPathForWorkspace(root, options.indexBaseDir);
+        const indexPath = indexPathForWorkspace(storageRoot, options.indexBaseDir);
         const moduleCachePath = path.join(indexPath, 'ModuleCache');
         const wasWarm = isImplicitModuleCacheWarm(moduleCachePath);
         const allowColdCache = allowColdArg.value === true;
@@ -894,9 +951,9 @@ export function createHeadlessBackend(
 
         // Choose productsRoot independently of moduleCachePath by newest nested .swiftmodule mtime.
         const productSubdir = productDirForDestination(destinationType, configuration);
-        const editorProducts = editorProductsRoot(root, options.indexBaseDir);
+        const editorProducts = editorProductsRoot(storageRoot, options.indexBaseDir);
         const schemeProducts = path.join(
-            derivedDataPathForScheme(root, config.schemeName, options.derivedDataBaseDir),
+            derivedDataPathForScheme(storageRoot, config.schemeName, options.derivedDataBaseDir),
             'Build',
             'Products'
         );
@@ -927,20 +984,29 @@ export function createHeadlessBackend(
 
         const targetByName = new Map(graph.map((t) => [t.name, t]));
         const targetsForFile = new Map<string, BuildGraphTarget[]>();
+        const addTargetForKey = (key: string, target: BuildGraphTarget): void => {
+            let list = targetsForFile.get(key);
+            if (!list) {
+                list = [];
+                targetsForFile.set(key, list);
+            }
+            if (!list.includes(target)) {
+                list.push(target);
+            }
+        };
         for (const target of graph) {
             for (const source of target.sources) {
-                const key = canonicalPath(source);
-                let list = targetsForFile.get(key);
-                if (!list) {
-                    list = [];
-                    targetsForFile.set(key, list);
+                const rawKey = canonicalKey(source);
+                const realKey = normalizeRealKey(source);
+                addTargetForKey(rawKey, target);
+                if (realKey !== rawKey) {
+                    addTargetForKey(realKey, target);
                 }
-                list.push(target);
             }
         }
 
         // Ensure Index/<key>/workspace.json exists so 30-day unused-tree cleanup tracks headless caches.
-        await writeWorkspaceMarker(indexPath, root).catch(() => undefined);
+        await writeWorkspaceMarker(indexPath, storageRoot).catch(() => undefined);
         fs.mkdirSync(moduleCachePath, { recursive: true });
 
         const reports: FileDiagnosticsReport[] = [];
@@ -952,7 +1018,7 @@ export function createHeadlessBackend(
             if (signal?.aborted) {
                 return toolError('CANCELLED', 'Diagnostics request was cancelled');
             }
-            const owners = targetsForFile.get(file.canonical) ?? [];
+            const owners = targetsForFile.get(file.key) ?? [];
             if (owners.length === 0) {
                 reports.push({
                     path: file.relPath,
@@ -1079,9 +1145,9 @@ export function createHeadlessBackend(
             return toolError('CANCELLED', 'Build request was cancelled before starting');
         }
         const headlessToolchain: XcodeToolchain = { ...toolchain, simulatorUI: null };
-        const derivedDataWorkspace = derivedDataWorkspacePath(root, options.derivedDataBaseDir);
-        const derivedDataPath = derivedDataPathForScheme(root, config.schemeName, options.derivedDataBaseDir);
-        await writeWorkspaceMarker(derivedDataWorkspace, root).catch((error) => {
+        const derivedDataWorkspace = derivedDataWorkspacePath(storageRoot, options.derivedDataBaseDir);
+        const derivedDataPath = derivedDataPathForScheme(storageRoot, config.schemeName, options.derivedDataBaseDir);
+        await writeWorkspaceMarker(derivedDataWorkspace, storageRoot).catch((error) => {
             log(`[derived-data] could not write workspace marker: ${(error as Error).message}`);
         });
 
@@ -1104,7 +1170,7 @@ export function createHeadlessBackend(
         const session = startRun({
             kind: 'build',
             buildAction: forTesting ? 'build-for-testing' : 'build',
-            workspacePath: root,
+            workspacePath: storageRoot,
             projectFile: config.projectFile,
             schemeName: config.schemeName,
             targetName: config.targetName,
@@ -1211,8 +1277,8 @@ export function createHeadlessBackend(
             getToolchain(),
             getSwiftVersion()
         ]);
-        const indexPath = indexPathForWorkspace(root, options.indexBaseDir);
-        const derivedDataPath = derivedDataPathForScheme(root, config.schemeName, options.derivedDataBaseDir);
+        const indexPath = indexPathForWorkspace(storageRoot, options.indexBaseDir);
+        const derivedDataPath = derivedDataPathForScheme(storageRoot, config.schemeName, options.derivedDataBaseDir);
 
         const graph = buildGraph({
             contents: project.contents,
@@ -1287,8 +1353,8 @@ export function createHeadlessBackend(
         const include = [...new Set([...targetsFilter, ...testsFilter])];
         const exclude = [...new Set(excludeFilter)];
 
-        const derivedDataWorkspace = derivedDataWorkspacePath(root, options.derivedDataBaseDir);
-        await writeWorkspaceMarker(derivedDataWorkspace, root).catch((error) => {
+        const derivedDataWorkspace = derivedDataWorkspacePath(storageRoot, options.derivedDataBaseDir);
+        await writeWorkspaceMarker(derivedDataWorkspace, storageRoot).catch((error) => {
             log(`[derived-data] could not write workspace marker: ${(error as Error).message}`);
         });
 
@@ -1359,7 +1425,7 @@ export function createHeadlessBackend(
 
         const session = startRun({
             kind: 'test',
-            workspacePath: root,
+            workspacePath: storageRoot,
             projectFile: config.projectFile,
             schemeName: config.schemeName,
             targetName: targetsFilter.length === 1 ? targetsFilter[0] : config.targetName,
@@ -1574,7 +1640,8 @@ export function createHeadlessBackend(
                     if (!checkXcodebuild.ok) { return checkXcodebuild.error; }
                     return validateProject(root, {
                         projectFile: projectFile.value,
-                        checkXcodebuild: checkXcodebuild.value === true
+                        checkXcodebuild: checkXcodebuild.value === true,
+                        signal
                     });
                 }
             }

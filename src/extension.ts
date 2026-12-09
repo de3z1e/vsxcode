@@ -217,6 +217,8 @@ let languageSupport: Promise<LanguageSupport | undefined> | undefined;
 let resolvedLanguageSupport: LanguageSupport | undefined;
 /** Active local Unix-socket server promise for MCP/CLI window routing; disposed on deactivate(). */
 let windowSocketStart: Promise<WorkspaceSocketServer | undefined> | undefined;
+/** Settled handle of `windowSocketStart` so deactivate() can abort in-flight RPCs synchronously before run cleanup. */
+let resolvedWindowSocket: WorkspaceSocketServer | undefined;
 /** Counts socket server starts and deactivation so an in-flight listen() that settles late disposes immediately. */
 let windowSocketGeneration = 0;
 let cursorMcpHandle: CursorMcpRegistrationHandle | undefined;
@@ -5027,7 +5029,7 @@ export function activate(context: vscode.ExtensionContext): void {
         runLspDiagnostics: async (filePaths, signal) => resolvedLanguageSupport?.diagnostics(filePaths, signal),
         getFormatInfo: () => swiftFormatProvider.getAgentFormatInfo(projectRoot),
         runBuild: (request, signal) => buildTaskProvider.runAgentBuild(request, signal),
-        listTests: () => testController.listTests(),
+        listTests: (signal) => testController.listTests(signal),
         runTests: (request, signal) => testController.runTestsForAgent(request, signal),
         confirmSensitiveSetting: async (details) => {
             const scopeLabel = [details.target, details.configuration].filter(Boolean).join(' / ') || 'project';
@@ -5053,24 +5055,29 @@ export function activate(context: vscode.ExtensionContext): void {
                 }
             }
             await persisted;
+            if (windowClosing) { return; }
             refreshLanguageSupport('[selection]');
             if (changed.seeded || changed.configurationChanged || changed.targetChanged || changed.projectChanged) {
                 await reseedBundleIdBaseline();
             }
+            if (windowClosing) { return; }
             if ((changed.seeded || changed.destinationChanged) && workspaceManaged && languageMode === 'package') {
                 await reconfigureSourceKitLSP(projectRoot, nextConfig, log);
             }
+            if (windowClosing) { return; }
             if (changed.seeded || changed.projectChanged || changed.schemeChanged) {
                 testController.refresh();
             }
         },
         onProjectMutated: () => {
+            if (windowClosing) { return; }
             refreshLanguageSupport('[project-sync]');
             sidebarProvider.refresh();
         }
     };
 
     const previousSocketStart = windowSocketStart;
+    resolvedWindowSocket = undefined;
     const socketGen = (windowSocketGeneration += 1);
     const agentBackend = createWindowToolBackend(windowBridgeHost);
     windowSocketStart = (async (): Promise<WorkspaceSocketServer | undefined> => {
@@ -5088,6 +5095,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 await server.dispose().catch(() => undefined);
                 return undefined;
             }
+            resolvedWindowSocket = server;
             log(`[agent] workspace MCP socket listening at ${server.socketPath}`);
             return server;
         } catch (error) {
@@ -5153,7 +5161,26 @@ export function activate(context: vscode.ExtensionContext): void {
 }
 
 export function deactivate(): Promise<void> {
+    // VS Code waits for this, within the time it gives a closing window. Mark closing and abort the workspace socket
+    // before cancelling active runs so no late RPC starts work after run cleanup begins, and any in-flight RPC drains.
     currentRunId += 1;
+    windowClosing = true;
+    supportGeneration += 1;
+    windowSocketGeneration += 1;
+    cursorMcpGeneration += 1;
+
+    const channel = outputChannel;
+    const activeSocket = resolvedWindowSocket;
+    resolvedWindowSocket = undefined;
+    const socketStart = windowSocketStart;
+    windowSocketStart = undefined;
+    const socketStop = (activeSocket
+        ? activeSocket.dispose()
+        : socketStart?.then((srv) => srv?.dispose()))
+        ?.catch((error: unknown) => {
+            channel?.appendLine(`[${new Date().toLocaleTimeString()}] [agent] stopping workspace MCP socket failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
+
     const provider = activeTaskProvider;
     activeTaskProvider = undefined;
     const controller = activeTestController;
@@ -5194,23 +5221,10 @@ export function deactivate(): Promise<void> {
         runFinalizers.push(trackFinalizer(entry.observer.finalize({ cancelled: true })));
     }
     activeMacLaunches.clear();
-    // VS Code waits for this, within the time it gives a closing window. A start still under way is waited for, and a
-    // stop of a mode that was left; from here no start begins, and none under way decides anything.
-    windowClosing = true;
-    supportGeneration += 1;
-    windowSocketGeneration += 1;
-    cursorMcpGeneration += 1;
-    const channel = outputChannel;
+
     const support = languageSupport;
     languageSupport = undefined;
     resolvedLanguageSupport = undefined;
-    const socketStart = windowSocketStart;
-    windowSocketStart = undefined;
-    const socketStop = socketStart
-        ?.then((srv) => srv?.dispose())
-        .catch((error: unknown) => {
-            channel?.appendLine(`[${new Date().toLocaleTimeString()}] [agent] stopping workspace MCP socket failed: ${error instanceof Error ? error.message : String(error)}`);
-        });
     const activeCursorMcp = cursorMcpHandle;
     cursorMcpHandle = undefined;
     const cursorMcpStop = activeCursorMcp

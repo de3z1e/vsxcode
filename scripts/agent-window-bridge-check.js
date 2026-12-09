@@ -374,6 +374,37 @@ async function runTaskProviderSuite(params) {
         `queued=${queuedRes.code} killed=${killedRes.status}`
     );
 
+    // 9. cancelActiveRuns() during pre-CustomExecution gap increments cancelEpoch, cancels cleanly, and terminates late executeTask handle
+    const runFilesBeforeGap = fs.existsSync(runsDir) ? fs.readdirSync(runsDir).filter((f) => f.endsWith('.json') && f !== 'latest.json' && f !== 'workspace.json').length : 0;
+    taskMode = 'delay-before-custom';
+    const gapBuild = provider.runAgentBuild({ config: appConfig, forTesting: false, isTestTarget: false, waitIfBusy: true });
+    await new Promise((r) => setTimeout(r, 15));
+    await provider.cancelActiveRuns();
+    const gapRes = await gapBuild;
+    await new Promise((r) => setTimeout(r, 100));
+    const runFilesAfterGap = fs.existsSync(runsDir) ? fs.readdirSync(runsDir).filter((f) => f.endsWith('.json') && f !== 'latest.json' && f !== 'workspace.json').length : 0;
+    taskMode = 'pass';
+    check(
+        !gapRes.ok && gapRes.code === 'CANCELLED' && runFilesAfterGap === runFilesBeforeGap,
+        'taskProvider.cancelActiveRuns() during pre-CustomExecution gap cancels via cancelEpoch with zero phantom Runs/ record',
+        `code=${gapRes.code} before=${runFilesBeforeGap} after=${runFilesAfterGap}`
+    );
+
+    // 10. onRunAbort followed immediately by cancelActiveRuns() awaits the same killAndWait + session.finish cleanup cleanly
+    spawnBehavior = 'hang';
+    const abortRaceCtrl = new AbortController();
+    const abortRaceBuild = provider.runAgentBuild({ config: appConfig, forTesting: false, isTestTarget: false, waitIfBusy: true }, abortRaceCtrl.signal);
+    await new Promise((r) => setTimeout(r, 80));
+    abortRaceCtrl.abort();
+    await provider.cancelActiveRuns();
+    const abortRaceRes = await abortRaceBuild;
+    spawnBehavior = 'pass';
+    check(
+        abortRaceRes.ok && abortRaceRes.status === 'cancelled',
+        'taskProvider.cancelActiveRuns() immediately after signal abort awaits the same cleanup promise cleanly',
+        `status=${abortRaceRes.status}`
+    );
+
     cp.spawn = origSpawn;
     return results;
 }
@@ -613,6 +644,39 @@ async function runTestControllerSuite(params) {
     );
     noTestsController.dispose();
 
+    // 7. cancelActiveRuns() and AbortSignal during lazy discovery unblock BOTH listTests(signal) and runTestsForAgent(request, signal)
+    let releaseSlowDiscovery;
+    const slowController = new XCTestController(makeMemento({ buildTaskConfig: config }), ws, undefined, () => {});
+    slowController.setLanguageTests({
+        settled: Promise.resolve(),
+        active: () => true,
+        tests: () => new Promise((resolve) => { releaseSlowDiscovery = () => resolve(undefined); })
+    });
+    const cmdsBeforeSlow = spawnedCommands.length;
+    const listAbortCtrl = new AbortController();
+    const slowListAbortPromise = slowController.listTests(listAbortCtrl.signal);
+    await new Promise((r) => setTimeout(r, 25));
+    listAbortCtrl.abort();
+    const slowListAborted = await slowListAbortPromise;
+
+    const slowListCancelPromise = slowController.listTests();
+    const slowRunCancelPromise = slowController.runTestsForAgent({ config, targets: [], tests: [], exclude: [] });
+    await new Promise((r) => setTimeout(r, 25));
+    await slowController.cancelActiveRuns();
+    const slowListCancelled = await slowListCancelPromise;
+    const slowRunCancelled = await slowRunCancelPromise;
+    if (releaseSlowDiscovery) { releaseSlowDiscovery(); }
+    await new Promise((r) => setTimeout(r, 25));
+    check(
+        !slowListAborted.ok && slowListAborted.code === 'CANCELLED'
+            && !slowListCancelled.ok && slowListCancelled.code === 'CANCELLED'
+            && !slowRunCancelled.ok && slowRunCancelled.code === 'CANCELLED'
+            && spawnedCommands.length === cmdsBeforeSlow,
+        'XCTestController unblocks lazy discovery on signal abort and cancelActiveRuns() for both listTests() and runTestsForAgent() without starting a run',
+        `listAbort=${slowListAborted.code} listCancel=${slowListCancelled.code} runCancel=${slowRunCancelled.code}`
+    );
+    slowController.dispose();
+
     cp.spawn = origSpawn;
     return results;
 }
@@ -745,6 +809,8 @@ async function runExtensionSuite(params) {
     const disposable = { dispose() {} };
     const setContextCalls = [];
     const logs = [];
+    let pendingWarningCount = 0;
+    let resolvePendingWarning;
     const universal = (name) => new Proxy(function () {}, {
         get(target, prop) {
             if (prop === 'then') { return undefined; }
@@ -820,7 +886,13 @@ async function runExtensionSuite(params) {
             createTreeView: () => ({ dispose() {}, reveal: async () => {} }),
             registerTreeDataProvider: () => disposable,
             registerWebviewViewProvider: () => disposable,
-            showWarningMessage: async () => undefined,
+            showWarningMessage: async (msg) => {
+                if (typeof msg === 'string' && msg.includes('sensitive build setting')) {
+                    pendingWarningCount += 1;
+                    return new Promise((resolve) => { resolvePendingWarning = resolve; });
+                }
+                return undefined;
+            },
             showInformationMessage: async () => undefined,
             showErrorMessage: async () => undefined
         },
@@ -930,10 +1002,16 @@ async function runExtensionSuite(params) {
     const client = createSocketToolClient(live.socketPath);
     const statusRes = await client.callTool('status', {});
     const expectedFmt = materializedFormatConfigPath(ws, formatDir);
+    const { indexPathForWorkspace } = require(path.join(OUT, 'utils', 'destination.js'));
+    const expectedIndexPath = indexPathForWorkspace(ws);
     check(
-        statusRes.ok && statusRes.mode === 'window' && statusRes.swiftFormatConfigPath === expectedFmt,
-        `extension.ts status over real Unix socket returns mode:"window" and materialized swiftFormatConfigPath (isTrusted=${isTrusted})`,
-        `fmt=${statusRes.swiftFormatConfigPath}`
+        statusRes.ok && statusRes.mode === 'window'
+            && statusRes.projectFile === 'VSXcodeCheck.xcodeproj'
+            && statusRes.format === 'xcproj'
+            && statusRes.indexPath === expectedIndexPath
+            && statusRes.swiftFormatConfigPath === expectedFmt,
+        `extension.ts status over real Unix socket returns mode:"window", projectFile/format, workspace-keyed indexPath, and materialized swiftFormatConfigPath (isTrusted=${isTrusted})`,
+        `proj=${statusRes.projectFile} fmt=${statusRes.format} idxMatch=${statusRes.indexPath === expectedIndexPath}`
     );
 
     if (!isTrusted) {
@@ -972,6 +1050,32 @@ async function runExtensionSuite(params) {
         );
     }
 
+    if (isTrusted) {
+        // Leave a sensitive-setting confirmation modal in flight across deactivate() to prove deactivate() aborts & drains promptly
+        const inflightSensitive = client.callTool('set_build_setting', {
+            key: 'DEVELOPMENT_TEAM',
+            value: 'ZZZZZ99999'
+        });
+        const warnDeadline = Date.now() + 2000;
+        while (pendingWarningCount === 0 && Date.now() < warnDeadline) {
+            await new Promise((r) => setTimeout(r, 15));
+        }
+        const tDeact0 = Date.now();
+        await extension.deactivate();
+        const deactMs = Date.now() - tDeact0;
+        const inflightRes = await inflightSensitive;
+        if (resolvePendingWarning) { resolvePendingWarning('Allow'); }
+        const afterDeactivate = findLiveSocketForWorkspace(ws, { socketsDir });
+        check(
+            pendingWarningCount === 1 && deactMs < 2000
+                && !inflightRes.ok && inflightRes.code === 'SOCKET_DISCONNECTED'
+                && afterDeactivate === undefined,
+            'extension.ts deactivate() aborts in-flight socket modal request synchronously, drains cleanly, and removes discovery file',
+            `deact=${deactMs}ms code=${inflightRes.code}`
+        );
+        return results;
+    }
+
     await extension.deactivate();
     const afterDeactivate = findLiveSocketForWorkspace(ws, { socketsDir });
     check(
@@ -979,6 +1083,222 @@ async function runExtensionSuite(params) {
         `extension.ts deactivate() disposes socket server and removes discovery file (isTrusted=${isTrusted})`
     );
     return results;
+}
+
+// ── Pure-Node WindowBridge Suite (symlink keying, target-scheme, status, modal cancel) ──
+
+async function runWindowBridgeDirectChecks(tempRoot, report) {
+    const { createWindowToolBackend } = require(path.join(OUT, 'agent', 'windowBridge.js'));
+    const { startWorkspaceSocketServer, createSocketToolClient } = require(path.join(OUT, 'agent', 'socketBridge.js'));
+    const { indexPathForWorkspace, derivedDataPathForScheme } = require(path.join(OUT, 'utils', 'destination.js'));
+    const { startRun } = require(path.join(OUT, 'utils', 'runRecords.js'));
+
+    const isoRuns = path.join(tempRoot, 'wb-runs');
+    const isoIndex = path.join(tempRoot, 'wb-index');
+    const isoDerived = path.join(tempRoot, 'wb-derived');
+    const isoFormat = path.join(tempRoot, 'wb-format');
+    const isoSockets = path.join(tempRoot, 'wb-sockets');
+
+    // 1. Symlinked workspace: Index/, DerivedData/, Runs/, and headless fallback key on host.workspacePath (linkWs), not realWs
+    const realWs = path.join(tempRoot, 'wb-real-ws');
+    makeMacFixture(realWs, { includeTests: true });
+    // Add explicit KitScheme.xcscheme beside VSXcodeCheckMain.xcscheme (which lists VSXcodeCheckMain + VSXcodeCheckTests)
+    writeFile(
+        path.join(realWs, 'VSXcodeCheck.xcodeproj', 'xcshareddata', 'xcschemes', 'VSXcodeCheckMain.xcscheme'),
+        [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            '<Scheme LastUpgradeVersion="1600" version="1.7">',
+            '  <BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES">',
+            '    <BuildActionEntries>',
+            '      <BuildActionEntry buildForRunning="YES" buildForTesting="YES">',
+            '        <BuildableReference BlueprintName="VSXcodeCheckMain" ReferencedContainer="container:VSXcodeCheck.xcodeproj"/>',
+            '      </BuildActionEntry>',
+            '      <BuildActionEntry buildForTesting="YES">',
+            '        <BuildableReference BlueprintName="VSXcodeCheckTests" ReferencedContainer="container:VSXcodeCheck.xcodeproj"/>',
+            '      </BuildActionEntry>',
+            '    </BuildActionEntries>',
+            '  </BuildAction>',
+            '</Scheme>',
+            ''
+        ].join('\n')
+    );
+    writeFile(
+        path.join(realWs, 'VSXcodeCheck.xcodeproj', 'xcshareddata', 'xcschemes', 'KitScheme.xcscheme'),
+        [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            '<Scheme LastUpgradeVersion="1600" version="1.7">',
+            '  <BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES">',
+            '    <BuildActionEntries>',
+            '      <BuildActionEntry buildForRunning="YES">',
+            '        <BuildableReference BlueprintName="VSXcodeCheckKit" ReferencedContainer="container:VSXcodeCheck.xcodeproj"/>',
+            '      </BuildActionEntry>',
+            '    </BuildActionEntries>',
+            '  </BuildAction>',
+            '</Scheme>',
+            ''
+        ].join('\n')
+    );
+
+    const linkWs = path.join(tempRoot, 'wb-link-ws');
+    fs.symlinkSync(realWs, linkWs);
+
+    // Seed a Runs/ record and a warm ModuleCache under linkWs's workspaceKey
+    const runSession = startRun({
+        kind: 'build',
+        buildAction: 'build',
+        workspacePath: linkWs,
+        projectFile: 'VSXcodeCheck.xcodeproj',
+        schemeName: 'VSXcodeCheckMain',
+        targetName: 'VSXcodeCheckMain',
+        configuration: 'Debug',
+        destination: { type: 'mac', name: 'My Mac' },
+        devBundleId: false,
+        runsBase: isoRuns
+    });
+    const seededRec = await runSession.finish({ status: 'passed', exitCode: 0 });
+    const linkIndexPath = indexPathForWorkspace(linkWs, isoIndex);
+    const linkDerivedPath = derivedDataPathForScheme(linkWs, 'VSXcodeCheckMain', isoDerived);
+    writeFile(path.join(linkIndexPath, 'ModuleCache', 'abc', 'Dummy.pcm'), 'pcm');
+
+    let activeCfg = {
+        projectFile: 'VSXcodeCheck.xcodeproj',
+        schemeName: 'VSXcodeCheckMain',
+        targetName: 'VSXcodeCheckMain',
+        productName: 'VSXcodeCheckMain',
+        simulatorDevice: 'My Mac',
+        simulatorUdid: '',
+        destinationType: 'mac',
+        buildConfiguration: 'Debug'
+    };
+    const capturedBuildReqs = [];
+    let modalResolve = null;
+    let modalCalled = false;
+
+    const backend = createWindowToolBackend({
+        workspacePath: linkWs,
+        isTrusted: () => true,
+        getBuildConfig: () => activeCfg,
+        getLanguageStatus: () => ({
+            serving: false,
+            targetCount: 3,
+            swiftVersion: '6.4',
+            moduleCachePath: path.join(linkIndexPath, 'ModuleCache'),
+            productsRoot: path.join(linkIndexPath, 'DerivedData', 'Build', 'Products')
+        }),
+        runLspDiagnostics: async () => undefined,
+        getFormatInfo: () => ({ enabled: true, binaryPath: null, configPath: null, profileMode: 'global' }),
+        runBuild: async (req) => {
+            capturedBuildReqs.push(req);
+            return {
+                ok: true,
+                status: 'passed',
+                action: req.forTesting ? 'build-for-testing' : 'build',
+                scheme: req.config.schemeName,
+                target: req.config.targetName,
+                configuration: req.config.buildConfiguration || 'Debug',
+                destination: { type: 'mac', name: 'My Mac' },
+                durationMs: 1,
+                exitCode: 0,
+                errorCount: 0,
+                warningCount: 0,
+                errors: [],
+                warnings: [],
+                recordPath: seededRec.recordPath,
+                logPath: seededRec.logPath
+            };
+        },
+        listTests: async () => ({ ok: true, source: 'scan', targets: [], counts: { targets: 0, classes: 0, tests: 0 }, warnings: [] }),
+        runTests: async () => ({ ok: false, code: 'INTERNAL_ERROR', error: 'unused' }),
+        confirmSensitiveSetting: () => new Promise((resolve) => {
+            modalCalled = true;
+            modalResolve = resolve;
+        }),
+        applySelection: async (next) => { activeCfg = next; },
+        onProjectMutated: () => {},
+        storageOverrides: {
+            runsBaseDir: isoRuns,
+            indexBaseDir: isoIndex,
+            derivedDataBaseDir: isoDerived,
+            formatBaseDir: isoFormat
+        }
+    });
+
+    const symStatus = await backend.callTool('status', {});
+    report(
+        symStatus.ok
+            && symStatus.indexPath === linkIndexPath
+            && symStatus.derivedDataPath === linkDerivedPath
+            && symStatus.moduleCacheWarm === true
+            && symStatus.latestRuns?.byKind.build?.id === seededRec.id
+            && symStatus.languageServer?.moduleCachePath === path.join(symStatus.indexPath, 'ModuleCache'),
+        'symlinked workspace status aligns indexPath, derivedDataPath, moduleCacheWarm, and latestRuns with host.workspacePath',
+        `latest=${symStatus.latestRuns?.byKind.build?.id}`
+    );
+
+    // Headless fallback diagnostics sees linkWs's warm ModuleCache without touching realWs's Index key
+    const realIndexPath = indexPathForWorkspace(realWs, isoIndex);
+    const symFallbackDiag = await backend.callTool('diagnostics', { files: ['Kit/Kit.swift'], destination: 'mac' });
+    report(
+        symFallbackDiag.ok && symFallbackDiag.cacheState !== 'cold' && !fs.existsSync(realIndexPath),
+        'symlinked workspace headless diagnostics fallback reads/writes linkWs Index/<key> instead of diverging on realWs key',
+        `cacheState=${symFallbackDiag.ok ? symFallbackDiag.cacheState : symFallbackDiag.code}`
+    );
+
+    // 2. Window-mode build({ target }) selects the target's scheme rather than silently building baseConfig.schemeName
+    const kitBuild = await backend.callTool('build', { target: 'VSXcodeCheckKit' });
+    const testTargetBuild = await backend.callTool('build', { target: 'VSXcodeCheckTests', forTesting: true });
+    const missingTargetBuild = await backend.callTool('build', { target: 'NoSuchTarget' });
+    report(
+        kitBuild.ok && capturedBuildReqs[0]?.config.schemeName === 'KitScheme' && capturedBuildReqs[0]?.config.targetName === 'VSXcodeCheckKit'
+            && testTargetBuild.ok && capturedBuildReqs[1]?.config.schemeName === 'VSXcodeCheckMain' && capturedBuildReqs[1]?.config.targetName === 'VSXcodeCheckTests'
+            && !missingTargetBuild.ok && missingTargetBuild.code === 'TARGET_NOT_FOUND',
+        'window-mode build({ target }) resolves the target scheme (KitScheme), preserves active scheme when it contains target (VSXcodeCheckTests), and rejects unknown targets',
+        `kitScheme=${capturedBuildReqs[0]?.config.schemeName} testScheme=${capturedBuildReqs[1]?.config.schemeName}`
+    );
+
+    // 3. Multi-project & unconfigured status parity
+    const pbxSrc = fs.readFileSync(path.join(FIXTURES, 'pbxproj', 'explicit-app.txt'), 'utf8');
+    writeFile(path.join(realWs, 'Second.xcodeproj', 'project.pbxproj'), pbxSrc);
+    const secondaryStatus = await backend.callTool('status', { projectFile: 'Second.xcodeproj' });
+    const missingProjStatus = await backend.callTool('status', { projectFile: 'Missing.xcodeproj' });
+    const sameProjStatus = await backend.callTool('status', { projectFile: 'VSXcodeCheck.xcodeproj' });
+    report(
+        secondaryStatus.ok && secondaryStatus.projectFile === 'Second.xcodeproj' && secondaryStatus.format === 'pbxproj'
+            && secondaryStatus.scheme === undefined && secondaryStatus.derivedDataPath === undefined
+            && missingProjStatus.ok && missingProjStatus.projectFile === undefined && missingProjStatus.code === 'PROJECT_NOT_FOUND'
+            && sameProjStatus.ok && sameProjStatus.projectFile === 'VSXcodeCheck.xcodeproj' && sameProjStatus.scheme === 'VSXcodeCheckMain',
+        'handleStatus keeps projectFile, format, and active-config fields consistent across multi-project and missing projectFile queries',
+        `sec=${secondaryStatus.projectFile}/${secondaryStatus.format} missing=${missingProjStatus.code}`
+    );
+
+    // 4. socketServer.dispose() during a pending confirmSensitiveSetting modal returns promptly with zero disk mutation
+    const origXcprojText = fs.readFileSync(path.join(realWs, 'VSXcodeCheck.xcodeproj', 'project.xcproj'), 'utf8');
+    const modalSrv = await startWorkspaceSocketServer(linkWs, backend, { socketsDir: isoSockets });
+    const modalClient = createSocketToolClient(modalSrv.socketPath);
+    const sensitiveReq = modalClient.callTool('set_build_setting', {
+        projectFile: 'VSXcodeCheck.xcodeproj',
+        key: 'DEVELOPMENT_TEAM',
+        value: 'ABCDE12345'
+    });
+    const modalDeadline = Date.now() + 2000;
+    while (!modalCalled && Date.now() < modalDeadline) {
+        await new Promise((r) => setTimeout(r, 15));
+    }
+    const tDispose0 = Date.now();
+    await modalSrv.dispose();
+    const disposeMs = Date.now() - tDispose0;
+    const modalClientRes = await sensitiveReq;
+    // Simulate the user clicking Allow AFTER dispose() already cancelled the RPC
+    if (modalResolve) { modalResolve(true); }
+    await new Promise((r) => setTimeout(r, 40));
+    const afterXcprojText = fs.readFileSync(path.join(realWs, 'VSXcodeCheck.xcodeproj', 'project.xcproj'), 'utf8');
+    report(
+        modalCalled && disposeMs < 1500
+            && !modalClientRes.ok && modalClientRes.code === 'SOCKET_DISCONNECTED'
+            && afterXcprojText === origXcprojText,
+        'socketBridge.dispose() during pending confirmSensitiveSetting modal settles immediately without hanging and ignores late approval',
+        `dispose=${disposeMs}ms code=${modalClientRes.code}`
+    );
 }
 
 // ── Parent orchestrator ──────────────────────────────────────────────────────
@@ -1075,6 +1395,18 @@ async function main() {
         for (const r of runChildSuite('extension', { ws: wsExtMidDeactivate, socketsDir, formatDir, isTrusted: true, immediateDeactivate: true }, env)) {
             report(r.ok, r.label, r.detail);
         }
+
+        // Also run extension suite against a symlinked workspace folder path
+        const wsExtReal = path.join(tempRoot, 'ws-ext-real');
+        const wsExtLink = path.join(tempRoot, 'ws-ext-link');
+        makeMacFixture(wsExtReal);
+        fs.symlinkSync(wsExtReal, wsExtLink);
+        for (const r of runChildSuite('extension', { ws: wsExtLink, socketsDir, formatDir, isTrusted: true, immediateDeactivate: false }, env)) {
+            report(r.ok, `[symlink] ${r.label}`, r.detail);
+        }
+
+        console.log('\n── WindowBridge Direct Checks (Symlink Keying, Target-Scheme, Multi-Project Status & Modal Cancel) ──');
+        await runWindowBridgeDirectChecks(tempRoot, report);
     } finally {
         fs.rmSync(tempRoot, { recursive: true, force: true });
     }
