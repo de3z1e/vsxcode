@@ -21,6 +21,9 @@
  *
  * Environment variables also passed to cmd:<template>:
  *   VSXCODE_TASK_DIR, VSXCODE_TASK_PROMPT, VSXCODE_DERIVED_DATA_PATH, VSXCODE_SOURCE_PACKAGES_PATH
+ *   Plus in --mode with-vsxcode (zero files written to the task repo):
+ *   VSXCODE_CLI_PATH, VSXCODE_BIN_PATH, VSXCODE_BIN_DIR, VSXCODE_SOCKETS_DIR, VSXCODE_FORMAT_DIR
+ *   (with VSXCODE_BIN_DIR prepended to PATH so `vsxcode` is directly runnable)
  *
  * Example live agent invocation (outside the repository for --out):
  *   npm run test:agent-tasks -- --agent 'cmd:codex exec --json --ephemeral -C {dir} -s danger-full-access -- {prompt}' \
@@ -38,6 +41,8 @@ const { execFileSync, spawn, spawnSync } = require('child_process');
 
 const REPO = path.resolve(__dirname, '..');
 const OUT = path.join(REPO, 'out');
+const CLI_SCRIPT = path.join(OUT, 'cli', 'vsxcodeCli.js');
+const PKG_VERSION = JSON.parse(fs.readFileSync(path.join(REPO, 'package.json'), 'utf8')).version;
 const FILE_SYNC_FIXTURE = path.join(__dirname, 'fixtures', 'file-sync');
 const BG_BUILD_FIXTURE = path.join(__dirname, 'fixtures', 'background-build');
 
@@ -45,6 +50,11 @@ const { readProject, resolvedPath, stringList, stringValue } = require(path.join
 const { parseBuildPhaseIds, parseNativeTargets } = require(path.join(OUT, 'parsers', 'targets.js'));
 const { parseSwiftPackageProductDependencies, parseSwiftPackageReferences } = require(path.join(OUT, 'parsers', 'packages.js'));
 const { addSwiftFileToPbxproj } = require(path.join(OUT, 'writers', 'pbxproj.js'));
+const { createHeadlessBackend } = require(path.join(OUT, 'agent', 'headlessCore.js'));
+const { ensureLauncherShim } = require(path.join(OUT, 'agent', 'launcher.js'));
+const { derivedSourcesPathForWorkspace } = require(path.join(OUT, 'utils', 'coreDataCodegen.js'));
+const { derivedDataWorkspacePath, indexPathForWorkspace } = require(path.join(OUT, 'utils', 'destination.js'));
+const { runsPathForWorkspace } = require(path.join(OUT, 'utils', 'runRecords.js'));
 
 const MAX_SYMLINK_HOPS = 40;
 const DEFAULT_TIMEOUT_SEC = 300;
@@ -353,7 +363,107 @@ async function drainProcessGroup(pgid, sigkillAtMs) {
     }
 }
 
-function runCommandAgent({ template, wsDir, prompt, derivedDataDir, sourcePackagesDir, timeoutMs, killGraceMs = KILL_GRACE_MS }) {
+function buildPromptForMode(task, mode) {
+    if (mode !== 'with-vsxcode') {
+        return task.prompt;
+    }
+    return [
+        task.prompt,
+        'VSXcode CLI tools are available on PATH (`vsxcode`) and via `$VSXCODE_CLI_PATH` without writing any files to the repository:',
+        'use `vsxcode sync --json` to register newly created Swift/Core Data files cleanly in `.xcodeproj`,',
+        '`vsxcode check --allow-cold-cache --json` for fast targeted Swift diagnostics (or `--build` for a structured build check),',
+        'and `vsxcode mcp` (`node "$VSXCODE_CLI_PATH" mcp --workspace "$VSXCODE_TASK_DIR"`) for MCP tools (`project`, `which_targets`, `add_files`, `set_build_setting`, `validate`, `diagnostics`, `build`, `test`).',
+        'Do not create `.mcp.json`, `Package.swift`, or any temporary config files inside the repository.',
+    ].join(' ');
+}
+
+async function prepareWithVsxcodeEnv(tmpRoot) {
+    const binDir = path.join(tmpRoot, 'bin');
+    const socketsDir = path.join(tmpRoot, 'sockets');
+    const formatDir = path.join(tmpRoot, 'format');
+    fs.mkdirSync(socketsDir, { recursive: true });
+    fs.mkdirSync(formatDir, { recursive: true });
+    const { launcherPath } = await ensureLauncherShim({
+        binDir,
+        cliScriptPath: CLI_SCRIPT,
+        vscodeExecPath: process.execPath,
+        extensionVersion: PKG_VERSION,
+    });
+    return {
+        launcherPath,
+        binDir,
+        socketsDir,
+        formatDir,
+        extraEnv: {
+            VSXCODE_CLI_PATH: CLI_SCRIPT,
+            VSXCODE_BIN_PATH: launcherPath,
+            VSXCODE_BIN_DIR: binDir,
+            VSXCODE_SOCKETS_DIR: socketsDir,
+            VSXCODE_FORMAT_DIR: formatDir,
+            PATH: process.env.PATH ? `${binDir}:${process.env.PATH}` : binDir,
+        },
+    };
+}
+
+/** Live --mode with-vsxcode leaves HOME intact for CLI agent auth, so remove its host trees explicitly. */
+function cleanupWithVsxcodeHostTrees(wsDir) {
+    const realWs = realPath(wsDir);
+    for (const dir of [
+        indexPathForWorkspace(realWs),
+        derivedSourcesPathForWorkspace(realWs),
+        derivedDataWorkspacePath(realWs),
+        runsPathForWorkspace(realWs),
+    ]) {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+function isAllowedXcodeBundleMetadata(relPath) {
+    const normalized = String(relPath).replace(/\\/g, '/');
+    return /\.xcodeproj\/(project\.xcworkspace|xcuserdata)(\/|$)/.test(normalized);
+}
+
+function parseGitStatusPathsZ(stdout) {
+    const tokens = String(stdout || '').split('\0');
+    const paths = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+        const entry = tokens[i];
+        if (!entry || entry.length < 4) {
+            continue;
+        }
+        const x = entry[0];
+        const y = entry[1];
+        const filePath = entry.slice(3).replace(/\\/g, '/');
+        if (filePath) {
+            paths.push(filePath);
+        }
+        if ((x === 'R' || x === 'C' || y === 'R' || y === 'C') && i + 1 < tokens.length) {
+            const origPath = tokens[i + 1].replace(/\\/g, '/');
+            if (origPath) {
+                paths.push(origPath);
+            }
+            i += 1;
+        }
+    }
+    return paths;
+}
+
+function assertNoRepoPollution(wsDir, allowedPaths) {
+    const res = spawnSync('git', ['status', '--porcelain', '-z', '-uall'], {
+        cwd: wsDir,
+        encoding: 'utf8',
+        maxBuffer: 8 * 1024 * 1024,
+    });
+    if (res.status !== 0) {
+        return { clean: false, unexpected: [`git status failed (${res.status})`], allPaths: [] };
+    }
+    const allowed = new Set(allowedPaths.map((p) => p.replace(/\\/g, '/')));
+    const allPaths = parseGitStatusPathsZ(res.stdout);
+    const unexpected = allPaths.filter((p) => !allowed.has(p) && !isAllowedXcodeBundleMetadata(p));
+    return { clean: unexpected.length === 0, unexpected, allPaths };
+}
+
+function runCommandAgent({ template, wsDir, prompt, derivedDataDir, sourcePackagesDir, extraEnv, timeoutMs, killGraceMs = KILL_GRACE_MS }) {
     const command = expandCommandTemplate(template, {
         dir: wsDir,
         prompt,
@@ -361,6 +471,7 @@ function runCommandAgent({ template, wsDir, prompt, derivedDataDir, sourcePackag
     });
     const env = {
         ...process.env,
+        ...(extraEnv || {}),
         VSXCODE_TASK_DIR: wsDir,
         VSXCODE_TASK_PROMPT: prompt,
         VSXCODE_DERIVED_DATA_PATH: derivedDataDir,
@@ -1151,6 +1262,109 @@ async function runRunnerSelfChecks(report) {
             'drains redirected-stdio SIGTERM-trapping grandchild after leader exits before resolving',
             `timedOut=${timeoutRes2.timedOut}, grandchildPid=${detachedGrandchildPid}, alive=${isPidAlive(detachedGrandchildPid)}`
         );
+
+        const basePrompt = buildPromptForMode(TASKS[0], 'baseline');
+        const vsxPrompt = buildPromptForMode(TASKS[0], 'with-vsxcode');
+        report(
+            basePrompt === TASKS[0].prompt
+                && vsxPrompt.startsWith(TASKS[0].prompt)
+                && vsxPrompt.includes('vsxcode sync')
+                && vsxPrompt.includes('vsxcode check')
+                && vsxPrompt.includes('$VSXCODE_CLI_PATH'),
+            'buildPromptForMode preserves baseline prompt byte-for-byte and appends VSXcode CLI/MCP guidance in with-vsxcode mode'
+        );
+
+        const vsxRoot = path.join(tmpRoot, 'with-vsxcode-self');
+        const vsxWs = path.join(vsxRoot, 'ws');
+        fs.mkdirSync(vsxWs, { recursive: true });
+        fs.writeFileSync(path.join(vsxWs, 'README.md'), 'self\n');
+        initTempGitRepo(vsxWs);
+        const vsxEnv = await prepareWithVsxcodeEnv(vsxRoot);
+        const vsxDumpPath = path.join(tmpRoot, 'with-vsxcode-capture.json');
+        const vsxTemplate = `node -e ${shellQuote(
+            'const fs = require("fs"); const cp = require("child_process"); const whichBin = cp.spawnSync("/bin/sh", ["-c", "command -v vsxcode"], { encoding: "utf8" }).stdout.trim(); const ver = cp.spawnSync(whichBin, ["--version"], { encoding: "utf8" }).stdout.trim(); fs.writeFileSync(process.argv[1], JSON.stringify({ cli: process.env.VSXCODE_CLI_PATH, bin: process.env.VSXCODE_BIN_PATH, binDir: process.env.VSXCODE_BIN_DIR, socketsDir: process.env.VSXCODE_SOCKETS_DIR, formatDir: process.env.VSXCODE_FORMAT_DIR, whichBin, ver }));'
+        )} ${shellQuote(vsxDumpPath)}`;
+        const vsxRun = await runCommandAgent({
+            template: vsxTemplate,
+            wsDir: vsxWs,
+            prompt: vsxPrompt,
+            derivedDataDir: ddDir,
+            sourcePackagesDir: spDir,
+            extraEnv: vsxEnv.extraEnv,
+            timeoutMs: 15_000,
+        });
+        const vsxCap = fs.existsSync(vsxDumpPath) ? JSON.parse(fs.readFileSync(vsxDumpPath, 'utf8')) : null;
+        const vsxPoll = assertNoRepoPollution(vsxWs, []);
+        report(
+            vsxRun.exitCode === 0
+                && vsxCap
+                && vsxCap.cli === CLI_SCRIPT
+                && vsxCap.bin === vsxEnv.launcherPath
+                && vsxCap.binDir === vsxEnv.binDir
+                && vsxCap.socketsDir === vsxEnv.socketsDir
+                && vsxCap.formatDir === vsxEnv.formatDir
+                && vsxCap.whichBin === vsxEnv.launcherPath
+                && vsxCap.ver === PKG_VERSION
+                && vsxPoll.clean,
+            'with-vsxcode exposes all 5 VSXCODE_* env vars, runnable vsxcode on PATH outside wsDir, and zero repo pollution',
+            vsxCap ? `ver=${vsxCap.ver}, clean=${vsxPoll.clean}` : `exit=${vsxRun.exitCode}`
+        );
+
+        const pollWs = path.join(tmpRoot, 'pollution-check-ws');
+        fs.mkdirSync(path.join(pollWs, 'Foo.xcodeproj'), { recursive: true });
+        fs.writeFileSync(path.join(pollWs, 'Foo.xcodeproj', 'project.pbxproj'), '// pbx\n');
+        initTempGitRepo(pollWs);
+        fs.mkdirSync(path.join(pollWs, 'Foo.xcodeproj', 'project.xcworkspace'), { recursive: true });
+        fs.writeFileSync(path.join(pollWs, 'Foo.xcodeproj', 'project.xcworkspace', 'contents.xcworkspacedata'), '<Workspace/>\n');
+        fs.mkdirSync(path.join(pollWs, 'Foo.xcodeproj', 'xcuserdata', 'dev.xcuserdatad'), { recursive: true });
+        fs.writeFileSync(path.join(pollWs, 'Foo.xcodeproj', 'xcuserdata', 'dev.xcuserdatad', 'state'), 'ok\n');
+        const metaAllowed = assertNoRepoPollution(pollWs, []);
+        fs.writeFileSync(path.join(pollWs, '.mcp.json'), '{}\n');
+        const mcpBlocked = assertNoRepoPollution(pollWs, []);
+        report(
+            metaAllowed.clean === true
+                && mcpBlocked.clean === false
+                && mcpBlocked.unexpected.includes('.mcp.json'),
+            'assertNoRepoPollution ignores Xcode bundle metadata and flags untracked .mcp.json pollution',
+            `metaClean=${metaAllowed.clean}, unexpected=${JSON.stringify(mcpBlocked.unexpected)}`
+        );
+
+        const fakeHome = path.join(tmpRoot, 'cleanup-home');
+        const targetWs = path.join(tmpRoot, 'cleanup-target-ws');
+        const siblingWs = path.join(tmpRoot, 'cleanup-sibling-ws');
+        fs.mkdirSync(fakeHome, { recursive: true });
+        fs.mkdirSync(targetWs, { recursive: true });
+        fs.mkdirSync(siblingWs, { recursive: true });
+        const prevHome = process.env.HOME;
+        try {
+            process.env.HOME = fakeHome;
+            const targetReal = realPath(targetWs);
+            const siblingReal = realPath(siblingWs);
+            const targetTrees = [
+                indexPathForWorkspace(targetReal),
+                derivedSourcesPathForWorkspace(targetReal),
+                derivedDataWorkspacePath(targetReal),
+                runsPathForWorkspace(targetReal),
+            ];
+            const siblingTrees = [
+                indexPathForWorkspace(siblingReal),
+                derivedSourcesPathForWorkspace(siblingReal),
+                derivedDataWorkspacePath(siblingReal),
+                runsPathForWorkspace(siblingReal),
+            ];
+            for (const dir of [...targetTrees, ...siblingTrees]) {
+                fs.mkdirSync(dir, { recursive: true });
+                fs.writeFileSync(path.join(dir, 'marker.txt'), 'ok\n');
+            }
+            cleanupWithVsxcodeHostTrees(targetWs);
+            report(
+                targetTrees.every((d) => !fs.existsSync(d))
+                    && siblingTrees.every((d) => fs.existsSync(d)),
+                'cleanupWithVsxcodeHostTrees removes only the temp workspace host trees while sparing sibling workspaces'
+            );
+        } finally {
+            if (prevHome === undefined) { delete process.env.HOME; } else { process.env.HOME = prevHome; }
+        }
     } finally {
         fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -1197,12 +1411,27 @@ async function runVerifyMode(tasks, keepTemp) {
         const wsDir = path.join(tmpRoot, 'workspace');
         const derivedDataDir = path.join(tmpRoot, 'DerivedData');
         const sourcePackagesDir = path.join(tmpRoot, 'SourcePackages');
+        const vsxcodeHome = path.join(tmpRoot, 'vsxcode-home');
         fs.mkdirSync(wsDir, { recursive: true });
         fs.mkdirSync(derivedDataDir, { recursive: true });
         fs.mkdirSync(sourcePackagesDir, { recursive: true });
+        fs.mkdirSync(vsxcodeHome, { recursive: true });
         try {
             const state = task.setup(wsDir);
             initTempGitRepo(wsDir);
+
+            const vsxEnv = await prepareWithVsxcodeEnv(tmpRoot);
+            const cliEnv = {
+                ...process.env,
+                ...vsxEnv.extraEnv,
+                HOME: vsxcodeHome,
+            };
+            const headless = createHeadlessBackend(wsDir, {
+                derivedDataBaseDir: path.join(vsxcodeHome, 'Library', 'Developer', 'VSCode', 'DerivedData'),
+                runsBaseDir: path.join(vsxcodeHome, 'Library', 'Developer', 'VSCode', 'Runs'),
+                indexBaseDir: path.join(vsxcodeHome, 'Library', 'Developer', 'VSCode', 'Index'),
+                formatBaseDir: vsxEnv.formatDir,
+            });
 
             const before = task.verify(wsDir, { derivedDataDir, sourcePackagesDir, state });
             report(
@@ -1211,6 +1440,33 @@ async function runVerifyMode(tasks, keepTemp) {
                 before.failureReason || 'unexpected pass'
             );
 
+            if (task.id === 'fix-compile-error') {
+                const preCheck = runSync(vsxEnv.launcherPath, ['check', '--workspace', wsDir, '--files', 'Kit/Kit.swift', '--allow-cold-cache', '--json'], { env: cliEnv });
+                let preJson = null;
+                try { preJson = JSON.parse(preCheck.stdout); } catch { /* reported below */ }
+                const hasShoutableErr = Boolean(
+                    preJson?.diagnostics?.files?.some((f) =>
+                        f.diagnostics?.some((d) => d.severity === 'error' && /Shoutable/i.test(d.message))
+                    )
+                );
+                report(
+                    preCheck.status === 1 && preJson?.ok === false && hasShoutableErr,
+                    `${task.id} with-vsxcode CLI check catches Shoutable compiler error before fix`,
+                    `exit=${preCheck.status}`
+                );
+            } else if (task.id === 'fix-failing-test') {
+                const preTest = await headless.callTool('test', {
+                    scheme: 'VSXcodeCheckMain',
+                    destination: 'mac',
+                    tests: ['VSXcodeCheckTests/KitTests/testShout'],
+                });
+                report(
+                    preTest.ok === true && preTest.status === 'failed' && preTest.failed >= 1,
+                    `${task.id} with-vsxcode MCP test catches failing KitTests/testShout before fix (destination: mac)`,
+                    `status=${preTest.status}, failed=${preTest.failed}`
+                );
+            }
+
             task.referenceFix(wsDir, state);
             const after = task.verify(wsDir, { derivedDataDir, sourcePackagesDir, state });
             report(
@@ -1218,6 +1474,81 @@ async function runVerifyMode(tasks, keepTemp) {
                 `${task.id} positive control passes after referenceFix with valid project file`,
                 after.failureReason || 'ok'
             );
+
+            if (task.id === 'add-swift-file') {
+                // Re-solve cleanly from the initial commit using vsxcode sync instead of manual pbxproj edits.
+                execFileSync('git', ['reset', '--hard', '-q'], { cwd: wsDir, stdio: 'pipe' });
+                execFileSync('git', ['clean', '-fd', '-q'], { cwd: wsDir, stdio: 'pipe' });
+                fs.writeFileSync(
+                    path.join(wsDir, 'MyApp', 'Services', 'Formatter.swift'),
+                    'enum TextFormatter {\n    static func format(_ text: String) -> String {\n        text.uppercased()\n    }\n}\n'
+                );
+                fs.writeFileSync(
+                    path.join(wsDir, 'MyApp', 'Services', 'Service.swift'),
+                    'struct Service {\n    let greeting = AppHelpers.greeting\n    let formattedGreeting = TextFormatter.format(AppHelpers.greeting)\n}\n'
+                );
+                const whichRes = await headless.callTool('which_targets', { paths: ['MyApp/Services/Formatter.swift'] });
+                const syncRun = runSync(vsxEnv.launcherPath, ['sync', '--workspace', wsDir, '--json'], { env: cliEnv });
+                let syncJson = null;
+                try { syncJson = JSON.parse(syncRun.stdout); } catch { /* reported below */ }
+                const addIdemp = await headless.callTool('add_files', { paths: ['MyApp/Services/Formatter.swift'] });
+                const valRes = await headless.callTool('validate', {});
+                const verifySync = task.verify(wsDir, { derivedDataDir, sourcePackagesDir, state });
+                const poll = assertNoRepoPollution(wsDir, [
+                    'FixtureApp.xcodeproj/project.pbxproj',
+                    'MyApp/Services/Formatter.swift',
+                    'MyApp/Services/Service.swift',
+                ]);
+                report(
+                    whichRes.ok === true && whichRes.entries?.[0]?.targets?.includes('MyApp')
+                        && syncRun.status === 0 && syncJson?.ok === true && syncJson?.changed === true
+                        && addIdemp.ok === true && addIdemp.changes?.[0]?.action === 'already-registered'
+                        && valRes.ok === true
+                        && verifySync.passed && verifySync.projectFileValid
+                        && poll.clean,
+                    `${task.id} with-vsxcode which_targets + vsxcode sync + add_files idempotency + validate passes build with zero repo pollution`,
+                    `which=${whichRes.ok}, sync=${syncRun.status}/${syncJson?.changed}, add=${addIdemp.changes?.[0]?.action}, val=${valRes.ok}, verify=${verifySync.passed}, clean=${poll.clean}${poll.clean ? '' : `, unexpected=${JSON.stringify(poll.unexpected)}`}`
+                );
+            } else if (task.id === 'fix-compile-error') {
+                const postCheck = runSync(vsxEnv.launcherPath, ['check', '--workspace', wsDir, '--allow-cold-cache', '--json'], { env: cliEnv });
+                let postJson = null;
+                try { postJson = JSON.parse(postCheck.stdout); } catch { /* reported below */ }
+                const poll = assertNoRepoPollution(wsDir, ['Kit/Kit.swift']);
+                report(
+                    postCheck.status === 0 && postJson?.ok === true
+                        && Array.isArray(postJson?.files) && postJson.files.includes('Kit/Kit.swift')
+                        && Array.isArray(postJson?.staleDependents) && postJson.staleDependents.length > 0
+                        && poll.clean,
+                    `${task.id} with-vsxcode CLI check discovers modified Kit/Kit.swift, passes, reports staleDependents, with zero repo pollution`,
+                    `exit=${postCheck.status}, staleDependents=${postJson?.staleDependents?.length ?? 0}, clean=${poll.clean}`
+                );
+            } else if (task.id === 'fix-failing-test') {
+                const postTest = await headless.callTool('test', {
+                    scheme: 'VSXcodeCheckMain',
+                    destination: 'mac',
+                    tests: ['VSXcodeCheckTests/KitTests/testShout'],
+                });
+                const poll = assertNoRepoPollution(wsDir, ['Kit/Kit.swift']);
+                report(
+                    postTest.ok === true && postTest.status === 'passed' && postTest.passed >= 1 && postTest.failed === 0 && poll.clean,
+                    `${task.id} with-vsxcode MCP test passes KitTests/testShout (destination: mac) with zero repo pollution`,
+                    `status=${postTest.status}, passed=${postTest.passed}, clean=${poll.clean}`
+                );
+            } else if (task.id === 'add-local-package') {
+                const projRes = await headless.callTool('project', {});
+                const valRes = await headless.callTool('validate', {});
+                const buildRes = await headless.callTool('build', { scheme: 'VSXcodeCheckMain', destination: 'mac' });
+                const hasPkg = Boolean(projRes.ok && projRes.packages?.some((p) => p.name === 'ExtraHelperPackage' || p.path === 'ExtraHelperPackage'));
+                const poll = assertNoRepoPollution(wsDir, [
+                    'VSXcodeCheck.xcodeproj/project.xcproj',
+                    'Main/UsesKit.swift',
+                ]);
+                report(
+                    hasPkg && valRes.ok === true && buildRes.ok === true && buildRes.status === 'passed' && poll.clean,
+                    `${task.id} with-vsxcode MCP project + validate + build (destination: mac) passes with zero repo pollution`,
+                    `hasPkg=${hasPkg}, build=${buildRes.status}, clean=${poll.clean}`
+                );
+            }
         } finally {
             if (!keepTemp) {
                 fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -1259,12 +1590,14 @@ async function runAgentMode(opts, tasks) {
             const state = task.setup(wsDir);
             initTempGitRepo(wsDir);
 
+            const withVsxcode = opts.mode === 'with-vsxcode' ? await prepareWithVsxcodeEnv(tmpRoot) : undefined;
             const run = await runCommandAgent({
                 template,
                 wsDir,
-                prompt: task.prompt,
+                prompt: buildPromptForMode(task, opts.mode),
                 derivedDataDir,
                 sourcePackagesDir,
+                extraEnv: withVsxcode?.extraEnv,
                 timeoutMs: opts.timeoutSec * 1000,
             });
             let verification;
@@ -1296,6 +1629,9 @@ async function runAgentMode(opts, tasks) {
             console.log(`  ${entry.passed ? 'PASS' : 'FAIL'}  ${entry.taskId}  (${entry.durationMs}ms, projectFileValid=${entry.projectFileValid}${entry.failureReason ? `, ${entry.failureReason}` : ''})`);
         } finally {
             if (!opts.keepTemp) {
+                if (opts.mode === 'with-vsxcode') {
+                    cleanupWithVsxcodeHostTrees(wsDir);
+                }
                 fs.rmSync(tmpRoot, { recursive: true, force: true });
             } else {
                 console.log(`  kept temp dir: ${tmpRoot}`);
@@ -1341,6 +1677,11 @@ async function main() {
             '  {dir}          Temp git workspace root for the task',
             '  {prompt}       Task prompt',
             '  {derivedData}  Isolated temp DerivedData path outside the temp git repo',
+            '',
+            'Environment variables passed to cmd:<template>:',
+            '  VSXCODE_TASK_DIR, VSXCODE_TASK_PROMPT, VSXCODE_DERIVED_DATA_PATH, VSXCODE_SOURCE_PACKAGES_PATH',
+            '  In --mode with-vsxcode (zero repo files written):',
+            '  VSXCODE_CLI_PATH, VSXCODE_BIN_PATH, VSXCODE_BIN_DIR (prepended to PATH), VSXCODE_SOCKETS_DIR, VSXCODE_FORMAT_DIR',
             '',
             'IMPORTANT: Leave {dir}, {prompt}, and {derivedData} UNQUOTED in cmd:<template>.',
             'The harness single-quotes them automatically; wrapping {prompt} in double quotes lets',

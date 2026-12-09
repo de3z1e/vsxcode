@@ -8,6 +8,40 @@ You are working in a workspace where the **VSXcode** VS Code extension is instal
 
 ---
 
+## Native VSXcode MCP tools & `vsxcode` CLI (start here)
+
+When VSXcode is connected as an MCP server (auto-registered for VS Code Copilot and Cursor; wired via **Connect AI Agent** ✨ for Claude Code `--scope local` and Codex CLI without writing repo files) or when the upgrade-proof launcher shim `~/Library/Developer/VSCode/bin/vsxcode` is available in your shell, **prefer these structured tools over raw `xcodebuild` / manual `.pbxproj` / `.xcproj` edits**:
+
+### MCP tools (10 tools — live VS Code window with seamless headless fallback)
+
+Calls route automatically to the open VS Code window for the workspace (sharing its warm `sourcekit-lsp` index, active scheme/destination/configuration selection, visible Terminal/Testing output, and `UserActivity` coordination) and fall back transparently to pure-Node headless execution when VS Code is closed.
+
+| Tool | Purpose |
+|---|---|
+| `status` | Active project/scheme/target/configuration/destination, live vs. headless mode, warm SourceKit-LSP readiness, latest run summary, and `swiftFormatConfigPath` (materialized effective `swift-format` JSON) |
+| `project` | Inspect `.xcodeproj` (`project.pbxproj` or `project.xcproj`): targets, folders, synchronized folders, local/remote Swift packages, test targets, schemes, configurations, and evaluated build settings |
+| `diagnostics` | Fast Swift diagnostics for specified files (warm `sourcekit-lsp` when VS Code is open, else `swiftc -typecheck`), plus `staleDependents` warnings when cross-target APIs change |
+| `build` | Run `build` or `build-for-testing` into workspace-isolated DerivedData with structured compiler diagnostics and a `Runs/` record (`waitIfBusy: true` coordinates cleanly with user builds) |
+| `test` | `action: "list"` discovers XCTest and Swift Testing IDs; `action: "run"` (default) runs all or targeted test IDs with structured per-test pass/fail/skip verdicts |
+| `select` | Switch active `projectFile`, `scheme`, `configuration`, or `destination` (`mac`, `simulator`, `device`, name, or UDID) in an open VS Code window (returns `HEADLESS_UNSUPPORTED` when VS Code is closed) |
+| `which_targets` | Map file paths to owning Xcode targets (union of explicit `PBXSourcesBuildPhase` entries, synchronized folders with membership exceptions, and target folders) |
+| `add_files` | Register `.swift` files and `.xcdatamodeld` bundles cleanly in `project.pbxproj` or `project.xcproj` (skips synchronized folders, pre-validates with `plutil` / `xcprojformatter` before writing, refuses duplicate cross-target registration) |
+| `set_build_setting` | Safely update a build setting across one or all configurations in both project formats (pre-validated; sensitive signing/team/entitlements/sandbox keys require live human confirmation and are refused headlessly) |
+| `validate` | Fast offline syntax/format check (`plutil -lint -` / `xcprojformatter`), plus optional `checkXcodebuild: true` (`xcodebuild -list -json`) |
+
+- **Workspace trust:** In an untrusted VS Code window, read-only tools (`status`, `project`, `which_targets`, `validate`, `test` `action: "list"`) succeed while mutating or executing tools return `WORKSPACE_UNTRUSTED` until the user trusts the workspace.
+- **Coexistence with Xcode 27 `xcrun mcpbridge`:** VSXcode MCP owns the VS Code-native live session, worktree-isolated DerivedData, `Runs/` records, warm `sourcekit-lsp` + `staleDependents`, and safe dual-format project operations. If Xcode 27's native `xcrun mcpbridge` is also enabled, the two servers complement each other (e.g., use Xcode's bridge for SwiftUI previews or Apple documentation search).
+
+### `vsxcode` CLI (`~/Library/Developer/VSCode/bin/vsxcode`)
+
+For terminal workflows, hooks (such as Claude Code's `PostToolUse` hook in `~/.claude/settings.json`), or agents without MCP:
+
+- `vsxcode sync [--workspace <dir>] [--project <bundle>] [--prune-missing] [--json]` — Sync newly added (and optionally deleted) `.swift` files and `.xcdatamodeld` bundles into `.xcodeproj` using the exact same dual-format engine as VSXcode's file watchers.
+- `vsxcode check [--workspace <dir>] [--files <path>...] [--allow-cold-cache] [--lint] [--format] [--build] [--json]` — Check modified Swift files (via `git status` when `--files` is omitted) with optional `swift-format` formatting/linting, fast diagnostics, and optional build verification. Exit codes: `0` pass, `1` Swift compiler / lint / format error, `2` operational / trust / cold-cache error (`--allow-cold-cache` warms a cold headless module cache once).
+- `vsxcode mcp [--workspace <dir>]` — Start the stdio MCP server routed to `<dir>` (or current working directory).
+
+---
+
 ## What the extension already does — do NOT duplicate
 
 The extension activates on `workspaceContains:**/*.pbxproj`, `workspaceContains:**/project.xcproj` or `onDebug`. An Xcode project keeps its structure in one definition file inside the `.xcodeproj` bundle: `project.pbxproj`, or `project.xcproj` for a project in Xcode 27.2's JSON format (Xcode 27 or later opens it). Everything below applies to either; "the project file" means whichever one the bundle holds. Once active in a workspace that contains an Xcode project, the following happen automatically. **If you find yourself about to do any of these manually, stop — the extension already handles it.**
@@ -134,7 +168,9 @@ User-facing commands (palette and programmatic):
 | `vsxcode.sidebar.buildAndRun` | Build & run with debugger (same as `Cmd+R`) |
 | `vsxcode.sidebar.refresh` | Refresh sidebar UI |
 | `vsxcode.sidebar.cleanDerivedData` | Delete this workspace's current scheme DerivedData tree, all schemes' for this workspace, saved Run Records (`Clean Run Records`), confirmed legacy shared DerivedData folders (if any), or the editor's own build folder and index, whichever is picked, after confirmation; refuses while a build/test/debug is active |
-| `vsxcode.copyFailureContext` | Copy structured Markdown context for the workspace's latest failure (or latest run if resolved) from Run Records to the clipboard — ready to paste into an AI agent chat |
+| `vsxcode.connectAgent` | Open the **Connect AI Agent** picker (✨ title-bar button) to view Copilot/Cursor auto-registration status, register VSXcode MCP for Claude Code (`--scope local`) or Codex CLI, copy user-level `~/.cursor/mcp.json` / `~/.claude/settings.json` hook snippets or `vsxcode check --json`, inspect read-only Xcode 27 `xcrun mcpbridge` status, or copy failure context / legacy prompt — writing zero files to the repository |
+| `vsxcode.copyFailureContext` | Copy structured Markdown context for the workspace's latest failure (or latest run if resolved) from Run Records to the clipboard — ready to paste into an AI agent chat (also in the Xcode Build sidebar's `...` overflow menu) |
+| `vsxcode.sidebar.copyAgentPrompt` | Copy the one-line legacy prompt linking this guide (`docs/AGENT_README.md`) to the clipboard (in the Xcode Build sidebar's `...` overflow menu) |
 
 Invoke programmatically with:
 ```ts
@@ -220,18 +256,19 @@ Before doing one of these manually, check the table:
 
 | You want to… | Use this instead of raw shell |
 |---|---|
-| Build the app | Run task `xcode-build` / `build` (or `Cmd+Shift+B`) |
+| Inspect targets, packages, schemes, or build settings | Call MCP `project` (or `which_targets` for file ownership) |
+| Get fast Swift diagnostics on edited files | Call MCP `diagnostics` or run `vsxcode check --json` (uses live `sourcekit-lsp` when VS Code is open, plus `staleDependents`) |
+| Build the app | Call MCP `build` (or `vsxcode check --build`), or run task `xcode-build` / `build` (`Cmd+Shift+B`) |
 | Build, install, and run | Run command `vsxcode.sidebar.buildAndRun` (or `Cmd+R` / `F5`) |
 | See the app's `print()` / stdout output | Open `byKind.launch.recordPath` from `~/Library/Developer/VSCode/Runs/<workspaceKey>/latest.json` for `launch.tailLines` (or `byKind.launch.logPath` for the full stream), or tell the user to check the shared task terminal (Debug Console on macOS); don't run `log stream` or `simctl spawn … log` by hand |
-| Inspect the latest build or test failure | Read `~/Library/Developer/VSCode/Runs/<workspaceKey>/latest.json` and the `<runId>.json` it points to, or suggest the user run `vsxcode.copyFailureContext` |
-| Run tests | Use the Testing sidebar (or task `xcode-build` / `test`) |
-| Switch simulator/device | Run command `vsxcode.sidebar.selectSimulator` |
-| Switch scheme | Run command `vsxcode.sidebar.changeScheme` |
+| Inspect the latest build or test failure | Call MCP `status`, read `~/Library/Developer/VSCode/Runs/<workspaceKey>/latest.json` and the `<runId>.json` it points to, or suggest the user run `vsxcode.copyFailureContext` |
+| Run tests | Call MCP `test` (`action: "list"` / `action: "run"`), or use the Testing sidebar (task `xcode-build` / `test`) |
+| Switch simulator/device, scheme, or build configuration | Call MCP `select` (when VS Code is open), or run `vsxcode.sidebar.selectSimulator` / `changeScheme` / `changeBuildConfiguration` |
 | Update Package.swift to reflect a project-file change | Do nothing — with file-based language support the watcher regenerates the generated manifest automatically (one without the header is the user's own, and VSXcode never changes it unasked); otherwise there is no generated manifest, and the build graph refreshes by itself |
-| Add a Swift file to a target | Just create the file in the right directory — the project file is updated automatically |
-| Add or remove a Core Data model | Just create or delete the `.xcdatamodeld` bundle — the project file (all five pbxproj structures, or the JSON `version-group`) is updated automatically |
-| Check an edit to `project.xcproj` | `xcrun xcprojformatter --update <project>.xcodeproj`, then `xcodebuild -list -project <project>.xcodeproj` (see [Editing the project file](#editing-the-project-file)) |
-| Format Swift code | Save the file (format-on-save) or invoke "Format Document" |
+| Add a Swift file or Core Data model to a target | Call MCP `add_files` or run `vsxcode sync` (when VS Code is open, creating the file in the target folder also syncs automatically; synchronized folders need no entry) |
+| Change a non-sensitive build setting | Call MCP `set_build_setting` (works on both `.pbxproj` and `.xcproj`, pre-validated before write) |
+| Check an edit to `.pbxproj` or `project.xcproj` | Call MCP `validate` (runs `plutil` / `xcprojformatter`, plus optional `checkXcodebuild: true`), or run `xcrun xcprojformatter --update <project>.xcodeproj` then `xcodebuild -list -project <project>.xcodeproj` (see [Editing the project file](#editing-the-project-file)) |
+| Format or lint Swift code | Run `vsxcode check --format --lint` (uses the workspace's effective config exposed in `status.swiftFormatConfigPath`), or save the file / invoke "Format Document" |
 | Configure swift-format rules | Open the **Code Format** sidebar panel |
 | Refresh SourceKit-LSP after Xcode version switch | Reload the window. With file-based language support, run command `vsxcode.createFromXcodeproj` instead, to regenerate Package.swift and the SourceKit-LSP arguments (only where `Package.swift` carries the header) |
 | Language server misbehaves (stale or missing diagnostics) | Run command `vsxcode.restartLanguageServer` |
@@ -263,4 +300,4 @@ Before doing one of these manually, check the table:
 
 ## Version
 
-This document describes VSXcode v4.1.0. Behavior is stable across patch versions; if a fundamental capability changes, this file will be updated.
+This document describes VSXcode v4.2.0. Behavior is stable across patch versions; if a fundamental capability changes, this file will be updated.

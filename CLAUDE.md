@@ -112,9 +112,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   package is checked too. **Re-run after every Xcode upgrade.** The full description is in
   `scripts/xcode-arguments-check.js`.
 - `npm run test:package` — Check that the `.vsix` carries the runtime dependencies and nothing else from
-  `node_modules`, and that the language client loads from the extracted package. It builds the package itself, or
-  checks the one `-- --vsix <file>` names; `npm run release` runs it on the file it publishes. Run it after adding,
-  removing or updating a dependency. Needs no Xcode. The full description is in `scripts/package-check.js`.
+  `node_modules`, that `out/cli/vsxcodeCli.js --version` runs in plain Node without `vscode`, and that the language
+  client loads from the extracted package. It builds the package itself, or checks the one `-- --vsix <file>` names;
+  `npm run release` runs it on the file it publishes. Run it after adding, removing or updating a dependency. Needs no
+  Xcode. The full description is in `scripts/package-check.js`.
 - `npm run test:editor` — Check what the extension does in a real VS Code window: an isolated VS Code with the Swift
   extension and LLDB DAP, on a temp copy of the check's own project (`scripts/fixtures/background-build/`), one window
   for the whole run whose scenarios are reloads, driven by the helper in `scripts/editor-check/helper`. By default the
@@ -175,14 +176,43 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   paused-at-crash launches, cleared-failure fallback, stale `recordPath` fallback, `build`/`test`/`launch` formatting
   including compile-failing test `buildErrors` and sanitized `- Crash:` lines, backtick fence safety, and UTF-8 8 KB
   truncation). Needs no Xcode. The full description is in `scripts/failure-context-check.js`.
+- `npm run test:agent-project-ops` — Check pure-Node sync core (`src/sync/*Core.ts`), OpenStep-tokenized
+  `updateBuildSetting` (`src/writers/pbxproj.ts` + `locateDictionaryKey`), and safe dual-format project operations
+  (`src/agent/projectOps.ts`: `inspectProject`, `whichTargets`, `addProjectFiles`, `syncProjectFiles`,
+  `setProjectBuildSetting`, `validateProject`, sensitive-key and workspace-escape refusals, pre-validation before
+  writing). Requires Xcode 27.2+ (`xcprojformatter`) for the JSON format cases. The full description is in
+  `scripts/agent-project-ops-check.js`.
+- `npm run test:agent-mcp` — Check the zero-dep stdio MCP server (`src/agent/mcpProtocol.ts`), 10-tool schema &
+  error contracts (`src/agent/tools.ts`), 104-byte Unix-socket bridge with stale-PID sweep and pre-request fallback
+  (`src/agent/socketBridge.ts`), and pure-Node headless core (`src/agent/headlessCore.ts`: warm/cold `diagnostics`
+  with `staleDependents`, isolated `build` and `test` writing `Runs/` records). Requires Xcode 27.2+ for live
+  headless build/test/diagnostics cases. The full description is in `scripts/agent-mcp-check.js`.
+- `npm run test:agent-window-bridge` — Check the live VS Code window bridge (`src/agent/windowBridge.ts`,
+  `lspDiagnostics.ts`, `formatConfig.ts`), `XcodeBuildTaskProvider.runAgentBuild`, `XCTestController.listTests` &
+  `runTestsForAgent`, serialized `SwiftFormatProvider` config materialization across all 7 hooks, and compiled
+  `extension.ts` live Unix socket, `select`, `isTrusted` enforcement, and `deactivate()` cleanup under isolated
+  temp directories. Needs no Xcode. The full description is in `scripts/agent-window-bridge-check.js`.
+- `npm run test:agent-cli` — Check the upgrade-proof POSIX launcher shim (`src/agent/launcher.ts`: Node >=22 probe
+  and `ELECTRON_RUN_AS_NODE=1` fallback, atomic `0755` writes) and standalone `vsxcode` CLI (`src/cli/vsxcodeCli.ts`:
+  `mcp`, `sync`, `check` with `--format`, `--lint`, `--build`, `--allow-cold-cache`, NFC/NFD-safe git `-z -uall`
+  discovery, live socket routing, and `SIGINT`/`SIGTERM` exit codes) under isolated temp `HOME`/env dirs. Requires
+  Xcode 27.2+ for live diagnostics/build cases. The full description is in `scripts/agent-cli-check.js`.
+- `npm run test:connect-agent` — Check `package.json` Copilot `mcpServerDefinitionProviders` (zero duplicate
+  `languageModelTools`), `vsxcode.connectAgent` sidebar/commandPalette contributions, `src/agent/connectAgentCommands.ts`
+  (POSIX quoting, live `/bin/sh` `PostToolUse` hook `0→0`/`1→2`/`2→0` exit mapping, `findAgentCliBinary`,
+  `parseXcodeMcpStatus`), `src/agent/cursorMcp.ts` (Proxy-resistant detection, lifecycle races, `isRegistered`),
+  isolated `out/extension.js` non-Xcode zero-subprocess activation and late `.xcodeproj` refresh, and
+  `src/agent/connectAgent.ts` QuickPick trust/fallback behavior with zero repo writes. Needs no Xcode. The full
+  description is in `scripts/connect-agent-check.js`.
 - `npm run test:agent-tasks` — Reproducible zero-telemetry evaluation harness (`scripts/agent-tasks-check.js`) over
   4 dynamic Xcode tasks (`add-swift-file` on `project.pbxproj`, `fix-compile-error`, `fix-failing-test`, and
   `add-local-package` on `project.xcproj`). Default `--verify` mode runs offline runner self-checks (symlink-safe
   inside-repo `--out` refusal, quoted-placeholder rejection in `cmd:<template>`, JSON/JSONL token parsing, single-pass
-  placeholder + env var expansion, and detached process-group `--timeout` `SIGTERM`→`SIGKILL` cleanup) plus
-  deterministic negative and reference-fix positive controls for all 4 tasks with isolated temp
-  DerivedData/SourcePackages (requires Xcode 27.2+ with `xcprojformatter`). Also supports `--agent cmd:<template>
-  [--mode baseline|with-vsxcode] [--out <outside-repo.json>] [--timeout <sec>]` for benchmarking headless CLI agents.
+  placeholder + env var expansion, `with-vsxcode` prompt/env/`PATH` wiring, host-tree cleanup, repo-pollution guard,
+  and detached process-group `--timeout` `SIGTERM`→`SIGKILL` cleanup) plus deterministic negative, `referenceFix`
+  positive, and `with-vsxcode` CLI/MCP controls across all 4 tasks with isolated temp DerivedData/SourcePackages/HOME
+  (requires Xcode 27.2+ with `xcprojformatter`). Also supports `--agent cmd:<template> [--mode baseline|with-vsxcode]
+  [--out <outside-repo.json>] [--timeout <sec>]` for benchmarking headless CLI agents.
 
 No test framework or linter is configured; the checks are plain Node scripts.
 
@@ -244,6 +274,7 @@ Each subsystem's design note (its rules, measurements, known limits and the chec
 - Xcode's own arguments: `xcode-arguments.md`
 - The Testing view: `testing-view.md`
 - Run records, debugger crash capture & Copy Failure Context: `run-records.md`
+- Native AI agent tools (MCP server, socket bridge, `vsxcode` CLI, Copilot/Cursor registration, Connect Agent): `agent-tools.md`
 
 - **Package mode is deprecated and frozen (since 4.0.0)**: fix its bugs and keep its checks passing, but don't extend it. A new feature's plan says that package mode keeps its current behaviour instead of designing an equivalent there. New features may require Xcode 27 or later, gated by the selected Xcode's version as `resultStreamMeasured` does. What users and agents read (README, `docs/AGENT_README.md`, notices, tooltips, log lines) calls it **file-based language support**, marked deprecated in the docs: the generated `Package.swift`, its settings block, the Core Data classes wired into the manifest, and the Swift extension's server on that package. The default is described without a name of its own; where a line must say which one it is, "language support from VSXcode's own server" (`FILE_BASED_SUPPORT` and `OWN_SERVER_SUPPORT` in `utils/languageMode.ts`). The internal names (`package`, `in-memory`) stay in code, the checks, the rules notes and this file
 - **Build settings inheritance**: Debug/Release configs merge with project-level defaults via `mergeWithInherited`, respecting `$(inherited)`. Settings are read from the project index, so a configuration's other keys (a `baseConfigurationReference` on an `.xcconfig`-backed one, say) don't matter, but the `.xcconfig` file's own contents are never read. `raw` holds plist lists as lists; the generator presents a list to a scalar row as `(a, b)`, which no row value matches
@@ -254,7 +285,7 @@ Each subsystem's design note (its rules, measurements, known limits and the chec
 - **swift-format**: Auto-detects binary, discovers workspace/project config files, format-on-save via DocumentFormattingEditProvider, webview UI for rule configuration in sidebar
 - **XCTest and Swift Testing integration**: the Testing view lists every test SourceKit-LSP finds in the test targets (in-memory mode; Swift Testing with Xcode 27.2+; package mode scans the targets' folders), under target nodes whose ids `-only-testing:` takes; runs via xcodebuild, reads each test's result as it ends from xcodebuild's result stream (simulator and Mac, Xcode 27.2+) beside XCTest's console lines, xccov code coverage
 - **Diff view**: Shows current vs generated Package.swift before overwriting
-- **Agent guide link**: the Xcode Build view's **Copy Prompt for AI Agent** title button (✨) copies a one-line prompt any AI agent can act on. It links `docs/AGENT_README.md` as raw GitHub content at the tag `v<version>` of the installed extension, with the version and repository read from `context.extension.packageJSON` when clicked. It also names the selected project and scheme, which live in workspace state where an agent can't see them. It writes nothing to the workspace. The link works only for versions published with `npm run release`, which creates the tag
+- **Connect AI Agent & agent guide link**: the Xcode Build view's ✨ title-bar button opens **Connect AI Agent** (`vsxcode.connectAgent`), wiring VS Code Copilot, Cursor, Claude Code (`--scope local`), Codex CLI, user-level hooks, and `vsxcode check` with zero repo writes. **Copy Prompt for AI Agent** (`vsxcode.sidebar.copyAgentPrompt`) stays in the Xcode Build view's `...` overflow menu beside **Copy Failure Context for AI Agent** (`vsxcode.copyFailureContext`), copying a one-line prompt linking `docs/AGENT_README.md` as raw GitHub content at tag `v<version>` (naming the selected project and scheme; links work for versions published with `npm run release`).
 
 ### Package.swift Features
 

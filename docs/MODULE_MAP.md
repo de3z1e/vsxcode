@@ -2,7 +2,52 @@
 
 ```
 src/
-├── extension.ts                 — Main orchestrator, command registration, workflows
+├── extension.ts                 — Main orchestrator, command registration, workflows, Copilot MCP server provider
+│                                  (lean non-Xcode activation), Cursor MCP lifecycle, workspace Unix-socket bridge,
+│                                  launcher shim refresh, and Connect AI Agent command
+├── agent/
+│   ├── connectAgent.ts          — Connect AI Agent QuickPick UX (`showConnectAgentPicker`): Copilot/Cursor status,
+│   │                              one-click Claude Code (`--scope local`) & Codex CLI setup, user-level hook &
+│   │                              `~/.cursor/mcp.json` snippet copy, async read-only `xcrun mcp-server status` probe,
+│   │                              and workspace-trust gating (writes zero repo files)
+│   ├── connectAgentCommands.ts  — Pure-Node Connect Agent command/snippet builders (`buildClaudeCodeSetup`,
+│   │                              `buildCodexSetup`, `buildCursorMcpJsonSnippet`, `buildClaudeHookCommand`/Snippet,
+│   │                              `buildCheckCliCommand`), `findAgentCliBinary`, and `parseXcodeMcpStatus` (no vscode
+│   │                              import)
+│   ├── cursorMcp.ts             — Proxy-resistant `getCursorMcpApi` feature detection and per-window
+│   │                              `startCursorMcpRegistration` lifecycle (`ready`, `isRegistered`, idempotent
+│   │                              `dispose`) (no vscode import)
+│   ├── formatConfig.ts          — Atomic serialized materialization and lookup of effective `swift-format` JSON under
+│   │                              `~/Library/Developer/VSCode/Format/<workspaceKey>.json` (no vscode import)
+│   ├── headlessCore.ts          — Pure-Node implementation of all 10 VSXcode MCP tools plus `vsxcode/sync`
+│   │                              (`createHeadlessBackend`): `swiftc -typecheck` diagnostics with module-cache warmth
+│   │                              and `staleDependents`, isolated `xcodebuild` builds/tests with `Runs/` records,
+│   │                              project ops, and `HEADLESS_UNSUPPORTED` for `select` (no vscode import)
+│   ├── launcher.ts              — Upgrade-proof POSIX shell launcher shim (`ensureLauncherShim`, `buildLauncherScript`,
+│   │                              `posixSingleQuote`, `defaultLauncherPath`) at `~/Library/Developer/VSCode/bin/vsxcode`
+│   │                              checking Node >=22 with `ELECTRON_RUN_AS_NODE=1` fallback (no vscode import)
+│   ├── lspDiagnostics.ts        — Per-file serialized live SourceKit-LSP `didOpen`/`diagnostic`/`didClose` pull helper
+│   │                              (`runLspDiagnostics`) preserving user-open documents (no vscode import)
+│   ├── mcpProtocol.ts           — Zero-dependency NDJSON MCP stdio server (`startMcpStdioServer`, JSON-RPC 2.0,
+│   │                              protocol `2025-03-26` / `2024-11-05`, `notifications/cancelled`) (no vscode import)
+│   ├── projectOps.ts            — Safe dual-format project operations (`inspectProject`, `whichTargets`,
+│   │                              `addProjectFiles`, `syncProjectFiles`, `setProjectBuildSetting`, `validateProject`),
+│   │                              symlink-safe containment, sensitive-key blocklist, and pre-validation before write
+│   │                              (no vscode import)
+│   ├── socketBridge.ts          — Workspace-routed Unix domain socket bridge (`startWorkspaceSocketServer`,
+│   │                              `createSocketToolClient`, `createRoutedToolBackend`, `findLiveSocketForWorkspace`)
+│   │                              pairing `<104`-byte temp socket paths with `~/Library/Developer/VSCode/Sockets/`
+│   │                              discovery JSON, stale-PID cleanup, and pre-request headless fallback (no vscode import)
+│   ├── tools.ts                 — Canonical 10-tool MCP definitions (`MCP_TOOLS`, `AGENT_TOOL_NAMES`), TypeScript
+│   │                              contracts, `formatMcpToolResult`, and shared `toolError` helper (no vscode import)
+│   └── windowBridge.ts          — Live VS Code window tool backend (`createWindowToolBackend`): strict `isTrusted`
+│                                  enforcement, sensitive build-setting modal confirmation, live SourceKit-LSP
+│                                  diagnostics with headless fallback, visible build/test delegation, and selection
+│                                  persistence (no vscode import)
+├── cli/
+│   └── vsxcodeCli.ts            — Standalone headless/routed `vsxcode` CLI (`mcp`, `sync`, `check` with `--format`,
+│                                  `--lint`, `--build`, `--allow-cold-cache`, NFC/NFD-safe git `-z -uall` discovery,
+│                                  live socket routing, and `SIGINT`/`SIGTERM` cancellation) (no vscode import)
 ├── types/
 │   ├── interfaces.ts            — All TS interfaces (NativeTarget, BuildSettings, TargetOutput, BuildTaskConfig, etc.)
 │   ├── constants.ts             — Platform mappings, IMPLICIT_FRAMEWORKS, SWIFT_VERSION_MAP,
@@ -27,7 +72,7 @@ src/
 │   ├── projectIndex.ts          — object index of a pbxproj read through plutil, or of a JSON project.xcproj lowered
 │   │                              by xcprojIndex.ts (`format` says which; memoized per contents); definition
 │   │                              order and text locators (locateObject, locateList, locateDictionary,
-│   │                              locateKey) from a one-pass tokenizer over the text; displayName,
+│   │                              locateKey, locateDictionaryKey) from a one-pass tokenizer over the text; displayName,
 │   │                              buildFilesFor, phasesOf, targetOfPhase, phaseFileNames; element paths: parentOf, ownersOf,
 │   │                              resolvedPath (Xcode's source trees), baseFolder, groupForFolder,
 │   │                              folderSpellings (which path components name which folder); typed value helpers
@@ -79,8 +124,9 @@ src/
 │   │                              graph's arguments are both rendered from
 │   ├── linkerSettings.ts        — .linkedFramework() from linked frameworks
 │   ├── resources.ts             — Resource entry formatting (.process/.copy)
-│   └── buildTasks.ts            — xcodebuild shell commands (build, build-install, run-and-debug), every value one
-│                                  single-quoted word (shellQuoted), the built app's absolute path among them
+│   └── buildTasks.ts            — xcodebuild shell commands (build, build-install, run-and-debug, optional
+│                                  `derivedDataPath` override), every value one single-quoted word (shellQuoted), the
+│                                  built app's absolute path among them
 │                                  (appBundleShellWord), Build & Run's simulator install (simulatorInstallCommandLine),
 │                                  the argv of the single xcrun commands run without a shell (simctlUninstallArgs,
 │                                  devicectlUninstallArgs, simctlTerminateArgs), lldb's quoting of a process name
@@ -106,29 +152,33 @@ src/
 │                                  PBXBuildFile, PBXFileReference, PBXGroup children, PBXSourcesBuildPhase
 │                                  entries and XCVersionGroups, in id order within section markers, in a new
 │                                  section in isa order, or before `objects` closes; single-line lists by
-│                                  token; a session (beginProjectEdit) that batches addSwiftFile,
-│                                  removeSwiftFile, renameSwiftFile and rehomeSwiftFile (path, name and the
-│                                  comments that show it), setFileReferencePath, setElementPaths (many
-│                                  elements' paths in one pass), moveElement and addGroupPath on one read;
-│                                  ID generation
+│                                  token; tokenized `updateBuildSetting` (`locateDictionaryKey`, OpenStep
+│                                  `formatPbxValue`, index-sliced insertion); a session (beginProjectEdit) that batches
+│                                  addSwiftFile, removeSwiftFile, renameSwiftFile and rehomeSwiftFile (path, name and
+│                                  the comments that show it), setFileReferencePath, setElementPaths (many elements'
+│                                  paths in one pass), moveElement and addGroupPath on one read; ID generation
 ├── sync/
 │   ├── pbxprojSync.ts           — Shared sync infrastructure: target-directory mapping, the project's
 │   │                              synchronized folders (no sync adds there), on-disk path form
 │   │                              (canonicalPath), serialized write queue, Swift batch
 │   │                              scheduler with its path and folder filters, per-path debouncer (Core Data),
-│   │                              bundle-aware directory walker
+│   │                              bundle-aware directory walker (no vscode import)
+│   ├── swiftFileSyncCore.ts     — Pure-Node Swift file reconciliation engine (`reconcileSwiftFiles`, `settleGone`,
+│   │                              `removeMissingSwiftEntries`, rename/move/case repair, optional `projectFile`) shared
+│   │                              by editor watchers and headless MCP/CLI sync (no vscode import)
 │   ├── swiftFileSync.ts         — FileSystemWatchers for *.swift and for folders feeding batches decided by
-│   │                              resolved path: folder renames and moves rewriting every path that spells the
-│   │                              folder, file renames and moves paired by VS Code's rename event or identity
-│   │                              (dev + ino), adds, same-name re-homes, removals, letter-case fixes, group
-│   │                              creation; catch-up repair (re-point renamed folders, fix letter case, re-home
-│   │                              by unique name, ask before removing gone entries, add by path on request); edits
-│   │                              go through writers/projectEdit.ts, each logical change in inChange, whose
-│   │                              bookkeeping, logs and counts follow only when it landed
-│   └── dataModelSync.ts         — FileSystemWatcher for *.xcdatamodeld directory bundles,
-│                                  reads .xccurrentversion, orchestrates the five project-file
-│                                  structures; catch-up reconcile (refresh + remove; add on request); edits
-│                                  go through writers/projectEdit.ts, a JSON decline logged and
+│   │                              resolved path, re-exporting `swiftFileSyncCore.ts` for reconciliation: folder
+│   │                              renames and moves rewriting every path that spells the folder, file renames and
+│   │                              moves paired by VS Code's rename event or identity (dev + ino), adds, same-name
+│   │                              re-homes, removals, letter-case fixes, group creation; edits go through
+│   │                              writers/projectEdit.ts, each logical change in inChange, whose bookkeeping, logs
+│   │                              and counts follow only when it landed
+│   ├── dataModelSyncCore.ts     — Pure-Node Core Data `.xcdatamodeld` reconciliation engine (`reconcileDataModels`,
+│   │                              `readDataModelBundle`, optional `projectFile` and `pruneMissing`) shared by editor
+│   │                              watchers and headless MCP/CLI sync (no vscode import)
+│   └── dataModelSync.ts         — FileSystemWatcher for *.xcdatamodeld directory bundles re-exporting
+│                                  `dataModelSyncCore.ts`, reads .xccurrentversion, orchestrates the five project-file
+│                                  structures; edits go through writers/projectEdit.ts, a JSON decline logged and
 │                                  never counted
 ├── buildServer/
 │   ├── buildGraph.ts            — what a build server answers for the project, from the project file alone: each
@@ -208,13 +258,15 @@ src/
 │   │                              using transient `.xcresult` bundles for builds, persistent `Logs/Test` `.xcresult`
 │   │                              + cleaned-up temp `results.stream` for `Test` tasks, and entry-scoped
 │   │                              `attachActiveLaunch()` handles + `onBeforeClose` stop coordination for `lldb-dap`
-│   │                              app attach sessions and cancellation tracking
+│   │                              app attach sessions, `runAgentBuild()` for live MCP builds (`waitIfBusy`, `AbortSignal`),
+│   │                              and cancellation tracking
 │   ├── debugConfigProvider.ts   — vscode.DebugConfigurationProvider for lldb-dap attach configs
 │   ├── languageClient.ts        — the in-memory language support: the build graph of the selection handed to
 │   │                              the build server, and
 │   │                              VSXcode's own SourceKit-LSP client (vscode-languageclient) started against it:
 │   │                              files under the workspace folder only, generated interfaces and macro
-│   │                              expansions as vsxcode-sourcekit-lsp documents, no formatter; the refresh (the
+│   │                              expansions as vsxcode-sourcekit-lsp documents, no formatter; `status()` and
+│   │                              `diagnostics()` for the live agent bridge; the refresh (the
 │   │                              graph computed again and handed over when it differs), the disk events that
 │   │                              start one, the Core Data classes of the graph's targets, the editor's
 │   │                              builds (the coordinator's owner: the command and stamp of the selection,
@@ -233,14 +285,16 @@ src/
 │   │                              (serverGone)
 │   ├── sidebarProvider.ts       — vscode.TreeDataProvider for sidebar UI + autoConfigureBuildTasks
 │   ├── swiftFormatProvider.ts   — DocumentFormattingEditProvider for swift-format (format-on-save,
-│   │                              binary detection, config file management, lint mode)
+│   │                              binary detection via `utils/swiftFormatBinary.ts`, config file management,
+│   │                              lint mode, serialized `materializeEffectiveConfig()` + `getAgentFormatInfo()`)
 │   ├── codeQualityWebviewProvider.ts — WebviewViewProvider for Code Format sidebar panel
 │   │                              (swift-format config UI, rule toggles, Homebrew install)
 │   └── testController.ts        — vscode.TestController ("Xcode Tests"): the Testing view's tree of target →
 │                                  class or suite → test from SourceKit-LSP (in-memory mode, through the
 │                                  language support's workspaceTests; Swift Testing with Xcode 27.2+) or from
-│                                  the scan (package mode), discovered when asked and held during runs;
-│                                  execution (its zsh lines from buildTasks' testingViewCommandLine), XCTest
+│                                  the scan (package mode), discovered when asked and held during runs (invalidated
+│                                  on `projectFile` switch); `listTests()` and `runTestsForAgent()` for the live
+│                                  agent bridge; execution (its zsh lines from buildTasks' testingViewCommandLine), XCTest
 │                                  console lines and the result stream's events read
 │                                  through RunResults (and persisted via `runRecords.ts` across Run, Coverage,
 │                                  and 2-phase Debug profiles), and xccov code coverage; each run is counted as
@@ -284,7 +338,8 @@ src/
     │                              target's literal id in every configuration, which the leftover checks expect
     ├── destination.ts           — Destination type, the selection's build configuration (stored, else Debug; one the
     │                              project defines, whatever its name holds), workspace-isolated DerivedData paths
-    │                              (`~/Library/Developer/VSCode/DerivedData/<workspaceKey>/<schemeFolder>`, `/` / `%` /
+    │                              (`~/Library/Developer/VSCode/DerivedData/<workspaceKey>/<schemeFolder>` with optional
+    │                              base-dir override, `/` / `%` /
     │                              `.` / `..` / empty encoded via `schemeFolderName` with inverse `decodeSchemeFolderName`,
     │                              `derivedDataWorkspacePath`), `isLegacyDerivedDataRoot` positive-evidence check for
     │                              pre-4.1.0 DerivedData roots, products folders per configuration, a workspace's index
@@ -338,8 +393,9 @@ src/
     ├── testTree.ts              — The Testing view's tree as plain nodes with their kinds: from SourceKit-LSP's
     │                              workspace/tests answer (placed by the files each test target holds; Swift
     │                              Testing's suites, nested ones included, on request), from the scan of a test
-    │                              target's folder, the item an XCTest console line names, and DiscoveryQueue,
-    │                              when a discovery runs (no vscode import)
+    │                              target's folder (`scanTestFiles`, `scanTestSources` for explicit/sync targets), the
+    │                              item an XCTest console line names, and DiscoveryQueue, when a discovery runs (no
+    │                              vscode import)
     ├── testResultStream.ts      — A test run's result stream (-resultStreamPath): ResultStreamReader, from bytes
     │                              cut anywhere to started, finished (argument, iteration) and issue events; the
     │                              XCTest console line parser; and RunResults, the run's decisions from both: per
@@ -361,6 +417,9 @@ src/
     │                              Package.swift (`swift.sourcekit-lsp.disable`): when the command refuses, its
     │                              question, whether git tracks the settings file, and what VSXcode does with its
     │                              write when its own client stops and starts (no vscode import)
+    ├── swiftFormatBinary.ts     — Pure-Node `swift-format` binary discovery (`findSwiftFormatBinary`: custom path,
+    │                              `xcrun --find`, Homebrew/PATH) shared by `SwiftFormatProvider` and `vsxcodeCli.ts`
+    │                              (no vscode import)
     ├── sourceKitLSP.ts          — SourceKit-LSP arguments for an iOS destination: the iPhoneSimulator or iPhoneOS
     │                              SDK, triple and search paths; the workspace `swift.buildArguments` that carries
     │                              them ahead of the user's own; whether a stored value already matches (no vscode

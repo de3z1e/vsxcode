@@ -2,13 +2,13 @@
 
 Lightweight Xcode project integration for VS Code — IntelliSense, build tasks, full debugging with breakpoints and console output on simulators, physical devices, and your Mac, and native swift-format code formatting. Single dependency: [LLDB DAP](https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.lldb-dap), for debugging. It answers Xcode's own SourceKit-LSP from the project file, with nothing generated in your folder (Xcode 27 or later). For Xcode 26 and earlier it still has the deprecated [file-based language support](#file-based-language-support-deprecated): a generated `Package.swift` and settings, from which the [Swift extension](https://marketplace.visualstudio.com/items?itemName=swiftlang.swift-vscode) serves the project. It also configures build tasks that let you build, run, and debug iOS and macOS apps directly from VS Code.
 
-### What's new in 4.1.0
+### What's new in 4.2.0
 
-**Isolated build folders per workspace & automatic cleanup.** Each workspace now builds into its own separate folder under `~/Library/Developer/VSCode/DerivedData/`, so multiple git worktrees or parallel checkouts of the same project never overwrite each other's build cache, package checkouts, or built apps. Because the build folder layout changed, **the first build after updating starts from scratch**; use **Clean DerivedData → Clean Legacy Build Folders** to review and remove older pre-4.1.0 build folders (the confirmation lists the exact folder names before deleting). Build folders for workspaces you haven't opened in 30 days are cleaned up automatically alongside unused editor indexes and Core Data codegen.
+**Native AI agent tools (MCP server + CLI).** AI coding assistants can now inspect Xcode projects, check which target owns a file, register new Swift files and Core Data models cleanly in either `.pbxproj` or Xcode 27's JSON `.xcproj` format, update build settings safely (with a confirmation dialog for signing, team, entitlements, or sandbox changes), run fast Swift diagnostics with cross-target staleness warnings, and trigger builds and tests with structured results. When a VS Code window is open for your workspace, agent requests route straight to that window's live language server, active scheme/device selection, and visible Terminal and Testing views — and fall back automatically to headless execution when VS Code is closed.
 
-**Saved build, test, and app launch logs (with crash capture).** Every build, test run, and app launch on simulator, physical device, or My Mac now saves structured diagnostics, test failures, debugger crash reasons (`fatalError`, `SIGABRT`, exceptions), and recent app console output outside your repository under `~/Library/Developer/VSCode/Runs/`. VSXcode keeps up to the 20 most recent runs per workspace (each raw log capped at 10 MB), removes unused workspaces automatically after 30 days, and lets you clear a workspace's saved logs anytime via **Clean DerivedData → Clean Run Records**.
+**Zero-config setup for VS Code Copilot & Cursor, plus Connect AI Agent.** VSXcode exposes its MCP server automatically to VS Code Copilot and Cursor with nothing to configure and **zero files written into your repository**. Click the sparkle (**Connect AI Agent**) button in the Xcode Build view's title bar to check Copilot/Cursor status, connect Claude Code (local scope) or Codex CLI in one click, copy a user-level Claude Code `PostToolUse` hook or `~/.cursor/mcp.json` snippet, or check Xcode 27's native MCP bridge status alongside VSXcode.
 
-**Copy Failure Context for AI Agent.** Run **VSXcode: Copy Failure Context for AI Agent** from the Command Palette or the Xcode Build view's `...` overflow menu to copy a compact (<= 8 KB) Markdown summary of the latest unresolved build error, test failure, or app crash — or the latest run once fixed — ready to paste into any AI assistant. The [agent guide](docs/AGENT_README.md) also documents where saved run summaries live so AI coding agents can inspect build errors, test failures, crashes, and app console output directly.
+**Upgrade-proof `vsxcode` CLI.** VSXcode installs a small (~1 KB) launcher script at `~/Library/Developer/VSCode/bin/vsxcode` so external agent setups keep working across extension updates. Run `vsxcode sync` to register new Swift files or Core Data models from the terminal, or `vsxcode check` (with optional `--format`, `--lint`, and `--build`) to type-check modified Swift files. Alongside your build caches, VSXcode keeps lightweight per-window connection files under `~/Library/Developer/VSCode/Sockets/` (cleaned up when windows close) and small (~2 KB) per-workspace formatting snapshots under `~/Library/Developer/VSCode/Format/` (not part of the 30-day cache sweep).
 
 ### How It Works
 
@@ -45,7 +45,7 @@ The extension adds a panel to the Activity Bar with configurable build settings:
 
 > **Note:** the suffix applies to every target the scheme builds. Projects with embedded app extensions (whose bundle ids must stay prefixed by the host app's) will be warned once, as those targets may fail to build or install. On physical devices the new id needs provisioning — automatic signing handles it via `-allowProvisioningUpdates`; manual profiles must cover the `-dev` id.
 
-Title bar actions: **Build**, **Build & Run**, **Refresh**, **Sync Project Files to Xcode Project**, **Clean DerivedData** (deletes this workspace's current scheme build cache, all schemes for this workspace, or the editor's own build folder and index — whichever you pick, along with the workspace's Core Data codegen when present, reporting the disk space reclaimed and regenerating the codegen immediately — plus separate **Clean Run Records** and **Clean Legacy Build Folders** picks that remove only saved run logs or confirmed pre-4.1.0 shared build folders named in the confirmation dialog, leaving Core Data codegen and the editor index untouched), and **Copy Prompt for AI Agent** (copies a prompt that points your AI agent at the [agent guide](docs/AGENT_README.md)). The `...` overflow menu also provides **Copy Failure Context for AI Agent**.
+Title bar actions: **Build**, **Build & Run**, **Refresh**, **Sync Project Files to Xcode Project**, **Clean DerivedData** (deletes this workspace's current scheme build cache, all schemes for this workspace, or the editor's own build folder and index — whichever you pick, along with the workspace's Core Data codegen when present, reporting the disk space reclaimed and regenerating the codegen immediately — plus separate **Clean Run Records** and **Clean Legacy Build Folders** picks that remove only saved run logs or confirmed pre-4.1.0 shared folders named in the confirmation dialog, leaving Core Data codegen and the editor index untouched), and **Connect AI Agent** (✨ — connects Copilot, Cursor, Claude Code, Codex, or CLI hooks without writing files to your repo). The `...` overflow menu provides **Copy Failure Context for AI Agent** and **Copy Prompt for AI Agent**.
 
 ### Commands
 
@@ -57,6 +57,7 @@ Title bar actions: **Build**, **Build & Run**, **Refresh**, **Sync Project Files
 | **VSXcode: Turn Off the Swift Extension's Language Server Here** | Where a `Package.swift` of your own at the workspace root makes the Swift extension answer beside VSXcode, turns that extension's server off in this workspace, after a question that says what it writes and what goes with it (see [Language Support](#language-support)). |
 | **VSXcode: Turn On the Swift Extension's Language Server Here** | Undoes the command above. |
 | **VSXcode: Remove Generated Package Files** | With Xcode 27 or later, where the workspace root holds a `Package.swift` with VSXcode's header: deletes that `Package.swift` and VSXcode's SourceKit-LSP settings and reloads the window, which then removes the package's `.build` folder and `Package.resolved` (see [Moving an existing workspace](#file-based-language-support-deprecated)). It refuses, and says why, while a project generated from a Swift package is in the folder, while files are unsaved, and with an older Xcode. In a workspace VSXcode's own server already serves, it removes a leftover settings block. |
+| **VSXcode: Connect AI Agent** | Opens a picker to view Copilot/Cursor auto-registration status, register VSXcode's MCP server for Claude Code or Codex CLI, copy user-level hook or `~/.cursor/mcp.json` snippets, check Xcode 27's MCP bridge status, or copy failure context / agent prompt — writing zero files to your repository. |
 | **VSXcode: Copy Failure Context for AI Agent** | Copies a compact (<= 8 KB) Markdown summary of the workspace's latest unresolved build, test, or launch failure — or the latest run if resolved — from Run Records to the clipboard. |
 | **Swift: Configure Build Tasks** | Manually configure build target, scheme, and device/simulator (bundle id is read from the project file). |
 | **Swift: Sync Project Files to Xcode Project** | Catches the `.xcodeproj` up with Swift files and Core Data models added, removed, renamed or moved while the watchers weren't running, asking before it removes entries whose files are gone. Opening a folder makes the same repairs but adds nothing. |
@@ -152,8 +153,9 @@ XCTest and Swift Testing in the VS Code Testing sidebar: tests are listed under 
 
 Working with an AI coding assistant in a Swift project that uses VSXcode?
 
-- Click **Copy Prompt for AI Agent** (✨) in the Xcode Build view's title bar and paste the prompt into your agent's chat. It points the agent at [docs/AGENT_README.md](docs/AGENT_README.md) as published for your installed version, and names your selected project and scheme. The guide documents what the extension does automatically (so the agent doesn't duplicate the work), how to invoke its build/run/debug/test capabilities, and how to read structured build, test, and app launch records directly from `~/Library/Developer/VSCode/Runs/<workspaceKey>/latest.json`.
-- After a failed build, test run, or app launch, run **VSXcode: Copy Failure Context for AI Agent** from the Command Palette or the Xcode Build view's `...` overflow menu to copy a bounded (<= 8 KB) Markdown summary of the failure (or latest run) straight to your clipboard.
+- **VS Code Copilot & Cursor** — VSXcode registers its MCP server automatically for Xcode workspaces with zero setup and zero files written to your repo.
+- **Claude Code, Codex CLI & terminal hooks** — Click **Connect AI Agent** (✨) in the Xcode Build view's title bar (or run **VSXcode: Connect AI Agent**) to register Claude Code (local scope) or Codex CLI in one click, copy a user-level `~/.cursor/mcp.json` snippet or Claude Code `PostToolUse` hook (`~/.claude/settings.json`), or copy the `vsxcode check --json` CLI command (`~/Library/Developer/VSCode/bin/vsxcode`).
+- **Manual handoff** — Use the Xcode Build view's `...` overflow menu (or Command Palette) for **Copy Failure Context for AI Agent** (bounded <= 8 KB Markdown summary of the latest failure or run) and **Copy Prompt for AI Agent** (one-line prompt linking [docs/AGENT_README.md](docs/AGENT_README.md) for agents without MCP).
 
 ### Dependencies
 
@@ -163,7 +165,7 @@ Working with an AI coding assistant in a Swift project that uses VSXcode?
 ### Installation
 
 - Install from the VS Code Marketplace (search for `VSXcode`).
-- Install the bundled package directly: `code --install-extension vsxcode-4.1.0.vsix`.
+- Install the bundled package directly: `code --install-extension vsxcode-4.2.0.vsix`.
 - VS Code UI alternative: **Extensions → … → Install from VSIX…** and pick the packaged file.
 
 #### Build from source
@@ -171,5 +173,5 @@ Working with an AI coding assistant in a Swift project that uses VSXcode?
 ```bash
 npm install              # install dependencies
 npm run package          # runs tsc build and produces vsxcode-<version>.vsix
-code --install-extension vsxcode-4.1.0.vsix
+code --install-extension vsxcode-4.2.0.vsix
 ```
