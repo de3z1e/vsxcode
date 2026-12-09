@@ -17,7 +17,7 @@ import { readProject } from '../parsers/projectIndex';
 import { readSchemeFiles } from '../parsers/schemes';
 import { isTestTarget, parseNativeTargets } from '../parsers/targets';
 import type { BuildTaskConfig, DestinationType } from '../types/interfaces';
-import { workspaceKey, writeWorkspaceMarker } from '../utils/coreDataCodegen';
+import { writeWorkspaceMarker } from '../utils/coreDataCodegen';
 import {
     configurationForProject,
     DEFAULT_BUILD_CONFIGURATION,

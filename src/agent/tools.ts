@@ -160,7 +160,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
                 forTesting: { type: 'boolean', description: 'When true, runs build-for-testing in Debug configuration.' },
                 waitIfBusy: {
                     type: 'boolean',
-                    description: 'Window mode: when false, fails immediately with BUSY if a human build or launch is active; defaults to true.'
+                    description: 'Window mode: when false, fails immediately with BUSY if a build or test run is active (ignores long-lived run-and-debug consoles); defaults to true.'
                 }
             },
             additionalProperties: false
