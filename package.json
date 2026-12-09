@@ -42,6 +42,12 @@
     ],
     "main": "./out/extension.js",
     "contributes": {
+        "mcpServerDefinitionProviders": [
+            {
+                "id": "vsxcode.mcp",
+                "label": "VSXcode"
+            }
+        ],
         "viewsContainers": {
             "activitybar": [
                 {
@@ -186,6 +192,12 @@
                 "icon": "$(sync)"
             },
             {
+                "command": "vsxcode.connectAgent",
+                "title": "VSXcode: Connect AI Agent",
+                "shortTitle": "Connect AI Agent",
+                "icon": "$(sparkle)"
+            },
+            {
                 "command": "vsxcode.sidebar.copyAgentPrompt",
                 "title": "Copy Prompt for AI Agent",
                 "icon": "$(sparkle)"
@@ -224,7 +236,7 @@
                     "group": "navigation@5"
                 },
                 {
-                    "command": "vsxcode.sidebar.copyAgentPrompt",
+                    "command": "vsxcode.connectAgent",
                     "when": "view == vsxcode.sidebar",
                     "group": "navigation@6"
                 },
@@ -232,6 +244,11 @@
                     "command": "vsxcode.copyFailureContext",
                     "when": "view == vsxcode.sidebar",
                     "group": "1_agent@1"
+                },
+                {
+                    "command": "vsxcode.sidebar.copyAgentPrompt",
+                    "when": "view == vsxcode.sidebar",
+                    "group": "1_agent@2"
                 }
             ],
             "view/item/context": [
@@ -259,6 +276,10 @@
                 {
                     "command": "vsxcode.sidebar.disableDevBundleId",
                     "when": "false"
+                },
+                {
+                    "command": "vsxcode.connectAgent",
+                    "when": "vsxcode.hasXcodeProject"
                 },
                 {
                     "command": "vsxcode.copyFailureContext",
@@ -374,7 +395,8 @@
         "test:agent-project-ops": "npm run compile && node scripts/agent-project-ops-check.js",
         "test:agent-mcp": "npm run compile && node scripts/agent-mcp-check.js",
         "test:agent-window-bridge": "npm run compile && node scripts/agent-window-bridge-check.js",
-        "test:agent-cli": "npm run compile && node scripts/agent-cli-check.js"
+        "test:agent-cli": "npm run compile && node scripts/agent-cli-check.js",
+        "test:connect-agent": "npm run compile && node scripts/connect-agent-check.js"
     },
     "files": [
         "out",

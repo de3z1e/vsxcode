@@ -12,7 +12,7 @@ const MIN_NODE_MAJOR = 22;
 
 const writeChains = new Map<string, Promise<void>>();
 
-function posixSingleQuote(value: string): string {
+export function posixSingleQuote(value: string): string {
     return `'${value.replace(/'/g, "'\\''")}'`;
 }
 

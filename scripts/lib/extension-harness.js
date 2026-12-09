@@ -241,6 +241,7 @@ function runChild({ root, statePath, steps, languageClient, missingExtensions, g
     };
 
     const api = {
+        cursor: undefined,
         workspace: {
             isTrusted: isTrusted !== false,
             workspaceFolders: [{ uri: { fsPath: root, path: root, scheme: 'file' }, name: path.basename(root), index: 0 }],

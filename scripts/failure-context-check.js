@@ -97,26 +97,44 @@ function checkManifest() {
     );
     const copyPromptCmd = cmds.find((c) => c.command === 'vsxcode.sidebar.copyAgentPrompt');
     report(Boolean(copyPromptCmd), 'preserves vsxcode.sidebar.copyAgentPrompt command');
+    const connectAgentCmd = cmds.find((c) => c.command === 'vsxcode.connectAgent');
+    report(
+        connectAgentCmd
+            && connectAgentCmd.title === 'VSXcode: Connect AI Agent'
+            && connectAgentCmd.shortTitle === 'Connect AI Agent'
+            && connectAgentCmd.icon === '$(sparkle)',
+        'contributes vsxcode.connectAgent command with sparkle icon',
+        connectAgentCmd ? `title=${connectAgentCmd.title}, icon=${connectAgentCmd.icon}` : 'missing'
+    );
 
     const viewTitle = pkg.contributes?.menus?.['view/title'] || [];
     const navButtons = viewTitle.filter((m) => typeof m.group === 'string' && m.group.startsWith('navigation@'));
+    const connectNavEntry = viewTitle.find((m) => m.command === 'vsxcode.connectAgent');
     const overflowEntry = viewTitle.find((m) => m.command === 'vsxcode.copyFailureContext');
+    const copyPromptOverflow = viewTitle.find((m) => m.command === 'vsxcode.sidebar.copyAgentPrompt');
     report(
         navButtons.length === 6
+            && connectNavEntry
+            && connectNavEntry.when === 'view == vsxcode.sidebar'
+            && connectNavEntry.group === 'navigation@6'
             && overflowEntry
             && overflowEntry.when === 'view == vsxcode.sidebar'
-            && typeof overflowEntry.group === 'string'
-            && !overflowEntry.group.startsWith('navigation'),
-        'places vsxcode.copyFailureContext in sidebar view/title overflow menu without adding an inline button',
-        `nav=${navButtons.length}, group=${overflowEntry?.group}`
+            && overflowEntry.group === '1_agent@1'
+            && copyPromptOverflow
+            && copyPromptOverflow.when === 'view == vsxcode.sidebar'
+            && copyPromptOverflow.group === '1_agent@2',
+        'places vsxcode.connectAgent on navigation@6 and keeps failure context + agent prompt in 1_agent overflow menu',
+        `nav=${navButtons.length}, connect=${connectNavEntry?.group}, failure=${overflowEntry?.group}, prompt=${copyPromptOverflow?.group}`
     );
 
     const palette = pkg.contributes?.menus?.commandPalette || [];
     const paletteEntry = palette.find((m) => m.command === 'vsxcode.copyFailureContext');
+    const connectPaletteEntry = palette.find((m) => m.command === 'vsxcode.connectAgent');
     report(
-        paletteEntry && paletteEntry.when === 'vsxcode.hasXcodeProject',
-        'gates vsxcode.copyFailureContext in commandPalette on vsxcode.hasXcodeProject',
-        paletteEntry?.when
+        paletteEntry && paletteEntry.when === 'vsxcode.hasXcodeProject'
+            && connectPaletteEntry && connectPaletteEntry.when === 'vsxcode.hasXcodeProject',
+        'gates vsxcode.copyFailureContext and vsxcode.connectAgent in commandPalette on vsxcode.hasXcodeProject',
+        `failure=${paletteEntry?.when}, connect=${connectPaletteEntry?.when}`
     );
 }
 

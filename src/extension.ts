@@ -121,6 +121,9 @@ import type { WorkspaceSocketServer } from './agent/socketBridge';
 import { createWindowToolBackend } from './agent/windowBridge';
 import type { WindowBridgeHost } from './agent/windowBridge';
 import { ensureLauncherShim } from './agent/launcher';
+import { startCursorMcpRegistration } from './agent/cursorMcp';
+import type { CursorMcpRegistrationHandle } from './agent/cursorMcp';
+import { showConnectAgentPicker } from './agent/connectAgent';
 
 // Required for SourceKit-LSP intellisense on iOS-only packages: its background
 // index build runs `swift build` against the host platform, which fails to
@@ -216,6 +219,9 @@ let resolvedLanguageSupport: LanguageSupport | undefined;
 let windowSocketStart: Promise<WorkspaceSocketServer | undefined> | undefined;
 /** Counts socket server starts and deactivation so an in-flight listen() that settles late disposes immediately. */
 let windowSocketGeneration = 0;
+let cursorMcpHandle: CursorMcpRegistrationHandle | undefined;
+/** Counts Cursor MCP starts and deactivation so an in-flight start cancels cleanly on close. */
+let cursorMcpGeneration = 0;
 /** Counts the starts of the language support and what ends them (a leave, the window's end): only the latest decides. */
 let supportGeneration = 0;
 /** Set once the window closes: no start begins after. */
@@ -1549,19 +1555,34 @@ export function activate(context: vscode.ExtensionContext): void {
         channel.appendLine(`[${timestamp}] ${message}`);
     };
 
-    // Prime the selected-Xcode description so task creation only pays the cheap `xcode-select -p` probe; a JSON project
-    // is checked against the same description.
-    const toolchainAtActivation = detectXcodeToolchain().then(
-        (toolchain) => {
-            const version = toolchain.version ? `Xcode ${toolchain.version.major}.${toolchain.version.minor}` : 'Xcode of unknown version';
-            log(`[xcode] ${version} at ${toolchain.developerDir || '(nothing selected)'}; simulator UI: ${toolchain.simulatorUI?.kind ?? 'none'}`);
-            return toolchain;
-        },
-        (error) => {
-            log(`[xcode] toolchain detection failed: ${error}`);
-            return undefined;
-        }
-    );
+    let hasXcodeProject = false;
+    const mcpDefinitionsChanged = new vscode.EventEmitter<void>();
+    context.subscriptions.push(mcpDefinitionsChanged);
+    const extRoot = context.extensionPath || context.extensionUri?.fsPath;
+    const extensionVersion = (context.extension?.packageJSON as { version?: string } | undefined)?.version ?? '0.0.0';
+    if (typeof vscode.lm?.registerMcpServerDefinitionProvider === 'function'
+        && typeof vscode.McpStdioServerDefinition === 'function') {
+        const mcpProvider = vscode.lm.registerMcpServerDefinitionProvider('vsxcode.mcp', {
+            onDidChangeMcpServerDefinitions: mcpDefinitionsChanged.event,
+            provideMcpServerDefinitions: () => {
+                const folder = vscode.workspace.workspaceFolders?.[0];
+                if (!hasXcodeProject || !folder || !extRoot) {
+                    return [];
+                }
+                const cliScriptPath = path.join(extRoot, 'out', 'cli', 'vsxcodeCli.js');
+                const def = new vscode.McpStdioServerDefinition(
+                    'VSXcode',
+                    process.execPath,
+                    [cliScriptPath, 'mcp', '--workspace', folder.uri.fsPath],
+                    { ELECTRON_RUN_AS_NODE: '1' },
+                    extensionVersion
+                );
+                def.cwd = folder.uri;
+                return [def];
+            }
+        });
+        context.subscriptions.push(mcpProvider);
+    }
 
     // Register sidebar and no-project placeholder
     const sidebarProvider = new SidebarProvider(context.workspaceState, log);
@@ -1604,17 +1625,35 @@ export function activate(context: vscode.ExtensionContext): void {
             xcodeprojWatcher.dispose();
             onXcodeprojCreated.dispose();
 
+            hasXcodeProject = true;
             vscode.commands.executeCommand('setContext', 'vsxcode.hasXcodeProject', true);
+            mcpDefinitionsChanged.fire();
             setupFullExtension();
         });
         context.subscriptions.push(treeView, xcodeprojWatcher, onXcodeprojCreated);
         return;
     }
 
+    hasXcodeProject = true;
     vscode.commands.executeCommand('setContext', 'vsxcode.hasXcodeProject', true);
     setupFullExtension();
 
     function setupFullExtension(): void {
+
+    // Prime the selected-Xcode description so task creation only pays the cheap `xcode-select -p` probe; a JSON project
+    // is checked against the same description. Kept inside setupFullExtension() so non-Xcode windows activated by
+    // mcpServerDefinitionProviders spawn zero xcode-select/xcodebuild subprocesses.
+    const toolchainAtActivation = detectXcodeToolchain().then(
+        (toolchain) => {
+            const version = toolchain.version ? `Xcode ${toolchain.version.major}.${toolchain.version.minor}` : 'Xcode of unknown version';
+            log(`[xcode] ${version} at ${toolchain.developerDir || '(nothing selected)'}; simulator UI: ${toolchain.simulatorUI?.kind ?? 'none'}`);
+            return toolchain;
+        },
+        (error) => {
+            log(`[xcode] toolchain detection failed: ${error}`);
+            return undefined;
+        }
+    );
 
     // swift-format and Code Quality
     const swiftFormatProvider = new SwiftFormatProvider(context.workspaceState, context.globalState, log);
@@ -5031,7 +5070,6 @@ export function activate(context: vscode.ExtensionContext): void {
         }
     };
 
-    const extensionVersion = (context.extension.packageJSON as { version?: string } | undefined)?.version ?? '0.0.0';
     const previousSocketStart = windowSocketStart;
     const socketGen = (windowSocketGeneration += 1);
     const agentBackend = createWindowToolBackend(windowBridgeHost);
@@ -5058,11 +5096,9 @@ export function activate(context: vscode.ExtensionContext): void {
         }
     })();
     void swiftFormatProvider.materializeEffectiveConfig(projectRoot);
-    const extRoot = context.extensionPath || context.extensionUri?.fsPath;
-    if (extRoot) {
-        const cliScriptPath = path.join(extRoot, 'out', 'cli', 'vsxcodeCli.js');
-        void ensureLauncherShim({
-            cliScriptPath,
+    const launcherShimReady: Promise<string | undefined> = extRoot
+        ? ensureLauncherShim({
+            cliScriptPath: path.join(extRoot, 'out', 'cli', 'vsxcodeCli.js'),
             vscodeExecPath: process.execPath,
             extensionVersion
         }).then(
@@ -5070,14 +5106,38 @@ export function activate(context: vscode.ExtensionContext): void {
                 if (!windowClosing && updated) {
                     log(`[agent] updated CLI launcher shim at ${launcherPath}`);
                 }
+                return launcherPath;
             },
             (error: unknown) => {
                 if (!windowClosing) {
                     log(`[agent] failed to update CLI launcher shim: ${error instanceof Error ? error.message : String(error)}`);
                 }
+                return undefined;
             }
-        );
-    }
+        )
+        : Promise.resolve(undefined);
+
+    const previousCursorMcp = cursorMcpHandle;
+    const cursorGen = (cursorMcpGeneration += 1);
+    cursorMcpHandle = startCursorMcpRegistration(vscode, {
+        projectRoot,
+        launcherShimReady: previousCursorMcp
+            ? previousCursorMcp.dispose().catch(() => undefined).then(() => launcherShimReady)
+            : launcherShimReady,
+        isCancelled: () => windowClosing || cursorGen !== cursorMcpGeneration,
+        log
+    });
+
+    const connectAgentCmd = vscode.commands.registerCommand('vsxcode.connectAgent', async () => {
+        await showConnectAgentPicker({
+            projectRoot,
+            launcherShimReady,
+            isTrusted: () => vscode.workspace.isTrusted === true,
+            isCursorMcpRegistered: () => cursorMcpHandle?.isRegistered() === true,
+            log
+        });
+    });
+    context.subscriptions.push(connectAgentCmd);
 
     // One-time migration notice for users with old file-based build tasks
     const oldScriptsExist = fs.existsSync(path.join(projectRoot, '.vscode', 'scripts', 'build.sh'));
@@ -5139,6 +5199,7 @@ export function deactivate(): Promise<void> {
     windowClosing = true;
     supportGeneration += 1;
     windowSocketGeneration += 1;
+    cursorMcpGeneration += 1;
     const channel = outputChannel;
     const support = languageSupport;
     languageSupport = undefined;
@@ -5150,7 +5211,14 @@ export function deactivate(): Promise<void> {
         .catch((error: unknown) => {
             channel?.appendLine(`[${new Date().toLocaleTimeString()}] [agent] stopping workspace MCP socket failed: ${error instanceof Error ? error.message : String(error)}`);
         });
-    return Promise.allSettled([stopping, support?.then((running) => running?.stop()), socketStop, ...runFinalizers, ...pendingRunFinalizers])
+    const activeCursorMcp = cursorMcpHandle;
+    cursorMcpHandle = undefined;
+    const cursorMcpStop = activeCursorMcp
+        ?.dispose()
+        .catch((error: unknown) => {
+            channel?.appendLine(`[${new Date().toLocaleTimeString()}] [agent] stopping Cursor MCP registration failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
+    return Promise.allSettled([stopping, support?.then((running) => running?.stop()), socketStop, cursorMcpStop, ...runFinalizers, ...pendingRunFinalizers])
         .then((results) => {
             for (const result of results) {
                 if (result.status === 'rejected') {
